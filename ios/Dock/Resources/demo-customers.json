@@ -1,122 +1,152 @@
 [
 {
 "suite": "VBX-61750",
-"name": "Marco Okafor"
+"name": "Marco Okafor",
+"country": "GB"
 },
 {
 "suite": "VBX-84830",
-"name": "Ivan Schmidt"
+"name": "Ivan Schmidt",
+"country": "DE"
 },
 {
 "suite": "VBX-85290",
-"name": "Sofia Novak"
+"name": "Sofia Novak",
+"country": "AU"
 },
 {
 "suite": "VBX-86008",
-"name": "Ivan Schmidt"
+"name": "Ivan Schmidt",
+"country": "NG"
 },
 {
 "suite": "VBX-26952",
-"name": "Hana Nguyen"
+"name": "Hana Nguyen",
+"country": "AE"
 },
 {
 "suite": "VBX-73565",
-"name": "Ivan Novak"
+"name": "Ivan Novak",
+"country": "BR"
 },
 {
 "suite": "VBX-62486",
-"name": "Amina Silva"
+"name": "Amina Silva",
+"country": "JP"
 },
 {
 "suite": "VBX-88941",
-"name": "Zara Petrov"
+"name": "Zara Petrov",
+"country": "IN"
 },
 {
 "suite": "VBX-39201",
-"name": "Mateo Haddad"
+"name": "Mateo Haddad",
+"country": "FR"
 },
 {
 "suite": "VBX-68619",
-"name": "Sofia Tanaka"
+"name": "Sofia Tanaka",
+"country": "SA"
 },
 {
 "suite": "VBX-53583",
-"name": "Ivan Benali"
+"name": "Ivan Benali",
+"country": "CA"
 },
 {
 "suite": "VBX-81913",
-"name": "Mateo Moreau"
+"name": "Mateo Moreau",
+"country": "MX"
 },
 {
 "suite": "VBX-79707",
-"name": "Kenji Novak"
+"name": "Kenji Novak",
+"country": "KR"
 },
 {
 "suite": "VBX-69267",
-"name": "Daniel Rossi"
+"name": "Daniel Rossi",
+"country": "ZA"
 },
 {
 "suite": "VBX-19508",
-"name": "Fatima Moreau"
+"name": "Fatima Moreau",
+"country": "IL"
 },
 {
 "suite": "VBX-39322",
-"name": "Karim Petrov"
+"name": "Karim Petrov",
+"country": "GB"
 },
 {
 "suite": "VBX-21018",
-"name": "Chloe Silva"
+"name": "Chloe Silva",
+"country": "DE"
 },
 {
 "suite": "VBX-12206",
-"name": "Lucas Kowalski"
+"name": "Lucas Kowalski",
+"country": "AU"
 },
 {
 "suite": "VBX-68417",
-"name": "Leila Park"
+"name": "Leila Park",
+"country": "NG"
 },
 {
 "suite": "VBX-54918",
-"name": "Hana Ibrahim"
+"name": "Hana Ibrahim",
+"country": "AE"
 },
 {
 "suite": "VBX-34294",
-"name": "Amina Silva"
+"name": "Amina Silva",
+"country": "BR"
 },
 {
 "suite": "VBX-12948",
-"name": "Zara Costa"
+"name": "Zara Costa",
+"country": "JP"
 },
 {
 "suite": "VBX-99977",
-"name": "Noah Mendes"
+"name": "Noah Mendes",
+"country": "IN"
 },
 {
 "suite": "VBX-22051",
-"name": "Lucas Santos"
+"name": "Lucas Santos",
+"country": "FR"
 },
 {
 "suite": "VBX-49900",
-"name": "Sofia Ibrahim"
+"name": "Sofia Ibrahim",
+"country": "SA"
 },
 {
 "suite": "VBX-86214",
-"name": "Omar Haddad"
+"name": "Omar Haddad",
+"country": "CA"
 },
 {
 "suite": "VBX-55083",
-"name": "Hana Reyes"
+"name": "Hana Reyes",
+"country": "MX"
 },
 {
 "suite": "VBX-23331",
-"name": "Sofia Okafor"
+"name": "Sofia Okafor",
+"country": "KR"
 },
 {
 "suite": "VBX-16419",
-"name": "Ivan Laurent"
+"name": "Ivan Laurent",
+"country": "ZA"
 },
 {
 "suite": "VBX-32897",
-"name": "Lucas Park"
+"name": "Lucas Park",
+"country": "IL"
 }
 ]

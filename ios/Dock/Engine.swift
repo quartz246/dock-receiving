@@ -45,6 +45,51 @@ struct Inspection {
     var packing: String
     @Guide(description: "True if the customer should get damage photos before we ship")
     var photosNeeded: Bool
+    @Guide(description: "Plain customs description of the goods for a CN23 form, specific: material and use, like 'Men's cotton T-shirts' or 'Handheld electronic multi-tool with lithium-ion battery'")
+    var customsDescription: String
+    @Guide(description: "Estimated number of items inside, at least 1")
+    var quantity: Int
+    @Guide(description: "Lithium battery status", .anyOf(["none", "in_equipment", "with_equipment", "battery_only"]))
+    var lithium: String
+    @Guide(description: "Can these goods be shipped by air courier to the destination country", .anyOf(["allowed", "restricted", "prohibited"]))
+    var destinationVerdict: String
+    @Guide(description: "One sentence: why, and what document, license or carrier rule applies at the destination; empty if plainly allowed")
+    var destinationNote: String
+}
+
+/// One candidate from the Viabox HTS classifier (CBP rulings + US HTS schedule), hts.viaboxwarehouse.com.
+struct HtsCandidate: Decodable, Hashable, Sendable {
+    let hts_code: String
+    let description: String
+    let duty_rate: String?
+    let confidence: String?
+    var digits: String { hts_code.filter(\.isNumber) }
+}
+
+enum Hts {
+    static let base = "https://hts.viaboxwarehouse.com"
+    /// Top candidates for a goods description. Nil on any failure: the app then falls back to Gemini's HS-6.
+    static func classify(_ description: String) async -> [HtsCandidate]? {
+        guard !description.isEmpty, description.lowercased() != "unknown",
+              var c = URLComponents(string: base + "/api/classify") else { return nil }
+        c.queryItems = [URLQueryItem(name: "q", value: description)]
+        guard let url = c.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let t0 = Date()
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else { log.error("[Dock] hts http \(code)"); return nil }
+            struct R: Decodable { let candidates: [HtsCandidate] }
+            let r = try JSONDecoder().decode(R.self, from: data)
+            log.notice("[Dock] hts ok in \(Engine.ms(since: t0)) ms top=\(r.candidates.first?.hts_code ?? "-", privacy: .public)")
+            return Array(r.candidates.prefix(3))
+        } catch {
+            log.error("[Dock] hts failed: \(String(reflecting: error), privacy: .public)")
+            return nil
+        }
+    }
 }
 
 enum Source: String { case onDevice = "ON DEVICE", cloud = "CLOUD" }
@@ -72,6 +117,8 @@ enum Engine {
     You are the senior receiving inspector at a package forwarding warehouse that re-ships US purchases abroad.
     Be strict about damage: crushed corners, torn tape, holes, wet marks or anything spilling out are damage.
     If no parcel is visible, use condition no_parcel.
+    Judge the destination by that country's customs prohibitions and air-courier dangerous-goods rules
+    (lithium batteries shipped alone are cargo-aircraft only; aerosols, perfume and flammables are usually restricted).
     """
 
     /// On-device text + barcode reading with Apple Vision. Nothing leaves the phone.
@@ -110,13 +157,13 @@ enum Engine {
 
     /// Package judgment in the cloud: damage grade, contents, HS code, restrictions, packing.
     /// Our bench showed on-device models under-rate damage and invent HS codes, so this never runs locally.
-    static func inspect(_ image: CGImage) async throws -> InspectResult {
+    static func inspect(_ image: CGImage, country: String) async throws -> InspectResult {
         guard Cloud.enabled else { throw DockError.noModel }
         let t0 = Date()
         let r = try await withTimeout(cloudTimeout) {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
             return try await session.respond(generating: Inspection.self) {
-                "Inspect this incoming parcel."
+                "Inspect this incoming parcel. Destination country: \(country)."
                 Attachment(image)
             }
         }
@@ -149,14 +196,14 @@ enum Engine {
 
     /// Offline / cloud-failed fallback: Apple's on-device model looks at the parcel photo.
     /// Shown as preliminary; the cloud check is re-run when signal is back.
-    static func inspectOnDevice(_ image: CGImage) async throws -> InspectResult {
+    static func inspectOnDevice(_ image: CGImage, country: String) async throws -> InspectResult {
         guard SystemLanguageModel.default.isAvailable else { throw DockError.noModel }
         let t0 = Date()
         log.notice("[Dock] on-device inspect start")
         do {
             let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: inspectInstructions)
             let r = try await session.respond(generating: Inspection.self) {
-                "Inspect this incoming parcel."
+                "Inspect this incoming parcel. Destination country: \(country)."
                 Attachment(image)
             }
             log.notice("[Dock] on-device inspect ok in \(ms(since: t0)) ms condition=\(r.content.condition, privacy: .public)")

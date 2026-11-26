@@ -34,7 +34,7 @@ enum Rules {
         return prev[b.count]
     }
 
-    struct Customer: Codable, Hashable { let suite: String; let name: String }
+    struct Customer: Codable, Hashable { let suite: String; let name: String; var country: String? = nil }
     enum Match: Equatable { case match(Customer), corrected(Customer, from: String), nameMismatch(Customer), unknown }
 
     static func matchCustomer(_ list: [Customer], suite: String, name: String) -> Match {
@@ -54,6 +54,33 @@ enum Rules {
         let t = norm(label.tracking)
         if !barcodes.isEmpty, !barcodes.contains(where: { norm($0).contains(t) }) { why.append("barcode disagrees with printed tracking") }
         return why
+    }
+
+    /// Pounds from a label weight like "11.9 LB" or "5.2 KG".
+    static func pounds(_ w: String) -> Double? {
+        let u = w.uppercased()
+        guard let r = u.range(of: "[0-9]+(\\.[0-9]+)?", options: .regularExpression), let v = Double(u[r]) else { return nil }
+        return u.contains("KG") ? v * 2.20462 : v
+    }
+
+    struct ShipLabel: Hashable { let title: String; let detail: String; let color: String }
+    /// Which physical labels go on the box. Deterministic rules, not AI.
+    static func labels(weight: String, fragile: Bool, inspection i: Inspection) -> [ShipLabel] {
+        var out: [ShipLabel] = []
+        if let lb = pounds(weight), lb >= 50 {
+            out.append(.init(title: "HEAVY", detail: String(format: "%.0f lb · team lift", lb), color: "orange"))
+        } else if i.handling.contains("heavy") { out.append(.init(title: "HEAVY", detail: "team lift", color: "orange")) }
+        switch i.lithium {
+        case "in_equipment", "with_equipment":
+            out.append(.init(title: "LITHIUM BATTERY MARK", detail: "UN3481 · Li-ion " + (i.lithium == "in_equipment" ? "contained in" : "packed with") + " equipment", color: "red"))
+        case "battery_only":
+            out.append(.init(title: "LITHIUM BATTERY MARK + CAO", detail: "UN3480 · batteries alone: cargo aircraft only", color: "red"))
+        default: if i.handling.contains("lithium_battery") { out.append(.init(title: "LITHIUM BATTERY MARK", detail: "UN3481 · check battery type", color: "red")) }
+        }
+        if fragile || i.handling.contains("fragile") { out.append(.init(title: "FRAGILE", detail: "handle with care", color: "yellow")) }
+        if i.handling.contains("liquid") { out.append(.init(title: "THIS SIDE UP", detail: "liquid inside", color: "yellow")) }
+        out.append(.init(title: "CONTENTS", detail: "CN23 customs contents label", color: "gray"))
+        return out
     }
 
     static let hs: [String: String] = load("hs6") ?? [:]

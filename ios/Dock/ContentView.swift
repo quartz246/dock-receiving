@@ -14,6 +14,18 @@ final class Dock {
     var match: Rules.Match = .unknown
     var why: [String] = []
     var inspection: InspectResult?
+    var hts: [HtsCandidate]?      // nil = not asked / unreachable
+    var htsPick: HtsCandidate?
+    var htsTried = false
+
+    var customer: Rules.Customer? {
+        switch match { case .match(let c), .corrected(let c, _), .nameMismatch(let c): c; case .unknown: nil }
+    }
+    var country: String { customer?.country ?? "unknown" }
+    var shipLabels: [Rules.ShipLabel] {
+        guard let i = inspection?.inspection else { return [] }
+        return Rules.labels(weight: label?.read.weight ?? "", fragile: label?.read.fragile ?? false, inspection: i)
+    }
     var queued: [CGImage] = []
 
     // live counters, kept across launches
@@ -78,17 +90,31 @@ final class Dock {
         busy = "Inspecting in the cloud…"; error = nil
         Task {
             defer { busy = nil }
-            do { let r = try await Engine.inspect(cg); inspection = r; bump(.cloud, label: false) }
+            do { let r = try await Engine.inspect(cg, country: country); inspection = r; bump(.cloud, label: false); await classify(r.inspection) }
             catch {
                 let cloudErr = error.localizedDescription
                 queued.append(cg)
                 busy = "Cloud unavailable · checking on this phone…"
-                if let r = try? await Engine.inspectOnDevice(cg) {
-                    inspection = r; bump(.onDevice, label: false)
+                if let r = try? await Engine.inspectOnDevice(cg, country: country) {
+                    inspection = r; bump(.onDevice, label: false); await classify(r.inspection)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
                 } else { self.error = "Package check queued: \(cloudErr)" }
             }
         }
+    }
+
+    /// HTS-10 from the Viabox classifier, cross-checked against Gemini's HS-6.
+    func classify(_ i: Inspection) async {
+        busy = "Looking up HTS code…"
+        let q = i.customsDescription.isEmpty ? i.contents : i.customsDescription
+        let c = await Hts.classify(q)
+        hts = c; htsTried = true
+        let g = String(i.hs6.filter(\.isNumber).prefix(6))
+        htsPick = c?.first(where: { $0.digits.hasPrefix(g) && g.count == 6 }) ?? c?.first
+    }
+    var htsAgrees: Bool {
+        guard let p = htsPick, let g = inspection?.inspection.hs6.filter(\.isNumber), g.count >= 6 else { return false }
+        return p.digits.hasPrefix(String(g.prefix(6)))
     }
 
     func receive() {
@@ -98,10 +124,13 @@ final class Dock {
             "sender": l?.sender ?? "", "label_source": label?.source.rawValue ?? "",
             "condition": p?.condition ?? "pending", "contents": p?.contents ?? "", "hs6": p?.hs6 ?? "",
             "handling": p?.handling ?? [], "restricted": p?.restricted ?? false, "platform": "ios",
+            "customs_description": p?.customsDescription ?? "", "quantity": p?.quantity ?? 0, "lithium": p?.lithium ?? "",
+            "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "destination": country,
+            "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
         ]
         Cloud.saveReceipt(rec)
         nRecv += 1; persist()
-        step = .label; photo = nil; label = nil; inspection = nil; why = []; match = .unknown; error = nil
+        step = .label; photo = nil; label = nil; inspection = nil; hts = nil; htsPick = nil; htsTried = false; why = []; match = .unknown; error = nil
     }
 }
 
@@ -124,7 +153,7 @@ struct ContentView: View {
                     }
                     if let e = dock.error { Text(e).font(.footnote).foregroundStyle(.orange) }
                     if let l = dock.label { labelCard(l) }
-                    if let p = dock.inspection { packageCard(p) }
+                    if let p = dock.inspection { packageCard(p); customsCard(p.inspection); labelsCard(p.inspection) }
                     if dock.label != nil && dock.step == .package {
                         Button { dock.receive() } label: { Text("Receive & next").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6) }
                             .buttonStyle(.borderedProminent).tint(.green)
@@ -209,6 +238,59 @@ struct ContentView: View {
         }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
     }
 
+    func customsCard(_ p: Inspection) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack { Text("CUSTOMS").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); Text("→ \(dock.country)").font(.caption.bold()) }
+            row("Goods", p.customsDescription); row("Qty", "\(p.quantity)")
+            if let c = dock.hts, !c.isEmpty {
+                ForEach(c, id: \.self) { h in
+                    Button { dock.htsPick = h } label: {
+                        HStack(alignment: .top) {
+                            Image(systemName: dock.htsPick == h ? "checkmark.circle.fill" : "circle")
+                            VStack(alignment: .leading) {
+                                Text(h.hts_code).font(.callout.monospaced().bold())
+                                Text(h.description + (h.duty_rate.map { " · duty \($0)" } ?? "")).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                            }
+                        }
+                    }.buttonStyle(.plain)
+                }
+                Text(dock.htsAgrees ? "✓ HTS classifier agrees with Gemini HS-6" : "⚠ HTS classifier and Gemini disagree: pick one").font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
+            } else if dock.htsTried {
+                Text("HTS service unreachable: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
+            }
+            let v = p.destinationVerdict
+            HStack { chip(v.uppercased() + " TO \(dock.country)", v == "allowed" ? .green : v == "restricted" ? .orange : .red) }
+            if !p.destinationNote.isEmpty { Text(p.destinationNote).font(.footnote) }
+        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    func labelsCard(_ p: Inspection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("LABELS TO APPLY").font(.caption.bold()).foregroundStyle(.secondary)
+            ForEach(dock.shipLabels, id: \.self) { l in
+                HStack {
+                    Text(l.title).font(.caption.bold()).padding(6).frame(minWidth: 120, alignment: .leading)
+                        .background(labelColor(l.color).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                    Text(l.detail).font(.caption)
+                }
+            }
+            if let img = contentsLabelImage(p) {
+                ShareLink(item: Image(uiImage: img), preview: SharePreview("Contents label", image: Image(uiImage: img))) {
+                    Label("Print contents label", systemImage: "printer").frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered)
+            }
+        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+    }
+    func labelColor(_ c: String) -> Color { switch c { case "red": .red; case "orange": .orange; case "yellow": .yellow; default: .gray } }
+
+    func contentsLabelImage(_ p: Inspection) -> UIImage? {
+        let r = ImageRenderer(content: ContentsLabel(suite: dock.label?.read.suite ?? "", country: dock.country, goods: p.customsDescription,
+                                                     qty: p.quantity, hts: dock.htsPick?.hts_code ?? p.hs6, weight: dock.label?.read.weight ?? "",
+                                                     lithium: p.lithium, marks: dock.shipLabels.map(\.title).filter { $0 != "CONTENTS" }))
+        r.scale = 3
+        return r.uiImage
+    }
+
     func chip(_ t: String, _ c: Color) -> some View { Text(t).font(.caption2.bold()).padding(6).background(c.opacity(0.35), in: RoundedRectangle(cornerRadius: 6)) }
     func row(_ k: String, _ v: String) -> some View {
         HStack(alignment: .top) { Text(k).foregroundStyle(.secondary).frame(width: 80, alignment: .leading); Text(v.isEmpty ? "—" : v).font(.callout.monospaced()) }.font(.callout)
@@ -241,5 +323,26 @@ struct ContentView: View {
         let names = dock.step == .label ? ["L03", "L05"] : ["pkg1", "pkg2"]
         let n = names[sample % names.count]; sample += 1
         if let url = Bundle.main.url(forResource: n, withExtension: "jpg"), let img = UIImage(contentsOfFile: url.path) { dock.take(img) }
+    }
+}
+
+/// 4x6 contents label (CN23-style draft) for the thermal printer.
+struct ContentsLabel: View {
+    let suite: String, country: String, goods: String, qty: Int, hts: String, weight: String, lithium: String, marks: [String]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("CONTENTS · CUSTOMS DECLARATION (CN23 draft)").font(.system(size: 13, weight: .bold))
+            Divider().overlay(.black)
+            HStack { Text(suite).font(.system(size: 28, weight: .heavy, design: .monospaced)); Spacer(); Text("→ \(country)").font(.system(size: 24, weight: .heavy)) }
+            Text(goods).font(.system(size: 18, weight: .semibold))
+            HStack { Text("Qty \(qty)"); Spacer(); Text(weight) }.font(.system(size: 16, design: .monospaced))
+            Text("HS/HTS \(hts)").font(.system(size: 20, weight: .bold, design: .monospaced))
+            if lithium != "none" && !lithium.isEmpty { Text(lithium == "battery_only" ? "UN3480 LITHIUM ION BATTERIES · CARGO AIRCRAFT ONLY" : "UN3481 LITHIUM ION BATTERIES " + (lithium == "in_equipment" ? "CONTAINED IN" : "PACKED WITH") + " EQUIPMENT").font(.system(size: 13, weight: .bold)) }
+            if !marks.isEmpty { Text(marks.joined(separator: " · ")).font(.system(size: 14, weight: .heavy)) }
+            Spacer()
+            Text("Viabox · Dock receiving · \(Date().formatted(date: .abbreviated, time: .shortened))").font(.system(size: 10))
+        }
+        .padding(16).frame(width: 400, height: 600, alignment: .topLeading)
+        .foregroundStyle(.black).background(.white)
     }
 }
