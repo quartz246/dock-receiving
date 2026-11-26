@@ -41,6 +41,7 @@ const DEFAULTS = {
   escalate_on_unknown_suite: true,
   cloud_label_reread: 'ask', // ask | never | always
   cost_per_cloud_call_usd: 0.0012,
+  warehouse_layout: '', // JSON; empty = built-in DEFAULT_LAYOUT (src/warehouse.js)
 };
 export const settings = { ...DEFAULTS };
 export async function loadSettings() {

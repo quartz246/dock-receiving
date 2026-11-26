@@ -1,0 +1,31 @@
+rules_version = '2';
+// Dock receiving. Every device signs in (anonymous Auth, App Check-gated). Receipts never carry the recipient's
+// name or street: the suite identifies the customer. Receipts are append-only history: no deletes from the floor.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function noPII(d) { return !('customer_name' in d) && !('recipient' in d) && !('street' in d); }
+    function validStatus(d) { return d.status in ['stored', 'dg', 'damage', 'hold', 'shipped']; }
+
+    match /customers/{suite} {
+      allow read: if signedIn();
+      allow write: if false; // managed by the back office, not the dock
+    }
+
+    match /receipts/{rid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && rid.matches('R-[0-9A-Z]{7}')
+        && request.resource.data.rid == rid
+        && validStatus(request.resource.data)
+        && request.resource.data.location.zone in ['shelf', 'floor', 'dg', 'cage', 'hold']
+        && request.resource.data.location.code is string
+        && noPII(request.resource.data);
+      allow update: if signedIn()
+        && request.resource.data.rid == resource.data.rid
+        && validStatus(request.resource.data)
+        && noPII(request.resource.data);
+      allow delete: if false;
+    }
+  }
+}

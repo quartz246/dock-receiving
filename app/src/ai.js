@@ -44,6 +44,7 @@ Return:
 - photos_needed: true if the customer should get damage photos before we ship
 - customs_description: plain customs description for a CN23 form, specific about material and use (e.g. "Men's cotton T-shirts")
 - quantity: estimated number of items inside, at least 1
+- size_class: small (fits in one hand) | medium (shoebox to carry-on) | large (bigger than a carry-on) | oversize (needs two people or a pallet), judged against the photo
 - lithium: none | in_equipment | with_equipment | battery_only
 - destination_verdict: allowed | restricted | prohibited, for air courier into the destination country, judged by that country's customs prohibitions and dangerous-goods rules
 - destination_note: one sentence: why, and what document, license or carrier rule applies; "" if plainly allowed
@@ -62,16 +63,23 @@ const inspectSchema = Schema.object({
     photos_needed: Schema.boolean(),
     customs_description: Schema.string(),
     quantity: Schema.integer(),
+    size_class: Schema.enumString({ enum: ['small', 'medium', 'large', 'oversize'] }),
     lithium: Schema.enumString({ enum: ['none', 'in_equipment', 'with_equipment', 'battery_only'] }),
     destination_verdict: Schema.enumString({ enum: ['allowed', 'restricted', 'prohibited'] }),
     destination_note: Schema.string(),
   },
 });
 
-let labelModel, cloudLabelModel, inspectModel, draftModel;
+let labelModel, cloudLabelModel, inspectModel, draftModel, askModel;
 
 export function buildModels() {
   const cloud = settings.cloud_model;
+  // "Ask Dock": the worker's spoken questions about the warehouse. Short text in, short text out: on device first.
+  askModel = getGenerativeModel(ai, {
+    mode: InferenceMode.PREFER_ON_DEVICE,
+    onDeviceParams: { createOptions: { expectedInputs: [{ type: 'text' }], expectedOutputs: [{ type: 'text', languages: ['en'] }], temperature: 0.2, topK: 3 } },
+    inCloudParams: { model: cloud, generationConfig: { temperature: 0.2, maxOutputTokens: 120 } },
+  });
   // Label read: on-device first. Falls back to cloud only if the device has no model.
   labelModel = getGenerativeModel(ai, {
     mode: InferenceMode.PREFER_ON_DEVICE,
@@ -130,3 +138,14 @@ export const readLabel = b64 => run(labelModel, LABEL_PROMPT, b64);
 export const rereadLabelInCloud = b64 => run(cloudLabelModel, LABEL_PROMPT, b64);
 export const inspectInCloud = (b64, country = 'unknown') => run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64);
 export const inspectDraftOnDevice = b64 => run(draftModel, 'Look at this parcel photo. condition: intact, minor_damage, major_damage or no_parcel. contents: likely item or unknown. handling: any of fragile, liquid, lithium_battery, heavy, oversize.', b64);
+
+const ASK_PROMPT = `You are Dock, the voice assistant of a package forwarding warehouse receiving station.
+Answer the dock worker in one or two short spoken sentences. Use only the inventory and current parcel below.
+Say locations like "Large box floor, F L 07". If the answer is not in the data, say you don't know.`;
+
+/** Answer a spoken question. Returns { text, ms, source }. */
+export async function askDock(question, context) {
+  const t0 = performance.now();
+  const res = await askModel.generateContent(`${ASK_PROMPT}\n\nDATA:\n${JSON.stringify(context)}\n\nQUESTION: ${question}`);
+  return { text: res.response.text().trim(), ms: Math.round(performance.now() - t0), source: res.response.inferenceSource || 'in_cloud' };
+}

@@ -1,37 +1,42 @@
-import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
-import { collection, addDoc, getDocs, serverTimestamp, doc, updateDoc } from 'firebase/firestore';
+// Dock: receiving station. Scan (device) → Inspect (cloud) → Put away (rules + live Firestore inventory) → Done.
+import { readBarcodes } from 'zxing-wasm/full';
+import { collection, doc, setDoc, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
-import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice } from './ai.js';
-import { shipLabels, htsClassify } from './rules.js';
-import { fixTracking, matchCustomer, hsLookup, escalations } from './rules.js';
-
-prepareZXingModule({ overrides: { locateFile: (p, prefix) => (p.endsWith('.wasm') ? '/zxing_reader.wasm' : prefix + p) } });
+import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
+import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
+import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
+import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
+import { say, spell, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen } from './voice.js';
 
 const $ = id => document.getElementById(id);
-const state = { step: 'label', labelB64: null, label: null, labelSource: null, match: null, barcode: null, pkg: null, pkgSource: null, receiptId: null };
-const stats = JSON.parse(localStorage.getItem('dock.stats') || '{"device":0,"cloud":0,"pii":0,"labelMs":[],"recv":0,"day":""}');
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const today = new Date().toISOString().slice(0, 10);
-if (stats.day !== today) Object.assign(stats, { recv: 0, day: today });
-const queue = []; // package photos waiting for the cloud (offline)
-let customers = [], hs = {};
 
-function renderStats() {
-  $('nDevice').textContent = stats.device; $('nCloud').textContent = stats.cloud; $('nPII').textContent = stats.pii;
-  const m = stats.labelMs.slice(-50); $('avgMs').textContent = m.length ? (m.reduce((a, b) => a + b, 0) / m.length / 1000).toFixed(1) + 's' : '–';
-  $('nRecv').textContent = stats.recv;
-  $('net').textContent = navigator.onLine ? (queue.length ? `${queue.length} waiting for cloud` : '') : `offline · ${queue.length} queued for cloud`;
-  localStorage.setItem('dock.stats', JSON.stringify(stats));
-}
-const count = (source, ms, isLabel) => { source === 'on_device' ? stats.device++ : stats.cloud++; if (isLabel && ms) stats.labelMs.push(ms); renderStats(); };
+// ---------- state ----------
+const S = {
+  step: 'scan', labelB64: null, label: null, labelSource: null, labelMs: 0, match: null, barcode: null, why: [],
+  pkg: null, pkgSource: null, pkgMs: 0, hts: null, htsPick: null, loc: null, rec: null, busy: false,
+};
+let customers = [], layout = DEFAULT_LAYOUT, inStock = [], todayList = [], deviceState = 'unknown';
+const queue = []; // parcels inspected offline, re-judged in the cloud when back online
+const stats = JSON.parse(localStorage.getItem('dock.stats') || '{"device":0,"cloud":0,"pii":0,"labelMs":[]}');
+const saveStats = () => localStorage.setItem('dock.stats', JSON.stringify(stats));
+const count = (source, ms, isLabel) => { source === 'on_device' ? stats.device++ : stats.cloud++; if (isLabel && ms) stats.labelMs.push(ms); saveStats(); renderMeters(); };
+
+const known = () => S.match && ['match', 'corrected'].includes(S.match.status);
+const country = () => S.match?.customer?.country || 'unknown';
+const custName = () => S.match?.customer?.name || S.label?.recipient || '';
 
 // ---------- camera ----------
 let stream;
 async function startCamera() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
-    $('video').srcObject = stream; await $('video').play(); $('video').hidden = false; $('still').hidden = true;
-  } catch { $('hint').textContent = 'No camera: upload a photo or use a sample'; }
+    $('video').srcObject = stream; await $('video').play(); showLive();
+  } catch { $('hint').textContent = 'No camera here: upload a photo or use a sample'; }
 }
+function showLive() { if (!stream) return; $('video').hidden = false; $('still').hidden = true; $('viewer').classList.remove('has-still'); }
+function showStill(b64) { $('still').src = 'data:image/jpeg;base64,' + b64; $('still').hidden = false; $('video').hidden = true; $('viewer').classList.add('has-still'); }
 function frameToB64() {
   const v = $('video'); if (!v.videoWidth) return null;
   const c = document.createElement('canvas'); const s = Math.min(1, 1280 / v.videoWidth);
@@ -43,206 +48,380 @@ async function blobToB64(blob) {
   const c = document.createElement('canvas'); c.width = bmp.width * s; c.height = bmp.height * s; c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
   return c.toDataURL('image/jpeg', 0.88).split(',')[1];
 }
-function showStill(b64) { $('still').src = 'data:image/jpeg;base64,' + b64; $('still').hidden = false; $('video').hidden = true; }
 
-// ---------- step 1: label, on the device ----------
+// ---------- step machine ----------
+const STEPS = ['scan', 'inspect', 'putaway', 'done'];
+function setStep(step) {
+  S.step = step;
+  const i = STEPS.indexOf(step);
+  document.querySelectorAll('#stepper li').forEach((li, j) => { li.classList.toggle('active', j === i); li.classList.toggle('done', j < i); });
+  const capture = step === 'scan' || step === 'inspect';
+  $('captureBar').hidden = !capture; $('viewer').hidden = !capture;
+  $('viewer').classList.toggle('compact', step === 'inspect');
+  $('primary').textContent = { scan: 'Snap label', inspect: 'Snap parcel', putaway: 'Confirm put away', done: 'Next parcel' }[step];
+  if (capture) { showLive(); hint(step === 'scan' ? 'Point at the shipping label' : 'Show the whole parcel, label side up'); }
+  updatePrimary();
+}
+function hint(t, spinning = false) { $('hint').innerHTML = (spinning ? '<span class="spin"></span>' : '') + esc(t); }
+function setBusy(on, msg) { S.busy = on; if (on && msg) hint(msg, true); $('shutter').disabled = on; $('sample').disabled = on; updatePrimary(); }
+function updatePrimary() { $('primary').disabled = S.busy || (S.step === 'scan' && !$('consent').hidden); }
+
+function take(b64) { if (!b64 || S.busy) return; if (S.step === 'scan') doLabel(b64); else if (S.step === 'inspect') doParcel(b64); }
+
+// ---------- 1 · scan label (on device) ----------
 async function doLabel(b64) {
-  state.labelB64 = b64; showStill(b64); busy(true, 'Reading label on this device…');
+  resetCards(); S.labelB64 = b64; showStill(b64); setBusy(true, 'Reading label on this device…');
   const [res, codes] = await Promise.all([
     readLabel(b64).catch(e => ({ data: { _raw: String(e) }, ms: 0, source: 'error' })),
     readBarcodes(Uint8Array.from(atob(b64), c => c.charCodeAt(0)), { formats: ['Code128', 'DataMatrix', 'PDF417', 'QRCode'], tryHarder: true }).catch(() => []),
   ]);
   if (res.source !== 'error') count(res.source, res.ms, true);
-  if (res.source === 'in_cloud') stats.pii++; // device had no model; SDK fell back
+  if (res.source === 'in_cloud') stats.pii++;
   applyLabel(res, codes.find(c => c.isValid)?.text || null);
 }
 
 function applyLabel(res, barcode) {
-  const l = res.data; state.labelSource = res.source;
+  const l = res.data; S.labelSource = res.source; S.labelMs = res.ms;
   if (l && !l._raw) l.tracking = fixTracking(l.carrier, l.tracking);
-  state.label = l; state.barcode = barcode;
-  state.match = l && !l._raw ? matchCustomer(customers, l.suite, l.recipient) : { status: 'unknown' };
-  if (state.match.status === 'corrected') l.suite = state.match.customer.suite;
-  const why = escalations({ label: l, customerMatch: state.match, barcode });
-  renderLabel(res, why); busy(false);
-  $('consent').hidden = !why.length || res.source === 'in_cloud' || !cloudEnabled || settings.cloud_label_reread === 'never';
-  if (why.length && cloudEnabled && settings.cloud_label_reread === 'always') $('consentYes').click();
-  if ($('consent').hidden) goPackage();
+  S.label = l; S.barcode = barcode;
+  S.match = l && !l._raw ? matchCustomer(customers, l.suite, l.recipient) : { status: 'unknown' };
+  if (S.match.status === 'corrected') l.suite = S.match.customer.suite;
+  S.why = l && !l._raw ? escalations({ label: l, customerMatch: S.match, barcode }) : ['label unreadable'];
+  renderCustomer(res);
+  setBusy(false);
+  const offerCloud = S.why.length && res.source !== 'in_cloud' && cloudEnabled && settings.cloud_label_reread !== 'never';
+  $('consent').hidden = !offerCloud; updatePrimary();
+  if (offerCloud && settings.cloud_label_reread === 'always') return $('consentYes').click();
+  const spoken = `${shortName(custName()) || 'Unknown customer'}. Suite ${spell(l?.suite)}.` + (S.why.length ? ` Check: ${S.why.join(', ')}.` : '');
+  say(spoken);
+  if (!offerCloud) setStep('inspect');
 }
 
-function renderLabel(res, why) {
-  const l = res.data || {}; $('result').hidden = false;
-  $('labelSrc').className = 'src ' + res.source; $('labelSrc').textContent = res.source === 'on_device' ? 'ON DEVICE' : res.source === 'in_cloud' ? 'CLOUD' : 'ERROR';
-  $('labelMs').textContent = res.ms ? (res.ms / 1000).toFixed(1) + ' s' : '';
-  const m = state.match;
-  $('custName').textContent = m.customer?.name || l.recipient || '—';
+function renderCustomer(res) {
+  const l = S.label || {}; $('custCard').hidden = false;
+  srcBadge($('labelSrc'), res.source, res.ms);
+  $('custName').textContent = custName() || '—';
   $('custSuite').textContent = l.suite || '—';
+  $('custDest').textContent = known() ? '→ ' + country() : '';
+  const m = S.match;
   $('custStatus').className = 'tag ' + m.status;
-  $('custStatus').textContent = { match: '✓ customer on file', corrected: `✓ corrected from ${m.from}`, unknown: '✗ suite not on file', name_mismatch: '✗ name does not match suite' }[m.status];
-  const rows = [['Carrier', l.carrier], ['Tracking', l.tracking + (state.barcode ? (state.barcode.includes(l.tracking) ? '  ✓ barcode' : '') : '')], ['From', l.sender], ['Weight', l.weight], ['Fragile', l.fragile ? 'YES' : 'no']];
-  $('labelFields').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v ?? '—')}</dd>`).join('');
-  $('labelWhy').textContent = why.length ? '⚠ ' + why.join(' · ') : '';
+  $('custStatus').textContent = { match: '✓ Customer on file', corrected: `✓ Suite corrected from ${m.from}`, unknown: '✗ Suite not on file', name_mismatch: '✗ Name does not match suite' }[m.status];
+  const bc = S.barcode && l.tracking && S.barcode.replace(/\W/g, '').includes(l.tracking) ? '  ✓ barcode' : '';
+  $('labelFields').innerHTML = [['Carrier', l.carrier], ['Tracking', (l.tracking || '') + bc], ['From', l.sender], ['Weight', l.weight], ['Fragile', l.fragile ? 'YES' : 'no']]
+    .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v || '—')}</dd>`).join('');
+  $('labelWhy').hidden = !S.why.length; $('labelWhy').textContent = 'Check: ' + S.why.join(' · ');
 }
 
-// ---------- step 2: package, judged in the cloud ----------
-function goPackage() {
-  state.step = 'package'; setStep(); $('snap').textContent = 'Snap package'; $('hint').textContent = 'Show the whole parcel (open it if it is damaged)';
-  if (stream) { $('video').hidden = false; $('still').hidden = true; }
-}
-
-async function doPackage(b64) {
-  showStill(b64); $('pkgCard').hidden = false;
+// ---------- 2 · inspect parcel (cloud) ----------
+async function doParcel(b64) {
+  showStill(b64);
+  let r;
   if (!navigator.onLine || !cloudEnabled) {
-    busy(true, 'Offline: quick look on this device…');
-    const d = await inspectDraftOnDevice(b64).catch(() => null);
-    if (d) count(d.source, 0, false);
-    renderPkg(d ? { ...d, data: { ...d.data, hs6: '', packing: 'Draft from the device. Full check runs in the cloud when back online.' }, source: 'queued' } : null);
-    if (cloudEnabled) queue.push({ b64, label: state.label, match: state.match, receiptKey: () => state.receiptId });
-    busy(false); $('save').hidden = false; renderStats(); return;
+    setBusy(true, 'Offline: quick look on this device…');
+    r = await inspectDraftOnDevice(b64).catch(() => null);
+    if (r) { count(r.source, 0, false); r = { ...r, source: 'queued' }; queue.push({ b64, ridRef: () => S.rec?.rid }); }
+  } else {
+    setBusy(true, 'Inspecting in the cloud…');
+    r = await inspectInCloud(b64, country()).catch(e => { console.error(e); return null; });
+    if (r) count(r.source, 0, false);
   }
-  busy(true, 'Inspecting in the cloud…');
-  const r = await inspectInCloud(b64, country()).catch(e => ({ data: { damage_notes: String(e) }, source: 'error', ms: 0 }));
-  if (r.source !== 'error') count(r.source, 0, false);
-  renderPkg(r); busy(false); $('save').hidden = false;
-  if (r.source !== 'error') await customs(r.data);
+  setBusy(false);
+  if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); say('Could not inspect. Try another photo.'); return; }
+  S.pkg = r.data; S.pkgSource = r.source; S.pkgMs = r.ms;
+  renderParcel();
+  computePutaway();
+  setStep('putaway');
+  const marks = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: S.pkg }).filter(x => x.title !== 'CONTENTS').map(x => x.title.split(' ')[0].toLowerCase());
+  say(`${(S.pkg.condition || '').replace('_', ' ')}. ${marks.length ? marks.join(', ') + '. ' : ''}${ZONES[S.loc.zone].name}, ${spell(S.loc.code)}.`);
+  if (r.source !== 'queued') customs();
 }
 
-function renderPkg(r) {
-  if (!r) { $('cond').textContent = 'No device model and no network'; return; }
-  const p = r.data; state.pkg = p; state.pkgSource = r.source;
-  $('pkgSrc').className = 'src ' + r.source; $('pkgSrc').textContent = { on_device: 'ON DEVICE', in_cloud: 'CLOUD', queued: 'DRAFT · QUEUED' }[r.source] || 'ERROR';
-  $('pkgMs').textContent = r.ms ? (r.ms / 1000).toFixed(1) + ' s' : '';
+function renderParcel() {
+  const p = S.pkg; $('pkgCard').hidden = false;
+  srcBadge($('pkgSrc'), S.pkgSource, S.pkgMs);
   $('cond').className = 'cond ' + p.condition; $('cond').textContent = (p.condition || '').replace('_', ' ').toUpperCase();
-  const h = hsLookup(hs, p.hs6);
-  const rows = [['Contents', p.contents], ['HS code', h ? `${h.code} — ${h.description}` : p.hs6 ? `${p.hs6} ✗ not a valid HS-6 code` : '—'], ['Damage', p.damage_notes]];
-  $('pkgFields').innerHTML = rows.map(([k, v]) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '').join('');
-  const flags = [...new Set([...(p.handling || []), ...(state.label?.fragile ? ['fragile'] : [])])];
-  $('flags').innerHTML = (p.restricted ? '<span class="restricted">⚠ restricted for air</span>' : '') + flags.map(f => `<span>${esc(f.replace('_', ' '))}</span>`).join('') + (p.photos_needed ? '<span>photos to customer</span>' : '');
-  $('packing').textContent = p.packing ? '📦 ' + p.packing : '';
+  $('damage').textContent = p.damage_notes || '';
+  $('pkgFields').innerHTML = [['Contents', p.contents], ['Size', p.size_class], ['Packing', p.packing]].map(([k, v]) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '').join('');
+  $('applyLabels').innerHTML = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: p }).map(l => `<span class="${l.color}" title="${esc(l.detail)}">${esc(l.title)}</span>`).join('');
 }
 
-// ---------- receive ----------
-async function save() {
-  const rec = { at: new Date().toISOString(), suite: state.label?.suite || null, customer_status: state.match?.status, carrier: state.label?.carrier, tracking: state.label?.tracking,
-    weight: state.label?.weight, sender: state.label?.sender, label_source: state.labelSource, package: state.pkg, package_source: state.pkgSource,
-    destination: country(), hts10: state.htsPick?.hts_code || null, hts_agrees_hs6: !!state.hts?.agrees, labels: shipLabels({ weight: state.label?.weight, fragile: state.label?.fragile, pkg: state.pkg }).map(l => l.title), platform: 'web' };
-  // Recipient name and street stay out of the log: the suite already identifies the customer.
-  if (cloudEnabled) { const ref = await addDoc(collection(db, 'receipts'), { ...rec, createdAt: serverTimestamp() }); state.receiptId = ref.id; }
-  else { const log = JSON.parse(localStorage.getItem('dock.log') || '[]'); log.push(rec); localStorage.setItem('dock.log', JSON.stringify(log.slice(-500))); }
-  stats.recv++; renderStats(); reset();
+async function customs() {
+  const p = S.pkg; $('customsCard').hidden = false;
+  const v = p.destination_verdict || '';
+  $('verdict').className = 'verdict ' + v; $('verdict').textContent = v ? `${v.toUpperCase()} → ${country()}` : '';
+  $('customsFields').innerHTML = [['Goods', p.customs_description], ['Qty', p.quantity], ['Lithium', (p.lithium || 'none').replace('_', ' ')]].map(([k, val]) => `<dt>${k}</dt><dd>${esc(val ?? '—')}</dd>`).join('');
+  $('destNote').textContent = p.destination_note || '';
+  $('htsList').innerHTML = '<span class="muted"><span class="spin"></span>Looking up HTS code…</span>'; $('htsNote').textContent = '';
+  S.hts = await htsClassify(p.customs_description || p.contents, p.hs6);
+  S.htsPick = S.hts?.lines?.[0] || null;
+  renderHts(); refreshPreview();
+}
+function renderHts() {
+  const h = S.hts;
+  if (!h || !h.lines.length) {
+    $('htsList').innerHTML = ''; $('htsNote').className = 'note warn';
+    $('htsNote').textContent = h ? 'No HTS lines found: classify by hand.' : `HTS service unreachable: using Gemini HS-6 ${S.pkg?.hs6 || '—'}`; return;
+  }
+  $('htsList').innerHTML = h.lines.map((c, i) => `<button data-i="${i}" class="${c === S.htsPick ? 'on' : ''}"><span class="radio"></span><span><b>${esc(c.hts_code)}</b><small>${esc(c.description)}</small></span><i>${esc(c.duty_rate || '')}</i></button>`).join('');
+  $('htsList').querySelectorAll('button').forEach(b => b.onclick = () => { S.htsPick = h.lines[+b.dataset.i]; renderHts(); refreshPreview(); });
+  $('htsNote').className = 'note ' + (h.agrees ? 'ok' : 'warn');
+  $('htsNote').textContent = h.agrees ? '✓ CBP rulings classifier agrees with Gemini' : '⚠ Rulings classifier disagrees with Gemini: confirm the code';
 }
 
+// ---------- 3 · put away (rules + live inventory) ----------
+function computePutaway() {
+  S.loc = assignLocation({ suite: S.label?.suite, known: known(), weightLb: pounds(S.label?.weight), pkg: S.pkg }, inStock, layout);
+  const z = ZONES[S.loc.zone];
+  $('putCard').hidden = false;
+  $('loc').style.background = z.color; $('locZone').textContent = z.name; $('locCode').textContent = S.loc.code;
+  $('putZone').textContent = z.name; $('putZone').style.color = z.color;
+  $('putWhy').innerHTML = S.loc.why.map(w => `<li>${esc(w)}</li>`).join('');
+  drawMap($('miniMap'), S.loc.code);
+  S.rec = buildReceipt(S.rec?.rid);
+  refreshPreview();
+}
+
+function buildReceipt(rid = receiptId()) {
+  const l = S.label || {}, p = S.pkg || {};
+  const status = { shelf: 'stored', floor: 'stored', dg: 'dg', cage: 'damage', hold: 'hold' }[S.loc.zone];
+  return {
+    rid, day: today, at: new Date().toISOString(), suite: l.suite || null, customer_status: S.match?.status || 'unknown', destination: country(),
+    carrier: l.carrier || '', tracking: l.tracking || '', weight: l.weight || '', weight_lb: pounds(l.weight), sender: l.sender || '',
+    label_source: S.labelSource, package_source: S.pkgSource, condition: p.condition || '', damage_notes: p.damage_notes || '', contents: p.contents || '',
+    customs_description: p.customs_description || '', quantity: p.quantity ?? 1, size_class: p.size_class || '', lithium: p.lithium || 'none', hs6: p.hs6 || '',
+    hts10: S.htsPick?.hts_code || '', hts_agrees_hs6: !!S.hts?.agrees, destination_verdict: p.destination_verdict || '', handling: p.handling || [],
+    labels: shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title), location: { zone: S.loc.zone, code: S.loc.code }, status, platform: 'web',
+    customer_name: custName(), // printed on the label only; stripped before saving
+  };
+}
+
+let previewSeq = 0;
+async function refreshPreview() {
+  if (!S.loc) return;
+  S.rec = { ...buildReceipt(S.rec?.rid) };
+  const seq = ++previewSeq, html = await receivingLabelHtml(S.rec).catch(e => `<p>${esc(e.message)}</p>`);
+  if (seq !== previewSeq) return;
+  const f = $('labelPreview'); f.srcdoc = previewDoc([html]).replace('--s,1', '--s,' + (f.clientWidth / 384 || 0.5));
+}
+
+async function confirmPutaway() {
+  if (!S.rec) return;
+  const rec = { ...buildReceipt(S.rec.rid) };
+  const { customer_name, ...stored } = rec; // never store the recipient's name; the suite identifies the customer
+  if (cloudEnabled) {
+    // Not awaited: Firestore's persistent cache keeps the write through dead spots and syncs when signal returns.
+    setDoc(doc(db, 'receipts', rec.rid), { ...stored, createdAt: serverTimestamp() }).catch(e => toast('Save failed: ' + e.code));
+  } else {
+    const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]'); all.push(stored); localStorage.setItem('dock.receipts', JSON.stringify(all.slice(-1000))); loadLocal();
+  }
+  setStep('done');
+  ['custCard', 'pkgCard', 'customsCard', 'putCard'].forEach(id => $(id).hidden = true);
+  $('doneCard').hidden = false; $('doneText').textContent = `${rec.rid} → ${rec.location.code}`;
+  $('doneSub').textContent = `${ZONES[rec.location.zone].name} · ${rec.suite || 'no suite'} · ${rec.condition.replace('_', ' ')}`;
+  navigator.vibrate?.(60);
+  say(`Stored. ${spell(rec.location.code)}.`);
+  clearTimeout(nextTimer); nextTimer = setTimeout(() => S.step === 'done' && nextParcel(), 3500);
+}
+let nextTimer;
+
+function nextParcel() {
+  Object.assign(S, { labelB64: null, label: null, match: null, barcode: null, why: [], pkg: null, hts: null, htsPick: null, loc: null, rec: null });
+  resetCards(); setStep('scan');
+}
+function resetCards() { ['custCard', 'pkgCard', 'customsCard', 'putCard', 'doneCard'].forEach(id => $(id).hidden = true); $('consent').hidden = true; }
+
+function markDamaged() {
+  if (!S.pkg) return say('Inspect the parcel first.');
+  S.pkg = { ...S.pkg, condition: 'major_damage', photos_needed: true, damage_notes: S.pkg.damage_notes || 'Marked damaged by the worker' };
+  renderParcel(); computePutaway(); if (S.step !== 'putaway') setStep('putaway');
+  say(`Marked damaged. Damage cage, ${spell(S.loc.code)}.`);
+}
+
+async function printReceiving() { if (S.rec || todayList.length) printLabels([await receivingLabelHtml(S.rec || todayList[0])], 'Receiving label'); }
+function printContents() { if (S.rec) printLabels([contentsLabelHtml(S.rec)], 'Contents label'); }
+
+// ---------- warehouse map ----------
+function occupancy() {
+  const m = new Map();
+  for (const r of inStock) if (r.location?.code) {
+    const key = r.location.zone === 'shelf' ? r.location.code.split('-').slice(0, 2).join('-') : r.location.code;
+    m.set(key, (m.get(key) || 0) + 1);
+  }
+  return m;
+}
+function drawMap(svg, targetCode, { onCell } = {}) {
+  const L = layout, occ = occupancy(), cw = 24, ch = 16, g = 3;
+  const tKey = targetCode && /^[A-Z]-\d\d-\d$/.test(targetCode) ? targetCode.split('-').slice(0, 2).join('-') : targetCode;
+  const out = [];
+  const cell = (x, y, w, h, key, zone, cap) => {
+    const n = occ.get(key) || 0, cls = ['cell', n ? 'used' : '', n >= cap ? 'full' : '', key === tKey ? 'target' : ''].join(' ');
+    out.push(`<rect class="${cls}" data-key="${key}" x="${x}" y="${y}" width="${w}" height="${h}" rx="3" style="${n || key === tKey ? `fill:${ZONES[zone].color}` : ''}"><title>${key}: ${n}</title></rect>`);
+  };
+  // shelf: aisles x bays
+  const sx = 16, sy = 14;
+  out.push(`<text x="${sx}" y="10">CUSTOMER SHELVES</text>`);
+  L.shelf.aisles.forEach((a, ai) => {
+    out.push(`<text x="4" y="${sy + ai * (ch + g) + 11}">${a}</text>`);
+    for (let b = 1; b <= L.shelf.bays; b++) cell(sx + (b - 1) * (cw + g), sy + ai * (ch + g), cw, ch, `${a}-${String(b).padStart(2, '0')}`, 'shelf', L.shelf.levels * L.shelf.perBin);
+  });
+  const fy = sy + L.shelf.aisles.length * (ch + g) + 18, fcols = 6, fw = 30, fh = 22;
+  out.push(`<text x="${sx}" y="${fy - 5}">LARGE BOX FLOOR</text>`);
+  for (let i = 1; i <= L.floor.spots; i++) { const c = (i - 1) % fcols, r = Math.floor((i - 1) / fcols); cell(sx + c * (fw + g), fy + r * (fh + g), fw, fh, `FL-${String(i).padStart(2, '0')}`, 'floor', 1); }
+  const rx = sx + fcols * (fw + g) + 14, small = [['dg', 'DG', 'DANGEROUS GOODS'], ['cage', 'DC', 'DAMAGE CAGE'], ['hold', 'HD', 'HOLD']];
+  small.forEach(([zone, pre, name], zi) => {
+    const y = fy + zi * 34; out.push(`<text x="${rx}" y="${y - 3}">${name}</text>`);
+    for (let i = 1; i <= L[zone].spots; i++) cell(rx + (i - 1) * 15, y, 12, 18, `${pre}-${String(i).padStart(2, '0')}`, zone, 1);
+  });
+  const H = Math.max(fy + Math.ceil(L.floor.spots / fcols) * (fh + g), fy + small.length * 34) + 4;
+  const W = Math.max(sx + L.shelf.bays * (cw + g), rx + Math.max(...small.map(([z]) => L[z].spots)) * 15) + 4;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.innerHTML = out.join('');
+  if (onCell) svg.querySelectorAll('rect').forEach(r => r.onclick = () => onCell(r.dataset.key));
+}
+
+function renderWarehouse() {
+  const byZone = Object.fromEntries(Object.keys(ZONES).map(z => [z, inStock.filter(r => r.location?.zone === z)]));
+  $('legend').innerHTML = Object.entries(ZONES).map(([z, v]) => `<span><i style="background:${v.color}"></i>${v.name} · ${byZone[z].length}</span>`).join('');
+  drawMap($('bigMap'), null, { onCell: key => {
+    const here = inStock.filter(r => r.location?.code === key || r.location?.code?.startsWith(key + '-'));
+    $('cellInfo').hidden = false;
+    $('cellInfo').innerHTML = `<header><h2>${esc(key)}</h2><span class="muted small">${here.length} parcel${here.length === 1 ? '' : 's'}</span></header>` + (here.length ? `<ul class="list">${here.map(row).join('')}</ul>` : '<p class="muted">Empty</p>');
+  } });
+  $('zoneLists').innerHTML = Object.entries(byZone).filter(([, l]) => l.length).map(([z, l]) => `<h3 class="section">${ZONES[z].name} <span>${l.length}</span></h3><ul class="list">${l.map(row).join('')}</ul>`).join('');
+  $('stockCount').textContent = inStock.length || '';
+  if (S.step === 'putaway' && S.loc) drawMap($('miniMap'), S.loc.code);
+}
+const row = r => `<li><div class="l1"><code>${esc(r.suite || '—')}</code>${esc(r.customs_description || r.contents || '')}</div>
+  <span class="loccode" style="background:${ZONES[r.location?.zone]?.color || '#888'}">${esc(r.location?.code || '')}</span>
+  <div class="l2">${esc(r.rid)} · ${esc((r.condition || '').replace('_', ' '))} · ${esc(r.destination || '')}${r.at ? ' · ' + new Date(r.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}</div></li>`;
+
+function renderToday() {
+  $('todayList').innerHTML = todayList.length ? todayList.map(row).join('') : '<li class="muted">Nothing received yet today.</li>';
+  $('todayCount').textContent = todayList.length ? `· ${todayList.length}` : '';
+  $('recvCount').textContent = todayList.length || '';
+}
+function renderMeters() {
+  $('mDevice').textContent = stats.device; $('mCloud').textContent = stats.cloud; $('mPII').textContent = stats.pii;
+  const m = stats.labelMs.slice(-50); $('mAvg').textContent = m.length ? (m.reduce((a, b) => a + b, 0) / m.length / 1000).toFixed(1) + ' s' : '–';
+}
+
+// ---------- live data ----------
+function subscribe() {
+  if (!cloudEnabled) return loadLocal();
+  const sortNew = a => a.sort((x, y) => String(y.at).localeCompare(String(x.at)));
+  onSnapshot(query(collection(db, 'receipts'), where('status', 'in', ['stored', 'dg', 'damage', 'hold'])), { includeMetadataChanges: true }, snap => {
+    inStock = sortNew(snap.docs.map(d => d.data())); renderWarehouse();
+    const pending = snap.metadata.hasPendingWrites;
+    $('sync').textContent = pending ? (navigator.onLine ? 'Syncing…' : 'Offline · saved') : snap.metadata.fromCache ? 'Cached' : 'Live';
+    $('sync').className = 'chip ' + (pending ? 'warn' : snap.metadata.fromCache ? '' : 'ok');
+  }, e => { console.error(e); $('sync').textContent = 'Sync error'; $('sync').className = 'chip warn'; });
+  onSnapshot(query(collection(db, 'receipts'), where('day', '==', today)), snap => { todayList = sortNew(snap.docs.map(d => d.data())); renderToday(); });
+}
+function loadLocal() {
+  const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
+  inStock = all.filter(r => ['stored', 'dg', 'damage', 'hold'].includes(r.status)).reverse();
+  todayList = all.filter(r => r.day === today).reverse();
+  $('sync').textContent = 'Local only'; $('sync').className = 'chip';
+  renderWarehouse(); renderToday();
+}
 async function drainQueue() {
-  while (navigator.onLine && queue.length) {
-    const q = queue.shift(); renderStats();
+  while (navigator.onLine && cloudEnabled && queue.length) {
+    const q = queue.shift();
     const r = await inspectInCloud(q.b64).catch(() => null); if (!r) { queue.unshift(q); break; }
     count(r.source, 0, false);
-    const id = q.receiptKey(); if (id) await updateDoc(doc(db, 'receipts', id), { package: r.data, package_source: 'in_cloud' }).catch(() => {});
+    const rid = q.ridRef(); if (rid) setDoc(doc(db, 'receipts', rid), { condition: r.data.condition, contents: r.data.contents, customs_description: r.data.customs_description, hs6: r.data.hs6, package_source: 'in_cloud' }, { merge: true });
   }
-  renderStats();
 }
 
-function reset() {
-  Object.assign(state, { step: 'label', labelB64: null, label: null, match: null, barcode: null, pkg: null, receiptId: null });
-  state.hts = null; state.htsPick = null; $('customsCard').hidden = true; $('labelsCard').hidden = true;
-  $('result').hidden = true; $('pkgCard').hidden = true; $('save').hidden = true; $('consent').hidden = true;
-  $('snap').textContent = 'Snap label'; $('hint').textContent = 'Point at the shipping label'; setStep();
-  if (stream) { $('video').hidden = false; $('still').hidden = true; }
+// ---------- voice ----------
+async function talk() {
+  if (!canListen) return toast('Voice input is not supported in this browser');
+  const mic = $('mic'); if (mic.classList.contains('live')) return;
+  mic.classList.add('live'); $('voicePanel').hidden = false; $('heard').textContent = ''; $('answer').textContent = 'Listening…';
+  let heard = '';
+  try { heard = await listen({ onPartial: t => $('heard').textContent = t }); }
+  catch (e) { $('answer').textContent = e.message === 'not-allowed' ? 'Microphone blocked: allow it in the browser.' : 'Did not catch that.'; }
+  mic.classList.remove('live');
+  if (!heard) { if ($('answer').textContent === 'Listening…') $('answer').textContent = 'Did not catch that.'; return; }
+  $('heard').textContent = heard;
+  const { cmd, text } = parseCommand(heard);
+  const act = {
+    confirm: () => S.step === 'putaway' ? confirmPutaway() : say('Nothing to put away yet.'),
+    next: () => nextParcel(), repeat: () => repeat(), print: () => printReceiving(), print_contents: () => printContents(),
+    damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
+  }[cmd];
+  if (act) { $('answer').textContent = '✓ ' + cmd.replace('_', ' '); act(); setTimeout(() => $('voicePanel').hidden = true, 1500); return; }
+  $('answer').innerHTML = '<span class="spin"></span>Thinking…';
+  try {
+    const r = await askDock(text, askContext());
+    $('answer').textContent = r.text;
+    $('answer').insertAdjacentHTML('beforeend', ` <span class="src ${r.source}">${r.source === 'on_device' ? 'ON DEVICE' : 'CLOUD'} · ${(r.ms / 1000).toFixed(1)} s</span>`);
+    count(r.source, 0, false); say(r.text, { force: true });
+  } catch (e) { console.error(e); $('answer').textContent = 'Could not answer right now.'; }
+}
+function askContext() {
+  // Customer names stay on the device: include them only when the on-device model will answer.
+  const names = deviceState === 'available' ? Object.fromEntries(customers.map(c => [c.suite, c.name])) : {};
+  const stock = inStock.slice(0, 120).map(r => ({ suite: r.suite, name: names[r.suite], where: `${ZONES[r.location?.zone]?.name} ${r.location?.code}`, condition: r.condition, goods: r.customs_description || r.contents, to: r.destination }));
+  const current = S.label ? { suite: S.label.suite, name: names[S.label.suite], step: S.step, condition: S.pkg?.condition, goods: S.pkg?.customs_description, location: S.loc && `${ZONES[S.loc.zone].name} ${S.loc.code}`, checks: S.why } : null;
+  return { current, in_stock: stock, received_today: todayList.length };
 }
 
 // ---------- ui plumbing ----------
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-function busy(on, msg) { $('snap').disabled = on; if (msg && on) $('hint').innerHTML = `<span class="spin"></span> ${msg}`; else if (!on) $('hint').textContent = state.step === 'label' ? 'Point at the shipping label' : 'Show the whole parcel'; }
-function setStep() { document.querySelectorAll('.step').forEach(b => { b.classList.toggle('active', b.dataset.step === state.step); b.classList.toggle('done', state.step === 'package' && b.dataset.step === 'label'); }); }
-async function take(b64) { if (!b64) return; state.step === 'label' ? doLabel(b64) : doPackage(b64); }
+function srcBadge(el, source, ms) {
+  el.className = 'src ' + source;
+  el.textContent = ({ on_device: 'ON DEVICE', in_cloud: 'CLOUD', queued: 'DRAFT · QUEUED' }[source] || 'ERROR') + (ms ? ` · ${(ms / 1000).toFixed(1)} s` : '');
+}
+function toast(t) { const el = $('toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2600); }
+const SPEAKER = on => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/>${on ? '<path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>' : '<path d="M17 9l5 6M22 9l-5 6"/>'}</svg>`;
+function renderVoiceToggle() { $('voiceToggle').innerHTML = SPEAKER(voiceEnabled()); $('voiceToggle').setAttribute('aria-pressed', voiceEnabled()); }
 
-$('snap').onclick = () => take(frameToB64());
+$('shutter').onclick = () => take(frameToB64());
 $('file').onchange = async e => { const f = e.target.files[0]; if (f) take(await blobToB64(f)); e.target.value = ''; };
-let sampleI = 0;
+const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg1', 'pkg2', 'pkg3'] };
+const sampleI = { scan: 0, inspect: 0 };
 $('sample').onclick = async () => {
-  const list = state.step === 'label' ? ['L03', 'L04', 'L05', 'L06', 'L07'] : ['pkg1', 'pkg2', 'pkg3'];
-  const name = list[sampleI++ % list.length];
-  take(await blobToB64(await (await fetch(`/data/${name}.jpg`)).blob()));
+  const list = SAMPLES[S.step]; if (!list) return;
+  take(await blobToB64(await (await fetch(`/data/${list[sampleI[S.step]++ % list.length]}.jpg`)).blob()));
 };
+$('primary').onclick = () => ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
-  $('consent').hidden = true; busy(true, 'Re-reading label in the cloud…');
-  const r = await rereadLabelInCloud(state.labelB64).catch(() => null); if (!r) return busy(false);
-  stats.pii++; count(r.source, 0, false); applyLabel(r, state.barcode); goPackage();
+  $('consent').hidden = true; setBusy(true, 'Re-reading label in the cloud…');
+  const r = await rereadLabelInCloud(S.labelB64).catch(() => null); setBusy(false);
+  if (!r) return toast('Cloud re-read failed');
+  stats.pii++; count(r.source, r.ms, false); applyLabel(r, S.barcode);
+  if (S.step === 'scan') setStep('inspect');
 };
-$('consentNo').onclick = () => { $('consent').hidden = true; goPackage(); };
-$('save').onclick = save;
-window.addEventListener('online', () => { renderStats(); drainQueue(); });
-window.addEventListener('offline', renderStats);
+$('consentNo').onclick = () => { $('consent').hidden = true; setStep('inspect'); };
+$('printReceiving').onclick = printReceiving;
+$('printContents').onclick = printContents;
+$('mic').onclick = talk;
+$('voiceClose').onclick = () => $('voicePanel').hidden = true;
+$('voiceToggle').onclick = () => { setVoice(!voiceEnabled()); renderVoiceToggle(); toast(voiceEnabled() ? 'Spoken feedback on' : 'Spoken feedback off'); };
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
+  $('actionbar').hidden = b.dataset.tab !== 'receive';
+  if (b.dataset.tab === 'warehouse') renderWarehouse();
+});
+window.addEventListener('online', () => drainQueue());
 
 // ---------- boot ----------
 (async () => {
-  renderStats();
+  renderVoiceToggle(); renderMeters(); setStep('scan');
   await loadSettings(); buildModels();
-  hs = await (await fetch('/data/hs6.json')).json();
-  if (cloudEnabled) { await signIn().catch(() => {}); customers = (await getDocs(collection(db, 'customers')).catch(() => ({ docs: [] }))).docs.map(d => d.data()); }
+  try { if (settings.warehouse_layout) layout = { ...DEFAULT_LAYOUT, ...JSON.parse(settings.warehouse_layout) }; } catch { /* keep defaults */ }
+  if (cloudEnabled) {
+    await signIn().catch(e => console.error('auth', e));
+    customers = (await getDocs(collection(db, 'customers')).catch(() => ({ docs: [] }))).docs.map(d => d.data());
+  }
   if (!customers.length) customers = await (await fetch('/data/demo-customers.json')).json();
-  const st = await deviceStatus();
+  subscribe();
+  deviceState = await deviceStatus();
   const pill = $('device');
-  const label = { available: 'Gemini Nano ready', downloadable: 'Nano: tap to download', downloading: 'Nano downloading…', unavailable: cloudEnabled ? 'No device model · cloud' : 'No device model' }[st] || st;
-  pill.textContent = label; pill.className = 'pill ' + (st === 'available' ? 'ok' : 'warn');
-  if (st === 'downloadable' || st === 'downloading') pill.onclick = () => warmDevice(p => { pill.textContent = `Nano ${Math.round(p * 100)}%`; if (p >= 1) { pill.textContent = 'Gemini Nano ready'; pill.className = 'pill ok'; } });
+  pill.textContent = { available: 'Nano ready', downloadable: 'Get Nano', downloading: 'Nano…', unavailable: 'Cloud only' }[deviceState] || deviceState;
+  pill.className = 'chip ' + (deviceState === 'available' ? 'ok' : deviceState === 'unavailable' ? 'cloud' : 'warn');
+  if (deviceState === 'downloadable' || deviceState === 'downloading') pill.onclick = () => warmDevice(p => {
+    pill.textContent = `Nano ${Math.round(p * 100)}%`; if (p >= 1) { deviceState = 'available'; pill.textContent = 'Nano ready'; pill.className = 'chip ok'; }
+  });
   startCamera();
 })();
-
-// ---------- customs + labels ----------
-const country = () => state.match?.customer?.country || 'unknown';
-
-async function customs(p) {
-  if (!p || p._raw) return;
-  $('customsCard').hidden = false; $('labelsCard').hidden = false;
-  $('dest').textContent = '→ ' + country();
-  $('customsFields').innerHTML = [['Goods', p.customs_description], ['Qty', p.quantity]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v ?? '—')}</dd>`).join('')
-    + (/^unknown$/i.test(p.customs_description || p.contents || '') ? '<dt></dt><dd class="note warn">⚠ Contents unknown: open and inspect, or ask the customer for the invoice.</dd>' : '');
-  const v = p.destination_verdict || '';
-  $('verdict').innerHTML = v ? `<span class="${v === 'restricted' ? 'restrictedv' : v}">${esc(v.toUpperCase())} TO ${esc(country())}</span>` : '';
-  $('destNote').textContent = p.destination_note || '';
-  renderShipLabels();
-  $('htsList').innerHTML = '<span class="spin"></span> Looking up HTS code…'; $('htsNote').textContent = '';
-  const t0 = performance.now();
-  state.hts = await htsClassify(p.customs_description || p.contents, p.hs6);
-  console.info('hts', Math.round(performance.now() - t0), 'ms', state.hts);
-  state.htsPick = state.hts?.lines?.[0] || null;
-  renderHts();
-}
-
-function renderHts() {
-  const h = state.hts;
-  if (!h || !h.lines.length) {
-    $('htsList').innerHTML = ''; $('htsNote').className = 'note warn';
-    $('htsNote').textContent = h ? 'No HTS lines found: check by hand.' : `HTS service unreachable: using Gemini HS-6 ${state.pkg?.hs6 || '—'}`; return;
-  }
-  $('htsList').innerHTML = h.lines.map((c, i) => `<button data-i="${i}" class="${c === state.htsPick ? 'on' : ''}"><span>${c === state.htsPick ? '●' : '○'}</span><span><b>${esc(c.hts_code)}</b><small>${esc(c.description)}${c.duty_rate ? ' · duty ' + esc(c.duty_rate) : ''}</small></span></button>`).join('');
-  $('htsList').querySelectorAll('button').forEach(b => b.onclick = () => { state.htsPick = h.lines[+b.dataset.i]; renderHts(); });
-  $('htsNote').className = 'note ' + (h.agrees ? 'ok' : 'warn');
-  $('htsNote').textContent = h.agrees ? '✓ CBP rulings classifier agrees with Gemini HS-6' : '⚠ rulings classifier disagrees with Gemini: check the pick';
-}
-
-function renderShipLabels() {
-  const ls = shipLabels({ weight: state.label?.weight, fragile: state.label?.fragile, pkg: state.pkg });
-  $('shipLabels').innerHTML = ls.map(l => `<div><b class="${l.color}">${esc(l.title)}</b><span>${esc(l.detail)}</span></div>`).join('');
-}
-
-// 4x6 contents label (CN23-style draft) for the thermal printer.
-function printContentsLabel() {
-  const p = state.pkg || {}, l = state.label || {};
-  const marks = shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title).filter(t => t !== 'CONTENTS');
-  const li = p.lithium === 'battery_only' ? 'UN3480 LITHIUM ION BATTERIES · CARGO AIRCRAFT ONLY'
-    : (p.lithium === 'in_equipment' || p.lithium === 'with_equipment') ? `UN3481 LITHIUM ION BATTERIES ${p.lithium === 'in_equipment' ? 'CONTAINED IN' : 'PACKED WITH'} EQUIPMENT` : '';
-  const w = window.open('', '_blank', 'width=420,height=640');
-  w.document.write(`<!doctype html><title>Contents label</title><style>@page{size:4in 6in;margin:0}body{margin:0;font-family:system-ui;color:#000}
-    .l{width:4in;height:6in;box-sizing:border-box;padding:.2in;display:flex;flex-direction:column;gap:8px}.s{font:800 26px ui-monospace,monospace}.h{font:700 20px ui-monospace,monospace}</style>
-    <div class="l"><b style="font-size:12px">CONTENTS · CUSTOMS DECLARATION (CN23 draft)</b><hr style="width:100%">
-    <div style="display:flex;justify-content:space-between"><span class="s">${esc(l.suite || '')}</span><span class="s">→ ${esc(country())}</span></div>
-    <div style="font-size:18px;font-weight:600">${esc(p.customs_description || p.contents || '')}</div>
-    <div style="display:flex;justify-content:space-between;font-family:ui-monospace">Qty ${esc(p.quantity ?? 1)}<span>${esc(l.weight || '')}</span></div>
-    <div class="h">HS/HTS ${esc(state.htsPick?.hts_code || p.hs6 || '')}</div>
-    ${li ? `<b style="font-size:13px">${li}</b>` : ''}${marks.length ? `<b>${esc(marks.join(' · '))}</b>` : ''}
-    <div style="margin-top:auto;font-size:10px">Viabox · Dock receiving · ${new Date().toLocaleString()}</div></div>`);
-  w.document.close(); w.focus(); w.print();
-}
-$('printLabel').onclick = printContentsLabel;
