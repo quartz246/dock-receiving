@@ -54,3 +54,42 @@ export function escalations({ label, customerMatch, barcode }) {
   if (barcode && label && norm(barcode) !== norm(label.tracking) && !norm(barcode).includes(norm(label.tracking))) why.push('barcode disagrees with printed tracking');
   return why;
 }
+
+// Pounds from a label weight like "11.9 LB" or "5.2 KG".
+export function pounds(w) {
+  const m = String(w || '').toUpperCase().match(/[0-9]+(\.[0-9]+)?/); if (!m) return null;
+  const v = parseFloat(m[0]); return /KG/.test(String(w).toUpperCase()) ? v * 2.20462 : v;
+}
+
+// Which physical labels go on the box. Deterministic rules, not AI (same as the iOS app).
+export function shipLabels({ weight, fragile, pkg }) {
+  const out = [], h = pkg?.handling || [], lb = pounds(weight);
+  if (lb != null && lb >= 50) out.push({ title: 'HEAVY', detail: `${Math.round(lb)} lb · team lift`, color: 'orange' });
+  else if (h.includes('heavy')) out.push({ title: 'HEAVY', detail: 'team lift', color: 'orange' });
+  if (pkg?.lithium === 'in_equipment' || pkg?.lithium === 'with_equipment')
+    out.push({ title: 'LITHIUM BATTERY MARK', detail: `UN3481 · Li-ion ${pkg.lithium === 'in_equipment' ? 'contained in' : 'packed with'} equipment`, color: 'red' });
+  else if (pkg?.lithium === 'battery_only') out.push({ title: 'LITHIUM BATTERY MARK + CAO', detail: 'UN3480 · batteries alone: cargo aircraft only', color: 'red' });
+  else if (h.includes('lithium_battery')) out.push({ title: 'LITHIUM BATTERY MARK', detail: 'UN3481 · check battery type', color: 'red' });
+  if (fragile || h.includes('fragile')) out.push({ title: 'FRAGILE', detail: 'handle with care', color: 'yellow' });
+  if (h.includes('liquid')) out.push({ title: 'THIS SIDE UP', detail: 'liquid inside', color: 'yellow' });
+  out.push({ title: 'CONTENTS', detail: 'CN23 customs contents label', color: 'gray' });
+  return out;
+}
+
+// HTS-10 from the Viabox classifier: lines under Gemini's HS-6 first, then the CBP-rulings classifier as a second opinion.
+const HTS = import.meta.env.VITE_HTS_BASE || 'https://hts.viaboxwarehouse.com';
+export async function htsClassify(description, hs6) {
+  const g = String(hs6 || '').replace(/\D/g, '').slice(0, 6);
+  const get = (path, q) => fetch(`${HTS}${path}?${new URLSearchParams(q)}`, { signal: AbortSignal.timeout(8000) }).then(r => r.ok ? r.json() : Promise.reject(r.status));
+  try {
+    const unknown = !description || /^unknown$/i.test(description);
+    const [lines, indep] = await Promise.all([
+      g.length === 6 ? get('/api/lines', { hs6: g, q: description || '' }).then(d => d.lines) : [],
+      unknown ? [] : get('/api/classify', { q: description }).then(d => d.candidates),
+    ]);
+    const agrees = g.length === 6 && indep.slice(0, 3).some(c => c.hts_digits.startsWith(g));
+    const out = lines.slice(0, 3);
+    if (indep[0] && !out.some(c => c.hts_digits === indep[0].hts_digits)) out.push(indep[0]);
+    return { lines: out, agrees };
+  } catch (e) { console.warn('hts failed', e); return null; }
+}

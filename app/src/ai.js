@@ -41,7 +41,14 @@ Return:
 - handling: flags from fragile, liquid, lithium_battery, aerosol, perfume, magnet, heavy, oversize, perishable
 - restricted: true if this is commonly prohibited or restricted for international air shipping (lithium batteries shipped alone, aerosols, perfume, flammables, weapons parts)
 - packing: one sentence of packing instructions for the international leg (e.g. "repack in double-wall box with 5 cm padding")
-- photos_needed: true if the customer should get damage photos before we ship`;
+- photos_needed: true if the customer should get damage photos before we ship
+- customs_description: plain customs description for a CN23 form, specific about material and use (e.g. "Men's cotton T-shirts")
+- quantity: estimated number of items inside, at least 1
+- lithium: none | in_equipment | with_equipment | battery_only
+- destination_verdict: allowed | restricted | prohibited, for air courier into the destination country, judged by that country's customs prohibitions and dangerous-goods rules
+- destination_note: one sentence: why, and what document, license or carrier rule applies; "" if plainly allowed
+Describe the goods inside, never the shipping box itself. If the box is sealed and nothing printed on it says what is inside,
+set contents and customs_description to "unknown" and hs6 to "".`;
 
 const inspectSchema = Schema.object({
   properties: {
@@ -53,6 +60,11 @@ const inspectSchema = Schema.object({
     restricted: Schema.boolean(),
     packing: Schema.string(),
     photos_needed: Schema.boolean(),
+    customs_description: Schema.string(),
+    quantity: Schema.integer(),
+    lithium: Schema.enumString({ enum: ['none', 'in_equipment', 'with_equipment', 'battery_only'] }),
+    destination_verdict: Schema.enumString({ enum: ['allowed', 'restricted', 'prohibited'] }),
+    destination_note: Schema.string(),
   },
 });
 
@@ -116,5 +128,5 @@ async function run(model, prompt, b64) {
 
 export const readLabel = b64 => run(labelModel, LABEL_PROMPT, b64);
 export const rereadLabelInCloud = b64 => run(cloudLabelModel, LABEL_PROMPT, b64);
-export const inspectInCloud = b64 => run(inspectModel, INSPECT_PROMPT, b64);
+export const inspectInCloud = (b64, country = 'unknown') => run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64);
 export const inspectDraftOnDevice = b64 => run(draftModel, 'Look at this parcel photo. condition: intact, minor_damage, major_damage or no_parcel. contents: likely item or unknown. handling: any of fragile, liquid, lithium_battery, heavy, oversize.', b64);

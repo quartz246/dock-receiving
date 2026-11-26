@@ -2,6 +2,7 @@ import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { collection, addDoc, getDocs, serverTimestamp, doc, updateDoc } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice } from './ai.js';
+import { shipLabels, htsClassify } from './rules.js';
 import { fixTracking, matchCustomer, hsLookup, escalations } from './rules.js';
 
 prepareZXingModule({ overrides: { locateFile: (p, prefix) => (p.endsWith('.wasm') ? '/zxing_reader.wasm' : prefix + p) } });
@@ -100,9 +101,10 @@ async function doPackage(b64) {
     busy(false); $('save').hidden = false; renderStats(); return;
   }
   busy(true, 'Inspecting in the cloud…');
-  const r = await inspectInCloud(b64).catch(e => ({ data: { damage_notes: String(e) }, source: 'error', ms: 0 }));
+  const r = await inspectInCloud(b64, country()).catch(e => ({ data: { damage_notes: String(e) }, source: 'error', ms: 0 }));
   if (r.source !== 'error') count(r.source, 0, false);
   renderPkg(r); busy(false); $('save').hidden = false;
+  if (r.source !== 'error') await customs(r.data);
 }
 
 function renderPkg(r) {
@@ -122,7 +124,8 @@ function renderPkg(r) {
 // ---------- receive ----------
 async function save() {
   const rec = { at: new Date().toISOString(), suite: state.label?.suite || null, customer_status: state.match?.status, carrier: state.label?.carrier, tracking: state.label?.tracking,
-    weight: state.label?.weight, sender: state.label?.sender, label_source: state.labelSource, package: state.pkg, package_source: state.pkgSource };
+    weight: state.label?.weight, sender: state.label?.sender, label_source: state.labelSource, package: state.pkg, package_source: state.pkgSource,
+    destination: country(), hts10: state.htsPick?.hts_code || null, hts_agrees_hs6: !!state.hts?.agrees, labels: shipLabels({ weight: state.label?.weight, fragile: state.label?.fragile, pkg: state.pkg }).map(l => l.title), platform: 'web' };
   // Recipient name and street stay out of the log: the suite already identifies the customer.
   if (cloudEnabled) { const ref = await addDoc(collection(db, 'receipts'), { ...rec, createdAt: serverTimestamp() }); state.receiptId = ref.id; }
   else { const log = JSON.parse(localStorage.getItem('dock.log') || '[]'); log.push(rec); localStorage.setItem('dock.log', JSON.stringify(log.slice(-500))); }
@@ -141,6 +144,7 @@ async function drainQueue() {
 
 function reset() {
   Object.assign(state, { step: 'label', labelB64: null, label: null, match: null, barcode: null, pkg: null, receiptId: null });
+  state.hts = null; state.htsPick = null; $('customsCard').hidden = true; $('labelsCard').hidden = true;
   $('result').hidden = true; $('pkgCard').hidden = true; $('save').hidden = true; $('consent').hidden = true;
   $('snap').textContent = 'Snap label'; $('hint').textContent = 'Point at the shipping label'; setStep();
   if (stream) { $('video').hidden = false; $('still').hidden = true; }
@@ -184,3 +188,61 @@ window.addEventListener('offline', renderStats);
   if (st === 'downloadable' || st === 'downloading') pill.onclick = () => warmDevice(p => { pill.textContent = `Nano ${Math.round(p * 100)}%`; if (p >= 1) { pill.textContent = 'Gemini Nano ready'; pill.className = 'pill ok'; } });
   startCamera();
 })();
+
+// ---------- customs + labels ----------
+const country = () => state.match?.customer?.country || 'unknown';
+
+async function customs(p) {
+  if (!p || p._raw) return;
+  $('customsCard').hidden = false; $('labelsCard').hidden = false;
+  $('dest').textContent = '→ ' + country();
+  $('customsFields').innerHTML = [['Goods', p.customs_description], ['Qty', p.quantity]].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v ?? '—')}</dd>`).join('')
+    + (/^unknown$/i.test(p.customs_description || p.contents || '') ? '<dt></dt><dd class="note warn">⚠ Contents unknown: open and inspect, or ask the customer for the invoice.</dd>' : '');
+  const v = p.destination_verdict || '';
+  $('verdict').innerHTML = v ? `<span class="${v === 'restricted' ? 'restrictedv' : v}">${esc(v.toUpperCase())} TO ${esc(country())}</span>` : '';
+  $('destNote').textContent = p.destination_note || '';
+  renderShipLabels();
+  $('htsList').innerHTML = '<span class="spin"></span> Looking up HTS code…'; $('htsNote').textContent = '';
+  const t0 = performance.now();
+  state.hts = await htsClassify(p.customs_description || p.contents, p.hs6);
+  console.info('hts', Math.round(performance.now() - t0), 'ms', state.hts);
+  state.htsPick = state.hts?.lines?.[0] || null;
+  renderHts();
+}
+
+function renderHts() {
+  const h = state.hts;
+  if (!h || !h.lines.length) {
+    $('htsList').innerHTML = ''; $('htsNote').className = 'note warn';
+    $('htsNote').textContent = h ? 'No HTS lines found: check by hand.' : `HTS service unreachable: using Gemini HS-6 ${state.pkg?.hs6 || '—'}`; return;
+  }
+  $('htsList').innerHTML = h.lines.map((c, i) => `<button data-i="${i}" class="${c === state.htsPick ? 'on' : ''}"><span>${c === state.htsPick ? '●' : '○'}</span><span><b>${esc(c.hts_code)}</b><small>${esc(c.description)}${c.duty_rate ? ' · duty ' + esc(c.duty_rate) : ''}</small></span></button>`).join('');
+  $('htsList').querySelectorAll('button').forEach(b => b.onclick = () => { state.htsPick = h.lines[+b.dataset.i]; renderHts(); });
+  $('htsNote').className = 'note ' + (h.agrees ? 'ok' : 'warn');
+  $('htsNote').textContent = h.agrees ? '✓ CBP rulings classifier agrees with Gemini HS-6' : '⚠ rulings classifier disagrees with Gemini: check the pick';
+}
+
+function renderShipLabels() {
+  const ls = shipLabels({ weight: state.label?.weight, fragile: state.label?.fragile, pkg: state.pkg });
+  $('shipLabels').innerHTML = ls.map(l => `<div><b class="${l.color}">${esc(l.title)}</b><span>${esc(l.detail)}</span></div>`).join('');
+}
+
+// 4x6 contents label (CN23-style draft) for the thermal printer.
+function printContentsLabel() {
+  const p = state.pkg || {}, l = state.label || {};
+  const marks = shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title).filter(t => t !== 'CONTENTS');
+  const li = p.lithium === 'battery_only' ? 'UN3480 LITHIUM ION BATTERIES · CARGO AIRCRAFT ONLY'
+    : (p.lithium === 'in_equipment' || p.lithium === 'with_equipment') ? `UN3481 LITHIUM ION BATTERIES ${p.lithium === 'in_equipment' ? 'CONTAINED IN' : 'PACKED WITH'} EQUIPMENT` : '';
+  const w = window.open('', '_blank', 'width=420,height=640');
+  w.document.write(`<!doctype html><title>Contents label</title><style>@page{size:4in 6in;margin:0}body{margin:0;font-family:system-ui;color:#000}
+    .l{width:4in;height:6in;box-sizing:border-box;padding:.2in;display:flex;flex-direction:column;gap:8px}.s{font:800 26px ui-monospace,monospace}.h{font:700 20px ui-monospace,monospace}</style>
+    <div class="l"><b style="font-size:12px">CONTENTS · CUSTOMS DECLARATION (CN23 draft)</b><hr style="width:100%">
+    <div style="display:flex;justify-content:space-between"><span class="s">${esc(l.suite || '')}</span><span class="s">→ ${esc(country())}</span></div>
+    <div style="font-size:18px;font-weight:600">${esc(p.customs_description || p.contents || '')}</div>
+    <div style="display:flex;justify-content:space-between;font-family:ui-monospace">Qty ${esc(p.quantity ?? 1)}<span>${esc(l.weight || '')}</span></div>
+    <div class="h">HS/HTS ${esc(state.htsPick?.hts_code || p.hs6 || '')}</div>
+    ${li ? `<b style="font-size:13px">${li}</b>` : ''}${marks.length ? `<b>${esc(marks.join(' · '))}</b>` : ''}
+    <div style="margin-top:auto;font-size:10px">Viabox · Dock receiving · ${new Date().toLocaleString()}</div></div>`);
+  w.document.close(); w.focus(); w.print();
+}
+$('printLabel').onclick = printContentsLabel;

@@ -36,3 +36,13 @@ footer { position:fixed; left:0; right:0; bottom:0; display:flex; gap:4px; justi
 .meter:first-child b { color:var(--dev); } .meter:nth-child(2) b { color:var(--cloud); }
 .net { position:absolute; top:-22px; right:10px; font-size:11px; color:var(--warn); }
 .spin { display:inline-block; width:14px; height:14px; border:2px solid var(--dim); border-top-color:transparent; border-radius:50%; animation:s 1s linear infinite; vertical-align:-2px; } @keyframes s { to { transform:rotate(360deg); } }
+
+.hts button { display:flex; gap:8px; width:100%; text-align:left; background:none; border:1px solid var(--line); border-radius:8px; padding:8px; margin-top:6px; color:inherit; }
+.hts button.on { border-color:var(--ok, #3c6); }
+.hts b { font-family:ui-monospace,monospace; } .hts small { color:var(--dim); display:block; }
+.note { font-size:12px; margin-top:6px; } .note.ok { color:var(--ok, #3c6); } .note.warn { color:#f93; }
+.shiplabels div { display:flex; gap:8px; align-items:center; margin-top:6px; font-size:13px; }
+.shiplabels b { min-width:150px; padding:5px 7px; border-radius:6px; font-size:12px; }
+.shiplabels .red { background:#c33a; } .shiplabels .orange { background:#e80a; } .shiplabels .yellow { background:#cc3a; color:#000; } .shiplabels .gray { background:#8886; }
+#printLabel { width:100%; margin-top:10px; }
+.flags .allowed { background:#2a6; color:#fff; } .flags .prohibited { background:var(--bad); color:#fff; } .flags .restrictedv { background:#e80; color:#000; }
