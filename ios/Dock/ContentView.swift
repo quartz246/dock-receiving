@@ -1,12 +1,20 @@
 import SwiftUI
 import FoundationModels
 
+// MARK: - Receiving flow model
+
 @MainActor
 @Observable
 final class Dock {
-    enum Step { case label, package }
-    var step: Step = .label
-    var photo: UIImage?
+    enum Step: Int, CaseIterable, Hashable {
+        case scan, inspect, putAway, done
+        var title: String { ["Scan label", "Inspect", "Put away", "Done"][rawValue] }
+    }
+    struct Saved: Hashable { let rid: String; let code: String; let zone: Zone }
+
+    var step: Step = .scan
+    var labelPhoto: UIImage?
+    var packagePhoto: UIImage?
     var busy: String?
     var error: String?
 
@@ -14,30 +22,87 @@ final class Dock {
     var match: Rules.Match = .unknown
     var why: [String] = []
     var inspection: InspectResult?
+    var inspectFailed = false
     var hts: [HtsCandidate]?      // nil = not asked / unreachable
     var htsPick: HtsCandidate?
     var htsTried = false
+    var htsAgrees = false
+    var markedDamaged = false     // worker override ("damaged" by voice or button)
+    var location: Warehouse.Decision?
+    var rid = ""
+    var receivingImage: UIImage?
+    var saved: Saved?
+    var savedCount = 0            // haptic trigger
+    var queued: [CGImage] = []
+
+    // voice panel
+    var voiceHeard: String?
+    var voiceAnswer: String?
+    var voiceSource: Source?
+    var voiceMs: Int?
+    var voiceBusy = false
+
+    let inventory = Inventory.shared
+    let received = ReceivedLog.shared
+    let speaker = Speaker.shared
 
     var customer: Rules.Customer? {
         switch match { case .match(let c), .corrected(let c, _), .nameMismatch(let c): c; case .unknown: nil }
     }
     var country: String { customer?.country ?? "unknown" }
+    var countryName: String {
+        guard let c = customer?.country else { return "UNKNOWN" }
+        return (Locale.current.localizedString(forRegionCode: c) ?? c).uppercased()
+    }
+    /// "Marco O." — first name + last initial, never the full name or street.
+    var shortName: String {
+        let full = customer?.name ?? label?.read.recipient ?? ""
+        let parts = full.split(separator: " ").map(String.init)
+        guard let first = parts.first else { return "" }
+        if parts.count > 1, let i = parts.last?.first { return "\(first) \(i)." }
+        return first
+    }
+    var condition: String { markedDamaged ? "major_damage" : inspection?.inspection.condition ?? "pending" }
+    var pkg: Warehouse.Pkg? {
+        var p = inspection.map { Warehouse.Pkg($0.inspection) }
+        if markedDamaged { p = p ?? Warehouse.Pkg(); p?.condition = "major_damage" }
+        return p
+    }
     var shipLabels: [Rules.ShipLabel] {
         guard let i = inspection?.inspection else { return [] }
         return Rules.labels(weight: label?.read.weight ?? "", fragile: label?.read.fragile ?? false, inspection: i)
     }
-    var queued: [CGImage] = []
+    /// Black boxes on the receiving label.
+    var marks: [String] {
+        let t = shipLabels.map(\.title)
+        var m: [String] = []
+        if t.contains("HEAVY") { m.append("HEAVY") }
+        if t.contains(where: { $0.hasPrefix("LITHIUM") }) { m.append("LITHIUM") }
+        if t.contains("FRAGILE") { m.append("FRAGILE") }
+        if condition == "major_damage" || condition == "minor_damage" { m.append("DAMAGED") }
+        if location?.zone == .hold { m.append("HOLD") }
+        return m
+    }
 
     // live counters, kept across launches
     var nDevice = 0
     var nCloud = 0
     var nPII = 0
     var nRecv = 0
-    var labelMs: [Int] = []
-    private let ud = UserDefaults.standard
+    var labelMsSum = 0
+    var labelMsCount = 0
+    var avgLabelRead: String { labelMsCount == 0 ? "–" : String(format: "%.1f s", Double(labelMsSum) / Double(labelMsCount) / 1000) }
+    @ObservationIgnored private let ud = UserDefaults.standard
 
-    init() { nDevice = ud.integer(forKey: "nDevice"); nCloud = ud.integer(forKey: "nCloud"); nPII = ud.integer(forKey: "nPII"); nRecv = ud.integer(forKey: "nRecv") }
-    private func persist() { ud.set(nDevice, forKey: "nDevice"); ud.set(nCloud, forKey: "nCloud"); ud.set(nPII, forKey: "nPII"); ud.set(nRecv, forKey: "nRecv") }
+    init() {
+        nDevice = ud.integer(forKey: "nDevice"); nCloud = ud.integer(forKey: "nCloud"); nPII = ud.integer(forKey: "nPII"); nRecv = ud.integer(forKey: "nRecv")
+        labelMsSum = ud.integer(forKey: "labelMsSum"); labelMsCount = ud.integer(forKey: "labelMsCount")
+        Listener.shared.onFinal = { [weak self] text in self?.handleVoice(text) }
+    }
+    private func persist() {
+        ud.set(nDevice, forKey: "nDevice"); ud.set(nCloud, forKey: "nCloud"); ud.set(nPII, forKey: "nPII"); ud.set(nRecv, forKey: "nRecv")
+        ud.set(labelMsSum, forKey: "labelMsSum"); ud.set(labelMsCount, forKey: "labelMsCount")
+    }
     func bump(_ s: Source, label: Bool) {
         if s == .onDevice { nDevice += 1 } else { nCloud += 1 }
         if label && s == .cloud { nPII += 1 }
@@ -46,9 +111,10 @@ final class Dock {
 
     /// Re-checked every few seconds: the model can finish downloading while the app is open.
     var deviceModel = Dock.modelStatus()
+    var deviceReady = SystemLanguageModel.default.isAvailable
     func watchModel() async {
         while !Task.isCancelled {
-            deviceModel = Dock.modelStatus()
+            deviceModel = Dock.modelStatus(); deviceReady = SystemLanguageModel.default.isAvailable
             try? await Task.sleep(for: .seconds(3))
         }
     }
@@ -62,10 +128,15 @@ final class Dock {
         }
     }
 
+    // MARK: Step 1 · scan label
+
     func take(_ img: UIImage) {
-        photo = img
         guard let cg = img.uprightCG() else { return }
-        step == .label ? readLabel(cg) : inspect(cg)
+        switch step {
+        case .scan: labelPhoto = img; readLabel(cg)
+        case .inspect: packagePhoto = img; inspect(cg)
+        default: break
+        }
     }
 
     func readLabel(_ cg: CGImage, forceCloud: Bool = false) {
@@ -79,27 +150,66 @@ final class Dock {
                 match = Rules.matchCustomer(Rules.customers, suite: read.suite, name: read.recipient)
                 if case let .corrected(c, _) = match { read.suite = c.suite }
                 r = LabelResult(read: read, ms: r.ms, source: r.source, ocr: r.ocr, barcodes: r.barcodes)
-                label = r; labelMs.append(r.ms); bump(r.source, label: true)
+                label = r; labelMsSum += r.ms; labelMsCount += 1; bump(r.source, label: true)
                 why = Rules.escalations(label: read, match: match, barcodes: r.barcodes)
-                if why.isEmpty || !Cloud.enabled || r.source == .cloud { step = .package }
-            } catch { self.error = error.localizedDescription }
+                if why.isEmpty { speaker.say("\(shortName), suite \(Speaker.spell(read.suite))") }
+                else { speaker.say("Check the label. " + why.joined(separator: ". ")) }
+                if why.isEmpty || !Cloud.enabled || r.source == .cloud { step = .inspect }
+            } catch {
+                self.error = error.localizedDescription
+                speaker.say("Could not read the label.")
+            }
         }
     }
 
+    // MARK: Step 2 · inspect
+
     func inspect(_ cg: CGImage) {
-        busy = "Inspecting in the cloud…"; error = nil
+        busy = "Inspecting in the cloud…"; error = nil; inspectFailed = false
         Task {
             defer { busy = nil }
-            do { let r = try await Engine.inspect(cg, country: country); inspection = r; bump(.cloud, label: false); await classify(r.inspection) }
-            catch {
+            do {
+                let r = try await Engine.inspect(cg, country: country)
+                inspection = r; bump(.cloud, label: false); announceInspection(); await classify(r.inspection)
+            } catch {
                 let cloudErr = error.localizedDescription
                 queued.append(cg)
                 busy = "Cloud unavailable · checking on this phone…"
                 if let r = try? await Engine.inspectOnDevice(cg, country: country) {
-                    inspection = r; bump(.onDevice, label: false); await classify(r.inspection)
+                    inspection = r; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
-                } else { self.error = "Package check queued: \(cloudErr)" }
+                    announceInspection(prefix: "Cloud unavailable. Preliminary check on this phone.")
+                    await classify(r.inspection)
+                } else {
+                    inspectFailed = true
+                    self.error = "Package check queued: \(cloudErr)"
+                    speaker.say("Cloud unavailable. Package check queued.")
+                }
             }
+        }
+    }
+
+    func announceInspection(prefix: String = "") {
+        guard let i = inspection?.inspection else { return }
+        var parts = [prefix, conditionText(condition)]
+        let t = shipLabels.map(\.title)
+        var marks: [String] = []
+        if t.contains("HEAVY") { marks.append("heavy") }
+        if t.contains(where: { $0.hasPrefix("LITHIUM") }) { marks.append("lithium") }
+        if t.contains("FRAGILE") { marks.append("fragile") }
+        if t.contains("THIS SIDE UP") { marks.append("this side up") }
+        if !marks.isEmpty { parts.append(marks.joined(separator: ", ")) }
+        if i.destinationVerdict == "prohibited" { parts.append("Prohibited for \(countryName.capitalized)") }
+        speaker.say(parts.filter { !$0.isEmpty }.joined(separator: ". "))
+    }
+
+    func conditionText(_ c: String) -> String {
+        switch c {
+        case "intact": "Intact"
+        case "minor_damage": "Minor damage"
+        case "major_damage": "Major damage"
+        case "no_parcel": "No parcel in the photo"
+        default: "Not inspected"
         }
     }
 
@@ -111,219 +221,959 @@ final class Dock {
         hts = r?.lines; htsAgrees = r?.agrees ?? false; htsTried = true
         htsPick = r?.lines.first
     }
-    var htsAgrees = false
 
-    func receive() {
-        let l = label?.read; let p = inspection?.inspection
-        let rec: [String: Any] = [
-            "suite": l?.suite ?? "", "carrier": l?.carrier ?? "", "tracking": l?.tracking ?? "", "weight": l?.weight ?? "",
-            "sender": l?.sender ?? "", "label_source": label?.source.rawValue ?? "",
-            "condition": p?.condition ?? "pending", "contents": p?.contents ?? "", "hs6": p?.hs6 ?? "",
-            "handling": p?.handling ?? [], "restricted": p?.restricted ?? false, "platform": "ios",
-            "customs_description": p?.customsDescription ?? "", "quantity": p?.quantity ?? 0, "lithium": p?.lithium ?? "",
+    var canPutAway: Bool { step == .inspect && busy == nil && (inspection != nil || inspectFailed) }
+
+    // MARK: Step 3 · put away
+
+    func goPutAway() {
+        guard label != nil else { return }
+        if rid.isEmpty { rid = Warehouse.receiptId() }
+        place()
+        step = .putAway
+        announceLocation()
+    }
+
+    /// Deterministic rules over the live inventory decide the location.
+    private func place() {
+        location = Warehouse.assignLocation(suite: label?.read.suite ?? "", known: customer != nil,
+                                            weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock)
+        receivingImage = renderReceivingLabel()
+        if let l = location { log.notice("[Dock] put away \(self.rid, privacy: .public) -> \(l.code, privacy: .public) (\(l.why.joined(separator: "; "), privacy: .public))") }
+    }
+
+    func announceLocation() {
+        guard let l = location else { return }
+        var s = "\(l.zone.name), \(Speaker.spell(l.code))"
+        if l.zone != .shelf && l.zone != .floor { s += ". " + l.why.joined(separator: ". ") }
+        speaker.say(s)
+    }
+
+    func markDamaged() {
+        guard step == .inspect || step == .putAway else { speaker.say("Scan a label first."); return }
+        markedDamaged = true
+        if step == .putAway { place(); speaker.say("Marked damaged."); announceLocation() }
+        else { speaker.say("Marked damaged. Goes to the damage cage unless it is on hold.") }
+    }
+
+    func confirm() {
+        guard step == .putAway, let loc = location, let l = label?.read else { speaker.say("Nothing to put away yet."); return }
+        let p = inspection?.inspection
+        let weightLb: Any = Rules.pounds(l.weight).map { ($0 * 10).rounded() / 10 as Any } ?? NSNull()
+        var doc: [String: Any] = [
+            "rid": rid, "suite": l.suite, "carrier": l.carrier, "tracking": l.tracking,
+            "weight_lb": weightLb,
+            "label_source": label?.source.stored ?? "", "package_source": inspection?.source.stored ?? "",
+            "condition": condition, "contents": p?.contents ?? "", "customs_description": p?.customsDescription ?? "",
+            "quantity": p?.quantity ?? 0, "size_class": p?.sizeClass ?? "", "lithium": p?.lithium ?? "",
+            "hs6": p?.hs6 ?? "", "handling": p?.handling ?? [],
             "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "destination": country,
             "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
+            "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
         ]
-        Cloud.saveReceipt(rec)
+        if markedDamaged { doc["damage_marked_by_worker"] = true }
+        // Same as the web: `at` = new Date().toISOString(), `day` = its first 10 chars (UTC); the Today list queries `day`.
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
+        let at = iso.string(from: Date())
+        doc["at"] = at; doc["day"] = String(at.prefix(10))
+        Cloud.saveReceipt(id: rid, doc)
+        inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition))
+        received.add(.init(id: rid, suite: l.suite, carrier: l.carrier, trackingTail: String(l.tracking.suffix(6)), zone: loc.zone.rawValue,
+                           code: loc.code, condition: condition, labelSource: label?.source.rawValue ?? "",
+                           packageSource: inspection?.source.rawValue ?? "", labelMs: label?.ms, at: Date()))
         nRecv += 1; persist()
-        step = .label; photo = nil; label = nil; inspection = nil; hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
+        saved = Saved(rid: rid, code: loc.code, zone: loc.zone)
+        savedCount += 1
+        step = .done
+        speaker.say("Saved.")
+        let token = savedCount
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if step == .done && savedCount == token { next() }
+        }
+    }
+
+    // MARK: Step 4 · done
+
+    func next() {
+        step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
+        hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
+        markedDamaged = false; location = nil; rid = ""; receivingImage = nil
+    }
+
+    func cancel() {
+        next(); saved = nil
+        speaker.say("Cancelled. Scan the next label.")
+    }
+
+    // MARK: Labels
+
+    func renderReceivingLabel() -> UIImage? {
+        guard let l = label?.read, let loc = location else { return nil }
+        let view = ReceivingLabel(rid: rid, suite: l.suite, name: shortName, country: countryName, code: loc.code, zoneName: loc.zone.name,
+                                  carrier: l.carrier, trackingTail: String(l.tracking.suffix(6)), weight: l.weight, date: Date(),
+                                  marks: marks, barcode: Barcode.code128(rid, scale: 1))
+        let r = ImageRenderer(content: view)
+        r.scale = 3
+        return r.uiImage
+    }
+
+    func contentsLabelImage() -> UIImage? {
+        guard let p = inspection?.inspection else { return nil }
+        let r = ImageRenderer(content: ContentsLabel(suite: label?.read.suite ?? "", country: country, goods: p.customsDescription,
+                                                     qty: p.quantity, hts: htsPick?.hts_code ?? p.hs6, weight: label?.read.weight ?? "",
+                                                     lithium: p.lithium, marks: shipLabels.map(\.title).filter { $0 != "CONTENTS" }))
+        r.scale = 3
+        return r.uiImage
+    }
+
+    // MARK: Voice
+
+    func handleVoice(_ text: String) {
+        voiceHeard = text; voiceAnswer = nil; voiceSource = nil; voiceMs = nil
+        let t = text.lowercased()
+        let words = t.split(whereSeparator: { !$0.isLetter }).map(String.init)
+        func has(_ w: String) -> Bool { t.range(of: "\\b\(w)\\b", options: .regularExpression) != nil }
+        // Short utterances are commands; anything longer is a question.
+        if words.count <= 4 {
+            if has("cancel") { log.notice("[Dock] voice command cancel"); voiceAnswer = "Cancelled"; cancel(); return }
+            if has("confirm") || has("put away") || has("putaway") {
+                log.notice("[Dock] voice command confirm"); voiceAnswer = "Confirm put away"
+                if step == .inspect && canPutAway { goPutAway() } else { confirm() }
+                return
+            }
+            if has("next") {
+                log.notice("[Dock] voice command next"); voiceAnswer = "Next"
+                switch step {
+                case .done: next(); speaker.say("Scan the next label.")
+                case .inspect where canPutAway: goPutAway()
+                case .putAway: confirm()
+                default: speaker.say(step == .scan ? "Scan the label first." : "Still inspecting.")
+                }
+                return
+            }
+            if has("repeat") || has("again") { log.notice("[Dock] voice command repeat"); voiceAnswer = "Repeat"; speaker.repeatLast(); return }
+            if has("print") && (has("contents") || has("content") || has("customs")) {
+                log.notice("[Dock] voice command print contents"); voiceAnswer = "Print contents label"
+                if let img = contentsLabelImage() { Printer.print(img, name: "Contents \(label?.read.suite ?? "")") } else { speaker.say("Inspect the parcel first.") }
+                return
+            }
+            if has("print") {
+                log.notice("[Dock] voice command print label"); voiceAnswer = "Print receiving label"
+                if step == .inspect && canPutAway { goPutAway() }
+                if let img = receivingImage { Printer.print(img, name: "Receiving \(rid)") } else { speaker.say("Scan and inspect the parcel first.") }
+                return
+            }
+            if has("damaged") || has("damage") || has("broken") || has("crushed") {
+                log.notice("[Dock] voice command damaged"); voiceAnswer = "Marked damaged"; markDamaged(); return
+            }
+        }
+        ask(text)
+    }
+
+    func ask(_ q: String) {
+        voiceBusy = true
+        let context = askContext()
+        Task {
+            defer { voiceBusy = false }
+            do {
+                let r = try await Engine.ask(q, context: context)
+                voiceAnswer = r.answer; voiceSource = r.source; voiceMs = r.ms
+                speaker.say(r.answer)
+            } catch {
+                log.error("[Dock] voice ask failed: \(String(reflecting: error), privacy: .public)")
+                voiceAnswer = "No model could answer: \(error.localizedDescription)"
+                speaker.say("Sorry, I could not answer that.")
+            }
+        }
+    }
+
+    /// Compact JSON for the question model. Suites and locations only: no names, no streets.
+    func askContext() -> String {
+        let stock = inventory.items.values.sorted { $0.code < $1.code }
+        var zones: [String: Int] = [:]
+        for z in Zone.allCases { zones[z.rawValue] = inventory.count(z) }
+        // The on-device model has a small context window: list at most 150 parcels and say so.
+        let listed = stock.prefix(150).map { ["suite": $0.suite, "zone": $0.zone, "code": $0.code, "condition": $0.condition] }
+        var cur: [String: Any] = ["step": step.title]
+        if let l = label?.read { cur["suite"] = l.suite; cur["carrier"] = l.carrier; cur["weight"] = l.weight; cur["destination"] = country }
+        if !why.isEmpty { cur["escalations"] = why }
+        if let i = inspection?.inspection {
+            cur["condition"] = condition; cur["contents"] = i.contents; cur["size_class"] = i.sizeClass; cur["lithium"] = i.lithium
+            cur["destination_verdict"] = i.destinationVerdict; cur["destination_note"] = i.destinationNote
+        }
+        if let loc = location { cur["location"] = ["zone": loc.zone.rawValue, "code": loc.code, "why": loc.why] as [String: Any] }
+        cur["labels_to_apply"] = shipLabels.map(\.title)
+        let ctx: [String: Any] = [
+            "in_stock_total": stock.count, "in_stock_listed": listed.count, "in_stock_by_zone": zones,
+            "in_stock": Array(listed), "received_today": received.today.count, "current_parcel": cur,
+        ]
+        guard let d = try? JSONSerialization.data(withJSONObject: ctx, options: [.sortedKeys]) else { return "{}" }
+        return String(decoding: d, as: UTF8.self)
     }
 }
 
+// MARK: - Root
+
+extension Color {
+    init(hex: UInt32) { self.init(red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255, blue: Double(hex & 0xff) / 255) }
+}
+extension Zone { var color: Color { Color(hex: hex) } }
+
 struct ContentView: View {
     @State private var dock = Dock()
+    @State private var tab = 0
+
+    var body: some View {
+        TabView(selection: $tab) {
+            Tab("Receive", systemImage: "barcode.viewfinder", value: 0) { ReceiveView(dock: dock) }
+            Tab("Warehouse", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
+            Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
+        }
+        .tint(Color(hex: 0x5aa9ff))
+        .task { await dock.watchModel() }
+    }
+}
+
+// MARK: - Shared pieces
+
+struct BigButton: ButtonStyle {
+    var color: Color = Color(hex: 0x5aa9ff)
+    var prominent = true
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .padding(.horizontal, 12)
+            .foregroundStyle(prominent ? Color.black : color)
+            .background(prominent ? color : color.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(prominent ? .clear : color.opacity(0.5)))
+            .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.35)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+extension View {
+    func card() -> some View {
+        padding(16).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+struct CardHeader: View {
+    let title: String
+    var source: Source? = nil
+    var ms: Int? = nil
+    var trailing: String? = nil
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title).font(.caption.bold()).foregroundStyle(.secondary).tracking(1)
+            Spacer()
+            if let trailing { Text(trailing).font(.caption.bold()) }
+            if let source { SourceBadge(source: source) }
+            if let ms { Text(String(format: "%.1f s", Double(ms) / 1000)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+struct SourceBadge: View {
+    let source: Source
+    var body: some View {
+        let c: Color = source == .onDevice ? .green : Color(hex: 0x5aa9ff)
+        Label(source.rawValue, systemImage: source == .onDevice ? "iphone" : "cloud")
+            .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 4)
+            .background(c.opacity(0.18), in: Capsule()).foregroundStyle(c)
+            .accessibilityLabel(source == .onDevice ? "Read on this phone" : "Checked in the cloud")
+    }
+}
+
+struct Chip: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text).font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 5)
+            .background(color.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+struct Row: View {
+    let key: String
+    let value: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(key).foregroundStyle(.secondary).frame(width: 84, alignment: .leading)
+            Text(value.isEmpty ? "—" : value).font(.callout.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+        }.font(.callout).accessibilityElement(children: .combine)
+    }
+}
+
+struct StepBar: View {
+    let step: Dock.Step
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Dock.Step.allCases, id: \.self) { s in
+                let done = s.rawValue < step.rawValue || step == .done
+                let current = s == step
+                VStack(alignment: .leading, spacing: 6) {
+                    Capsule().fill(done ? Color.green : current ? Color(hex: 0x5aa9ff) : .white.opacity(0.15)).frame(height: 5)
+                    HStack(spacing: 4) {
+                        Image(systemName: done ? "checkmark.circle.fill" : "\(s.rawValue + 1).circle\(current ? ".fill" : "")")
+                        Text(s.title).lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .font(.caption.weight(current ? .bold : .medium))
+                    .foregroundStyle(done ? Color.green : current ? Color.primary : Color.secondary)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Step \(step.rawValue + 1) of 4: \(step.title)")
+        .animation(.snappy, value: step)
+    }
+}
+
+struct VoiceToggle: View {
+    let speaker = Speaker.shared
+    var body: some View {
+        Button { speaker.on.toggle() } label: {
+            Image(systemName: speaker.on ? "speaker.wave.2.fill" : "speaker.slash.fill").frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel(speaker.on ? "Spoken announcements on" : "Spoken announcements off")
+    }
+}
+
+/// Push-to-talk mic + the last command / question and its answer.
+struct VoiceBar: View {
+    let dock: Dock
+    let listener = Listener.shared
+    var body: some View {
+        VStack(spacing: 8) {
+            if dock.voiceHeard != nil || listener.listening || listener.error != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(listener.listening ? "LISTENING" : "ASK DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
+                        if listener.listening && listener.onDevice { Text("on this phone").font(.caption2).foregroundStyle(.green) }
+                        Spacer()
+                        if let s = dock.voiceSource { SourceBadge(source: s) }
+                        if let ms = dock.voiceMs { Text(String(format: "%.1f s", Double(ms) / 1000)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                        if !listener.listening {
+                            Button { dock.voiceHeard = nil; dock.voiceAnswer = nil; listener.error = nil } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
+                            }.accessibilityLabel("Close")
+                        }
+                    }
+                    if let e = listener.error { Text(e).font(.footnote).foregroundStyle(.orange) }
+                    let heard = listener.listening ? listener.transcript : (dock.voiceHeard ?? "")
+                    if !heard.isEmpty { Text("“\(heard)”").font(.callout.italic()) }
+                    if dock.voiceBusy { HStack { ProgressView(); Text("Thinking…").font(.footnote).foregroundStyle(.secondary) } }
+                    if let a = dock.voiceAnswer, !listener.listening { Text(a).font(.callout.weight(.semibold)) }
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            HStack(spacing: 12) {
+                Text(listener.listening ? "Listening… say confirm, next, repeat, print label, damaged, or ask a question" : "Tap the mic: confirm · next · repeat · print label · damaged · or ask")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                Button { listener.toggle() } label: {
+                    Image(systemName: listener.listening ? "waveform" : "mic.fill")
+                        .font(.title2.bold()).frame(width: 60, height: 60)
+                        .foregroundStyle(listener.listening ? Color.black : Color.white)
+                        .background(listener.listening ? Color.red : Color.white.opacity(0.14), in: Circle())
+                        .symbolEffect(.variableColor.iterative, isActive: listener.listening)
+                }
+                .accessibilityLabel(listener.listening ? "Stop listening" : "Talk to Dock")
+            }
+        }
+        .padding(.horizontal).padding(.top, 8).padding(.bottom, 6)
+        .background(.bar)
+        .animation(.snappy, value: listener.listening)
+        .animation(.snappy, value: dock.voiceHeard)
+        .sensoryFeedback(.start, trigger: listener.listening)
+    }
+}
+
+// MARK: - Receive tab
+
+struct ReceiveView: View {
+    let dock: Dock
     @State private var showCamera = false
     @State private var sample = 0
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    steps
-                    viewer
-                    HStack {
-                        Button { showCamera = true } label: {
-                            Text(dock.step == .label ? "Snap label" : "Snap package").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-                        }.buttonStyle(.borderedProminent).disabled(dock.busy != nil)
-                        Button("Sample") { loadSample() }.buttonStyle(.bordered).disabled(dock.busy != nil)
-                    }
-                    if let e = dock.error { Text(e).font(.footnote).foregroundStyle(.orange) }
-                    if let l = dock.label { labelCard(l) }
-                    if let p = dock.inspection { packageCard(p); customsCard(p.inspection); labelsCard(p.inspection) }
-                    if dock.label != nil && dock.step == .package {
-                        Button { dock.receive() } label: { Text("Receive & next").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6) }
-                            .buttonStyle(.borderedProminent).tint(.green)
-                    }
-                }.padding()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 16) {
+                        StepBar(step: dock.step).id("top")
+                        switch dock.step {
+                        case .scan: scanStep
+                        case .inspect: inspectStep
+                        case .putAway: putAwayStep
+                        case .done: doneStep
+                        }
+                    }.padding()
+                }
+                .onChange(of: dock.step) { withAnimation { proxy.scrollTo("top", anchor: .top) } }
             }
-            .safeAreaInset(edge: .bottom) { meters }
-            .navigationTitle("Dock")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Text(dock.deviceModel).font(.caption2).foregroundStyle(.green) } }
-            .task { await dock.watchModel() }
-            .sheet(isPresented: $showCamera) { CameraPicker { dock.take($0) }.ignoresSafeArea() }
-        }
-    }
-
-    var steps: some View {
-        HStack {
-            stepChip("1 · Label", active: dock.step == .label, done: dock.step == .package)
-            stepChip("2 · Package", active: dock.step == .package, done: false)
-        }
-    }
-    func stepChip(_ t: String, active: Bool, done: Bool) -> some View {
-        Text(t).font(.subheadline.bold()).frame(maxWidth: .infinity).padding(10)
-            .foregroundStyle(done ? .green : active ? .primary : .secondary)
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(done ? .green : active ? .primary : .secondary.opacity(0.4)))
-    }
-
-    var viewer: some View {
-        ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: 14).fill(.black).aspectRatio(4 / 3, contentMode: .fit)
-            if let p = dock.photo { Image(uiImage: p).resizable().scaledToFill().frame(maxWidth: .infinity).aspectRatio(4 / 3, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 14)) }
-            HStack {
-                if dock.busy != nil { ProgressView().tint(.white) }
-                Text(dock.busy ?? (dock.step == .label ? "Point at the shipping label" : "Show the whole parcel")).foregroundStyle(.white)
-            }.padding(10).frame(maxWidth: .infinity).background(.black.opacity(0.55))
-        }.clipShape(RoundedRectangle(cornerRadius: 14))
-    }
-
-    func badge(_ s: Source) -> some View {
-        Text(s.rawValue).font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-            .background((s == .onDevice ? Color.green : Color.blue).opacity(0.2), in: RoundedRectangle(cornerRadius: 6))
-            .foregroundStyle(s == .onDevice ? .green : .blue)
-    }
-
-    func labelCard(_ l: LabelResult) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("LABEL").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); badge(l.source); Text(String(format: "%.1f s", Double(l.ms) / 1000)).font(.caption).foregroundStyle(.secondary) }
-            Text(customerName(l)).font(.title.bold())
-            Text(l.read.suite).font(.title3.monospaced()).foregroundStyle(.green)
-            Text(matchText).font(.caption).foregroundStyle(matchColor)
-            row("Carrier", l.read.carrier)
-            row("Tracking", l.read.tracking + (l.barcodes.contains { Rules.norm($0).contains(Rules.norm(l.read.tracking)) } ? "  ✓ barcode" : ""))
-            row("From", l.read.sender); row("Weight", l.read.weight); row("Fragile", l.read.fragile ? "YES" : "no")
-            if !dock.why.isEmpty {
-                Text("⚠ " + dock.why.joined(separator: " · ")).font(.footnote).foregroundStyle(.orange)
-                if Cloud.enabled && l.source == .onDevice && dock.step == .label {
-                    Text("Send the label photo to the cloud to re-read it? It contains the customer's name and address.").font(.footnote)
-                    HStack {
-                        Button("Re-read in cloud") { if let cg = dock.photo?.uprightCG() { dock.readLabel(cg, forceCloud: true) } }.buttonStyle(.borderedProminent)
-                        Button("Fix by hand") { dock.step = .package }.buttonStyle(.bordered)
+            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
+            .navigationTitle("Receive")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Label(dock.deviceModel, systemImage: dock.deviceReady ? "cpu.fill" : "cpu")
+                        .labelStyle(.titleAndIcon).font(.caption2).foregroundStyle(dock.deviceReady ? .green : .orange)
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    VoiceToggle()
+                    if dock.step != .scan && dock.step != .done {
+                        Button { dock.cancel() } label: { Image(systemName: "arrow.counterclockwise").frame(minWidth: 44, minHeight: 44) }
+                            .accessibilityLabel("Start over")
                     }
                 }
             }
-        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+            .sheet(isPresented: $showCamera) { CameraPicker { dock.take($0) }.ignoresSafeArea() }
+            .sensoryFeedback(.success, trigger: dock.savedCount)
+            .sensoryFeedback(.warning, trigger: dock.why)
+            .sensoryFeedback(.selection, trigger: dock.step)
+        }
+    }
+
+    // Step 1
+    @ViewBuilder var scanStep: some View {
+        viewer(dock.labelPhoto, hint: "Point at the shipping label", icon: "barcode.viewfinder")
+        captureButtons(title: "Scan label", icon: "camera.viewfinder")
+        errorText
+        if let l = dock.label { customerCard(l) }
+    }
+
+    // Step 2
+    @ViewBuilder var inspectStep: some View {
+        if let l = dock.label { customerSummary(l) }
+        viewer(dock.packagePhoto, hint: "Show the whole parcel", icon: "shippingbox")
+        captureButtons(title: dock.inspection == nil ? "Photograph parcel" : "Retake parcel", icon: "camera")
+        errorText
+        if let p = dock.inspection {
+            packageCard(p)
+            customsCard(p.inspection)
+            labelsCard
+        }
+        if dock.inspection != nil || dock.inspectFailed {
+            Button { dock.goPutAway() } label: {
+                Label(dock.inspection == nil ? "Put away without inspection" : "Continue to put away", systemImage: "arrow.right.circle.fill")
+            }
+            .buttonStyle(BigButton())
+            .disabled(!dock.canPutAway)
+        }
+    }
+
+    // Step 3
+    @ViewBuilder var putAwayStep: some View {
+        if let loc = dock.location {
+            LocationTile(location: loc, suite: dock.label?.read.suite ?? "")
+            VStack(alignment: .leading, spacing: 10) {
+                CardHeader(title: "WAREHOUSE", trailing: dock.inventory.live ? "LIVE" : "ON THIS PHONE")
+                WarehouseMap(occupancy: dock.inventory.perCell, target: Warehouse.cell(loc.code), targetZone: loc.zone)
+                MapLegend(inventory: dock.inventory)
+            }.card()
+            HStack(spacing: 10) {
+                if let img = dock.receivingImage {
+                    ShareLink(item: Image(uiImage: img), preview: SharePreview("Receiving label \(dock.rid)", image: Image(uiImage: img))) {
+                        Label("Print receiving label", systemImage: "printer.fill").multilineTextAlignment(.center)
+                    }.buttonStyle(BigButton(prominent: false))
+                }
+                if let img = dock.contentsLabelImage() {
+                    ShareLink(item: Image(uiImage: img), preview: SharePreview("Contents label", image: Image(uiImage: img))) {
+                        Label("Print contents label", systemImage: "doc.text").multilineTextAlignment(.center)
+                    }.buttonStyle(BigButton(prominent: false))
+                }
+            }
+            if dock.condition != "major_damage" {
+                Button { dock.markDamaged() } label: { Label("Mark damaged", systemImage: "exclamationmark.triangle") }
+                    .buttonStyle(BigButton(color: Zone.cage.color, prominent: false))
+            }
+            Button { dock.confirm() } label: { Label("Confirm put away", systemImage: "checkmark.circle.fill") }
+                .buttonStyle(BigButton(color: .green))
+                .accessibilityHint("Saves the receipt with location \(loc.code)")
+        }
+    }
+
+    // Step 4
+    @ViewBuilder var doneStep: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 96)).foregroundStyle(.green)
+                .symbolEffect(.bounce, value: dock.savedCount)
+            if let s = dock.saved {
+                Text("\(s.rid) → \(s.code)").font(.title2.monospaced().bold()).minimumScaleFactor(0.6).lineLimit(1)
+                Text(s.zone.name).font(.headline).foregroundStyle(s.zone.color)
+            }
+            Text(Cloud.enabled ? "Saved to Firestore · next scan in a moment" : "Saved on this phone · next scan in a moment")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button { dock.next() } label: { Label("Next parcel", systemImage: "arrow.right") }.buttonStyle(BigButton())
+        }
+        .padding(.vertical, 24)
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: pieces
+
+    func viewer(_ photo: UIImage?, hint: String, icon: String) -> some View {
+        ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: 16).fill(.black).aspectRatio(4 / 3, contentMode: .fit)
+                .overlay {
+                    if photo == nil {
+                        Image(systemName: icon).font(.system(size: 56, weight: .light)).foregroundStyle(.white.opacity(0.25))
+                    }
+                }
+            if let p = photo {
+                Image(uiImage: p).resizable().scaledToFill().frame(maxWidth: .infinity).aspectRatio(4 / 3, contentMode: .fit).clipped()
+            }
+            HStack(spacing: 8) {
+                if dock.busy != nil { ProgressView().tint(.white) }
+                Text(dock.busy ?? hint).font(.callout.weight(.medium)).foregroundStyle(.white)
+            }.padding(12).frame(maxWidth: .infinity).background(.black.opacity(0.6))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+    }
+
+    func captureButtons(title: String, icon: String) -> some View {
+        HStack(spacing: 10) {
+            Button { showCamera = true } label: { Label(title, systemImage: icon) }.buttonStyle(BigButton())
+            Button { loadSample() } label: { Label("Sample", systemImage: "photo.on.rectangle") }
+                .buttonStyle(BigButton(prominent: false)).frame(width: 130)
+        }.disabled(dock.busy != nil)
+    }
+
+    @ViewBuilder var errorText: some View {
+        if let e = dock.error {
+            Label(e, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    func customerCard(_ l: LabelResult) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "CUSTOMER", source: l.source, ms: l.ms)
+            Text(customerName(l)).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
+            Text(l.read.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
+            Label(matchText, systemImage: matchIcon).font(.subheadline.weight(.semibold)).foregroundStyle(matchColor)
+            Divider().padding(.vertical, 2)
+            Row(key: "Carrier", value: l.read.carrier)
+            Row(key: "Tracking", value: l.read.tracking)
+            if l.barcodes.contains(where: { Rules.norm($0).contains(Rules.norm(l.read.tracking)) }) {
+                Label("Barcode matches tracking", systemImage: "barcode").font(.caption).foregroundStyle(.green)
+            }
+            Row(key: "From", value: l.read.sender)
+            Row(key: "Weight", value: l.read.weight)
+            Row(key: "Fragile", value: l.read.fragile ? "YES" : "no")
+            if !dock.why.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(dock.why, id: \.self) { w in Label(w, systemImage: "exclamationmark.triangle.fill") }
+                }.font(.subheadline.weight(.semibold)).foregroundStyle(.orange).padding(.top, 4)
+                if Cloud.enabled && l.source == .onDevice && dock.step == .scan {
+                    Text("Send the label photo to the cloud to re-read it? It contains the customer's name and address.").font(.footnote)
+                    HStack(spacing: 10) {
+                        Button { if let cg = dock.labelPhoto?.uprightCG() { dock.readLabel(cg, forceCloud: true) } } label: {
+                            Label("Re-read in cloud", systemImage: "cloud")
+                        }.buttonStyle(BigButton())
+                        Button { dock.step = .inspect } label: { Text("Keep, continue") }.buttonStyle(BigButton(prominent: false))
+                    }.disabled(dock.busy != nil)
+                }
+            }
+        }.card()
+    }
+
+    func customerSummary(_ l: LabelResult) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(dock.shortName.isEmpty ? "Unknown customer" : dock.shortName).font(.headline)
+                Text(l.read.suite).font(.subheadline.monospaced()).foregroundStyle(.green)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+                Text("→ \(dock.countryName)").font(.subheadline.bold())
+                if !dock.why.isEmpty { Label("\(dock.why.count) to check", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
+                else { Label("on file", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green) }
+            }
+        }.card()
     }
 
     func packageCard(_ r: InspectResult) -> some View {
         let p = r.inspection
         let hs = Rules.hsLookup(p.hs6)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("PACKAGE").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); badge(r.source); Text(String(format: "%.1f s", Double(r.ms) / 1000)).font(.caption).foregroundStyle(.secondary) }
-            Text(p.condition.replacingOccurrences(of: "_", with: " ").uppercased()).font(.title2.bold())
-                .foregroundStyle(p.condition == "intact" ? .green : p.condition == "minor_damage" ? .orange : .red)
-            row("Contents", p.contents)
-            row("HS code", hs.map { "\($0.0) — \($0.1)" } ?? (p.hs6.isEmpty ? "—" : "\(p.hs6) ✗ not a valid HS-6 code"))
-            if !p.damageNotes.isEmpty { row("Damage", p.damageNotes) }
-            HStack {
-                if p.restricted { chip("⚠ RESTRICTED FOR AIR", .red) }
-                ForEach(Array(Set(p.handling + ((dock.label?.read.fragile ?? false) ? ["fragile"] : []))).sorted(), id: \.self) { chip($0.replacingOccurrences(of: "_", with: " ").uppercased(), .gray) }
-                if p.photosNeeded { chip("PHOTOS TO CUSTOMER", .gray) }
+        let c = dock.condition
+        let color: Color = c == "intact" ? .green : c == "minor_damage" ? .orange : .red
+        let flags = Array(Set(p.handling + ((dock.label?.read.fragile ?? false) ? ["fragile"] : []))).sorted()
+        var chips: [(String, Color)] = p.restricted ? [("RESTRICTED FOR AIR", .red)] : []
+        chips += flags.map { ($0.replacingOccurrences(of: "_", with: " ").uppercased(), Color.gray) }
+        if p.photosNeeded { chips.append(("PHOTOS TO CUSTOMER", .gray)) }
+        return VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "PACKAGE", source: r.source, ms: r.ms)
+            HStack(spacing: 10) {
+                Image(systemName: c == "intact" ? "checkmark.seal.fill" : "exclamationmark.triangle.fill").font(.title)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(dock.conditionText(c).uppercased()).font(.title.bold()).minimumScaleFactor(0.6).lineLimit(1)
+                    if dock.markedDamaged { Text("marked by worker").font(.caption) }
+                }
+                Spacer()
+                if !p.sizeClass.isEmpty { Chip(text: p.sizeClass.uppercased(), color: .gray) }
             }
-            Text("📦 " + p.packing).font(.footnote)
-        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+            .foregroundStyle(color)
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+            .accessibilityElement(children: .combine)
+            Row(key: "Contents", value: p.contents)
+            Row(key: "HS code", value: hs.map { "\($0.0) — \($0.1)" } ?? (p.hs6.isEmpty ? "—" : "\(p.hs6) (not a valid HS-6 code)"))
+            if !p.damageNotes.isEmpty { Row(key: "Damage", value: p.damageNotes) }
+            if !chips.isEmpty { FlowChips(items: chips) }
+            if !p.packing.isEmpty { Label(p.packing, systemImage: "shippingbox").font(.footnote) }
+        }.card()
     }
 
     func customsCard(_ p: Inspection) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("CUSTOMS").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); Text("→ \(dock.country)").font(.caption.bold()) }
-            row("Goods", p.customsDescription); row("Qty", "\(p.quantity)")
+        VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "CUSTOMS", trailing: "→ \(dock.countryName)")
+            Row(key: "Goods", value: p.customsDescription)
+            Row(key: "Qty", value: "\(p.quantity)")
             if p.customsDescription.lowercased() == "unknown" || p.contents.lowercased() == "unknown" {
-                Text("⚠ Contents unknown: open and inspect, or ask the customer for the invoice before customs.").font(.footnote).foregroundStyle(.orange)
+                Label("Contents unknown: open and inspect, or ask the customer for the invoice before customs.", systemImage: "questionmark.diamond.fill")
+                    .font(.footnote).foregroundStyle(.orange)
             }
             if let c = dock.hts, !c.isEmpty {
                 ForEach(c, id: \.self) { h in
                     Button { dock.htsPick = h } label: {
-                        HStack(alignment: .top) {
-                            Image(systemName: dock.htsPick == h ? "checkmark.circle.fill" : "circle")
-                            VStack(alignment: .leading) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: dock.htsPick == h ? "checkmark.circle.fill" : "circle").font(.title3)
+                                .foregroundStyle(dock.htsPick == h ? Color(hex: 0x5aa9ff) : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(h.hts_code).font(.callout.monospaced().bold())
                                 Text(h.description + (h.duty_rate.map { " · duty \($0)" } ?? "")).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                             }
-                        }
+                            Spacer(minLength: 0)
+                        }.padding(.vertical, 6).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }
-                Text(dock.htsAgrees ? "✓ CBP rulings classifier agrees with Gemini HS-6" : "⚠ rulings classifier disagrees with Gemini: check the pick").font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
+                Label(dock.htsAgrees ? "CBP rulings classifier agrees with Gemini HS-6" : "Rulings classifier disagrees with Gemini: check the pick",
+                      systemImage: dock.htsAgrees ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
             } else if dock.htsTried {
                 Text("HTS service unreachable: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
             }
             let v = p.destinationVerdict
-            HStack { chip(v.uppercased() + " TO \(dock.country)", v == "allowed" ? .green : v == "restricted" ? .orange : .red) }
+            Chip(text: v.uppercased() + " TO \(dock.countryName)", color: v == "allowed" ? .green : v == "restricted" ? .orange : .red)
             if !p.destinationNote.isEmpty { Text(p.destinationNote).font(.footnote) }
-        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        }.card()
     }
 
-    func labelsCard(_ p: Inspection) -> some View {
+    var labelsCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("LABELS TO APPLY").font(.caption.bold()).foregroundStyle(.secondary)
+            CardHeader(title: "LABELS TO APPLY")
             ForEach(dock.shipLabels, id: \.self) { l in
-                HStack {
-                    Text(l.title).font(.caption.bold()).padding(6).frame(minWidth: 120, alignment: .leading)
-                        .background(labelColor(l.color).opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 10) {
+                    Text(l.title).font(.caption.bold()).padding(8).frame(minWidth: 130, alignment: .leading)
+                        .background(labelColor(l.color).opacity(0.4), in: RoundedRectangle(cornerRadius: 7))
                     Text(l.detail).font(.caption)
                 }
             }
-            if let img = contentsLabelImage(p) {
-                ShareLink(item: Image(uiImage: img), preview: SharePreview("Contents label", image: Image(uiImage: img))) {
-                    Label("Print contents label", systemImage: "printer").frame(maxWidth: .infinity)
-                }.buttonStyle(.bordered)
-            }
-        }.padding().background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        }.card()
     }
     func labelColor(_ c: String) -> Color { switch c { case "red": .red; case "orange": .orange; case "yellow": .yellow; default: .gray } }
 
-    func contentsLabelImage(_ p: Inspection) -> UIImage? {
-        let r = ImageRenderer(content: ContentsLabel(suite: dock.label?.read.suite ?? "", country: dock.country, goods: p.customsDescription,
-                                                     qty: p.quantity, hts: dock.htsPick?.hts_code ?? p.hs6, weight: dock.label?.read.weight ?? "",
-                                                     lithium: p.lithium, marks: dock.shipLabels.map(\.title).filter { $0 != "CONTENTS" }))
-        r.scale = 3
-        return r.uiImage
-    }
-
-    func chip(_ t: String, _ c: Color) -> some View { Text(t).font(.caption2.bold()).padding(6).background(c.opacity(0.35), in: RoundedRectangle(cornerRadius: 6)) }
-    func row(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .top) { Text(k).foregroundStyle(.secondary).frame(width: 80, alignment: .leading); Text(v.isEmpty ? "—" : v).font(.callout.monospaced()) }.font(.callout)
-    }
     func customerName(_ l: LabelResult) -> String {
         switch dock.match { case .match(let c), .corrected(let c, _), .nameMismatch(let c): c.name; case .unknown: l.read.recipient }
     }
     var matchText: String {
         switch dock.match {
-        case .match: "✓ customer on file"
-        case .corrected(_, let from): "✓ corrected from \(from)"
-        case .nameMismatch: "✗ name does not match suite"
-        case .unknown: "✗ suite not on file"
+        case .match: "Customer on file"
+        case .corrected(_, let from): "Corrected from \(from)"
+        case .nameMismatch: "Name does not match suite"
+        case .unknown: "Suite not on file"
         }
     }
+    var matchIcon: String { switch dock.match { case .match: "checkmark.seal.fill"; case .corrected: "wand.and.stars"; default: "xmark.octagon.fill" } }
     var matchColor: Color { switch dock.match { case .match: .green; case .corrected: .orange; default: .red } }
 
-    var meters: some View {
-        HStack {
-            meter("\(dock.nDevice)", "on device", .green); meter("\(dock.nCloud)", "cloud", .blue); meter("\(dock.nPII)", "labels to cloud", .primary)
-            meter(dock.labelMs.isEmpty ? "–" : String(format: "%.1fs", Double(dock.labelMs.reduce(0, +)) / Double(dock.labelMs.count) / 1000), "avg read", .primary)
-            meter("\(dock.nRecv)", "received", .primary)
-        }.padding(.vertical, 8).background(.ultraThinMaterial)
-    }
-    func meter(_ v: String, _ k: String, _ c: Color) -> some View {
-        VStack { Text(v).font(.headline.monospacedDigit()).foregroundStyle(c); Text(k.uppercased()).font(.system(size: 9)).foregroundStyle(.secondary) }.frame(maxWidth: .infinity)
-    }
-
     func loadSample() {
-        let names = dock.step == .label ? ["L03", "L05"] : ["pkg1", "pkg2"]
+        let names = dock.step == .scan ? ["L03", "L05"] : ["pkg1", "pkg2"]
         let n = names[sample % names.count]; sample += 1
         if let url = Bundle.main.url(forResource: n, withExtension: "jpg"), let img = UIImage(contentsOfFile: url.path) { dock.take(img) }
     }
 }
+
+/// Wrapping row of chips.
+struct FlowChips: View {
+    let items: [(String, Color)]
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) { ForEach(items.indices, id: \.self) { Chip(text: items[$0].0, color: items[$0].1) } }
+            VStack(alignment: .leading, spacing: 6) { ForEach(items.indices, id: \.self) { Chip(text: items[$0].0, color: items[$0].1) } }
+        }
+    }
+}
+
+struct LocationTile: View {
+    let location: Warehouse.Decision
+    let suite: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(location.zone.name.uppercased(), systemImage: location.zone.symbol).font(.headline).tracking(1)
+                Spacer()
+                Text(suite).font(.subheadline.monospaced().bold())
+            }
+            Text(location.code)
+                .font(.system(size: 88, weight: .heavy, design: .monospaced))
+                .minimumScaleFactor(0.4).lineLimit(1)
+                .contentTransition(.numericText())
+            ForEach(location.why, id: \.self) { w in Label(w, systemImage: "arrow.turn.down.right").font(.subheadline.weight(.medium)) }
+        }
+        .foregroundStyle(.black)
+        .padding(20).frame(maxWidth: .infinity, alignment: .leading)
+        .background(location.zone.color, in: RoundedRectangle(cornerRadius: 20))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Put away at \(location.code.map(String.init).joined(separator: " ")), \(location.zone.name). \(location.why.joined(separator: ", "))")
+        .animation(.snappy, value: location)
+    }
+}
+
+// MARK: - Warehouse map
+
+/// Shelf aisles A–F × 12 bays, floor spots, and the DG / damage cage / hold blocks.
+/// Everything is laid out in units of one cell so the drawing keeps its shape at any width.
+struct WarehouseMap: View {
+    let occupancy: [String: Int]
+    var target: String? = nil
+    var targetZone: Zone? = nil
+    var L = Warehouse.layout
+
+    static let unitsWide: CGFloat = 13
+    static let unitsHigh: CGFloat = 11.8
+
+    var body: some View {
+        TimelineView(.animation(paused: target == nil)) { tl in
+            let t = tl.date.timeIntervalSinceReferenceDate
+            let pulse = target == nil ? 0 : (sin(t * 2 * .pi / 1.1) + 1) / 2
+            Canvas { ctx, size in draw(ctx, size: size, pulse: pulse) }
+        }
+        .aspectRatio(Self.unitsWide / Self.unitsHigh, contentMode: .fit)
+        .accessibilityElement()
+        .accessibilityLabel(target.map { "Warehouse map, target \($0)" } ?? "Warehouse map")
+    }
+
+    private func draw(_ ctx: GraphicsContext, size: CGSize, pulse: Double) {
+        let u = size.width / Self.unitsWide
+        let gap = u * 0.12
+        var y: CGFloat = 0
+
+        func header(_ s: String, x: CGFloat, color: Color) {
+            ctx.draw(Text(s).font(.system(size: max(8, u * 0.42), weight: .bold)).foregroundStyle(color), at: CGPoint(x: x, y: y + u * 0.35), anchor: .leading)
+        }
+        func cell(_ r: CGRect, key: String, zone: Zone, capacity: Int) {
+            let n = occupancy[key] ?? 0
+            let path = Path(roundedRect: r, cornerRadius: u * 0.14)
+            if n > 0 {
+                let f = min(1, Double(n) / Double(capacity))
+                ctx.fill(path, with: .color(zone.color.opacity(0.35 + 0.6 * f)))
+            } else {
+                ctx.fill(path, with: .color(.white.opacity(0.07)))
+            }
+            if key == target {
+                let grow = u * 0.12 * pulse
+                let rr = Path(roundedRect: r.insetBy(dx: -grow, dy: -grow), cornerRadius: u * 0.18)
+                ctx.fill(rr, with: .color((targetZone ?? zone).color.opacity(0.55 + 0.45 * pulse)))
+                ctx.stroke(rr, with: .color(.white), lineWidth: max(1.5, u * 0.1))
+            }
+        }
+
+        // Shelf
+        header("CUSTOMER SHELF", x: u, color: Zone.shelf.color)
+        y += u * 0.8
+        let rowH = u * 0.68
+        for a in L.aisles {
+            ctx.draw(Text(a).font(.system(size: max(8, u * 0.45), weight: .bold, design: .monospaced)).foregroundStyle(.secondary),
+                     at: CGPoint(x: u * 0.45, y: y + rowH / 2))
+            for b in 1...L.bays {
+                let r = CGRect(x: u * CGFloat(b), y: y, width: u - gap, height: rowH)
+                cell(r, key: "\(a)-\(Warehouse.pad(b))", zone: .shelf, capacity: L.levels * L.perBin)
+            }
+            y += rowH + gap
+        }
+        y += u * 0.3
+
+        // Floor
+        header("LARGE BOX FLOOR", x: u, color: Zone.floor.color)
+        y += u * 0.8
+        let perRow = 12
+        let floorRows = Int((Double(L.floorSpots) / Double(perRow)).rounded(.up))
+        for row in 0..<floorRows {
+            if row == 0 {
+                ctx.draw(Text("FL").font(.system(size: max(7, u * 0.36), weight: .bold, design: .monospaced)).foregroundStyle(.secondary),
+                         at: CGPoint(x: u * 0.45, y: y + (u - gap) / 2))
+            }
+            for i in 0..<perRow {
+                let n = row * perRow + i + 1
+                guard n <= L.floorSpots else { break }
+                let r = CGRect(x: u * CGFloat(i + 1), y: y, width: u - gap, height: u - gap)
+                cell(r, key: "FL-\(Warehouse.pad(n))", zone: .floor, capacity: 1)
+            }
+            y += u
+        }
+        y += u * 0.3
+
+        // DG · cage · hold
+        let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, "DANGEROUS"), (.cage, "DC", L.cageSpots, "DAMAGE CAGE"), (.hold, "HD", L.holdSpots, "HOLD")]
+        let blockW = u * 4
+        let top = y
+        for (k, b) in blocks.enumerated() {
+            let x0 = u + blockW * CGFloat(k)
+            y = top
+            header(b.3, x: x0, color: b.0.color)
+            let cols = 4
+            let pitch = (blockW - u * 0.4) / CGFloat(cols)
+            for n in 1...b.2 {
+                let col = (n - 1) % cols, row = (n - 1) / cols
+                let r = CGRect(x: x0 + pitch * CGFloat(col), y: top + u * 0.8 + u * CGFloat(row), width: pitch - gap, height: u - gap)
+                cell(r, key: "\(b.1)-\(Warehouse.pad(n))", zone: b.0, capacity: 1)
+            }
+        }
+    }
+}
+
+struct MapLegend: View {
+    let inventory: Inventory
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(Zone.allCases, id: \.self) { z in
+                HStack(spacing: 4) {
+                    Circle().fill(z.color).frame(width: 8, height: 8)
+                    Text("\(inventory.count(z))").font(.caption.monospacedDigit().bold())
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(z.name): \(inventory.count(z))")
+            }
+            Spacer()
+            Text("\(inventory.items.count) in stock").font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Warehouse tab
+
+struct WarehouseView: View {
+    let dock: Dock
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    WarehouseMap(occupancy: dock.inventory.perCell).listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 8, trailing: 12))
+                    MapLegend(inventory: dock.inventory)
+                } header: {
+                    HStack {
+                        Circle().fill(dock.inventory.live ? Color.green : Color.orange).frame(width: 8, height: 8)
+                        Text(dock.inventory.live ? "Live · Firestore" : (Cloud.enabled ? "Connecting… showing this phone's receipts" : "This phone only (no Firebase)"))
+                    }
+                } footer: {
+                    if let e = dock.inventory.lastError { Text(e).foregroundStyle(.orange) }
+                }
+                ForEach(Zone.allCases, id: \.self) { z in
+                    let rows = dock.inventory.items.filter { $0.value.zone == z.rawValue }.sorted { $0.value.code < $1.value.code }
+                    if !rows.isEmpty {
+                        Section {
+                            ForEach(rows, id: \.key) { e in
+                                let id = e.key, s = e.value
+                                HStack(spacing: 12) {
+                                    Text(s.code).font(.body.monospaced().bold()).foregroundStyle(z.color).frame(width: 92, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(s.suite).font(.body.monospaced())
+                                        Text(id).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if s.condition == "major_damage" || s.condition == "minor_damage" {
+                                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("Damaged")
+                                    }
+                                }.frame(minHeight: 44)
+                            }
+                        } header: {
+                            Label("\(z.name) · \(rows.count)", systemImage: z.symbol).foregroundStyle(z.color)
+                        }
+                    }
+                }
+                if dock.inventory.items.isEmpty {
+                    ContentUnavailableView("Nothing in stock", systemImage: "shippingbox", description: Text("Parcels appear here as soon as they are put away."))
+                }
+            }
+            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
+            .navigationTitle("Warehouse")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
+        }
+    }
+}
+
+// MARK: - Today tab
+
+struct TodayView: View {
+    let dock: Dock
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        meter("\(dock.received.today.count)", "received today", "shippingbox.fill", .primary)
+                        meter(dock.avgLabelRead, "avg label read", "timer", .primary)
+                        meter("\(dock.nDevice)", "on device", "iphone", .green)
+                        meter("\(dock.nCloud)", "cloud", "cloud.fill", Color(hex: 0x5aa9ff))
+                        meter("\(dock.nPII)", "labels sent to cloud", "person.badge.shield.checkmark", dock.nPII == 0 ? .green : .orange)
+                        meter(dock.queued.isEmpty ? "0" : "\(dock.queued.count)", "cloud checks queued", "tray.full", .primary)
+                    }
+                    .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
+                    Label(dock.deviceModel, systemImage: dock.deviceReady ? "cpu.fill" : "cpu").font(.footnote).foregroundStyle(dock.deviceReady ? .green : .orange)
+                } header: { Text("Hybrid AI · since install") } footer: {
+                    Text("Labels carry names and addresses: they are read on this phone and only go to the cloud when you agree.")
+                }
+                Section("Received today · this phone") {
+                    if dock.received.today.isEmpty {
+                        Text("No parcels yet today.").foregroundStyle(.secondary)
+                    }
+                    ForEach(dock.received.today) { r in
+                        let z = Zone(rawValue: r.zone) ?? .shelf
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(r.id).font(.body.monospaced().bold())
+                                Text("\(r.suite) · \(r.carrier) …\(r.trackingTail)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text(r.at.formatted(date: .omitted, time: .shortened))
+                                    if !r.labelSource.isEmpty { Text("label \(r.labelSource.lowercased())") }
+                                    if !r.packageSource.isEmpty { Text("inspect \(r.packageSource.lowercased())") }
+                                }.font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(r.code).font(.callout.monospaced().bold()).padding(.horizontal, 10).padding(.vertical, 6)
+                                .foregroundStyle(.black).background(z.color, in: RoundedRectangle(cornerRadius: 8))
+                        }.frame(minHeight: 52).accessibilityElement(children: .combine)
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
+            .navigationTitle("Today")
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
+        }
+    }
+
+    func meter(_ v: String, _ k: String, _ icon: String, _ c: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Image(systemName: icon).foregroundStyle(c).font(.subheadline)
+            Text(v).font(.title.bold().monospacedDigit()).foregroundStyle(c).minimumScaleFactor(0.6).lineLimit(1)
+            Text(k.uppercased()).font(.caption2.bold()).foregroundStyle(.secondary).lineLimit(2)
+        }
+        .padding(12).frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Printed labels (4x6 at 100 pt/in, rendered at 3x = 300 dpi)
 
 /// 4x6 contents label (CN23-style draft) for the thermal printer.
 struct ContentsLabel: View {
@@ -340,6 +1190,61 @@ struct ContentsLabel: View {
             if !marks.isEmpty { Text(marks.joined(separator: " · ")).font(.system(size: 14, weight: .heavy)) }
             Spacer()
             Text("Viabox · Dock receiving · \(Date().formatted(date: .abbreviated, time: .shortened))").font(.system(size: 10))
+        }
+        .padding(16).frame(width: 400, height: 600, alignment: .topLeading)
+        .foregroundStyle(.black).background(.white)
+    }
+}
+
+/// 4x6 receiving label: where the box lives and whose it is, readable from across the aisle.
+struct ReceivingLabel: View {
+    let rid: String, suite: String, name: String, country: String, code: String, zoneName: String
+    let carrier: String, trackingTail: String, weight: String, date: Date, marks: [String]
+    let barcode: CGImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("VIABOX · RECEIVED").font(.system(size: 12, weight: .heavy))
+                Spacer()
+                Text(date.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 12, weight: .medium))
+            }
+            Rectangle().frame(height: 3)
+            Text(suite).font(.system(size: 56, weight: .black, design: .monospaced)).minimumScaleFactor(0.5).lineLimit(1)
+            HStack(alignment: .firstTextBaseline) {
+                Text(name).font(.system(size: 22, weight: .bold)).lineLimit(1)
+                Spacer()
+                Text("→ \(country)").font(.system(size: 22, weight: .black)).lineLimit(1).minimumScaleFactor(0.6)
+            }
+            Rectangle().frame(height: 3)
+            Text("LOCATION").font(.system(size: 11, weight: .heavy))
+            Text(code).font(.system(size: 92, weight: .black, design: .monospaced)).minimumScaleFactor(0.4).lineLimit(1)
+            Text(zoneName.uppercased()).font(.system(size: 18, weight: .heavy))
+            Rectangle().frame(height: 3)
+            if let barcode {
+                // Integer pixels per module at 3x so every bar has the same width.
+                let modules = max(1, barcode.width)
+                let px = max(1, 1104 / modules)
+                Image(decorative: barcode, scale: 1).interpolation(.none).resizable()
+                    .frame(width: CGFloat(modules * px) / 3, height: 78)
+                    .frame(maxWidth: .infinity)
+            }
+            Text(rid).font(.system(size: 22, weight: .bold, design: .monospaced)).frame(maxWidth: .infinity)
+            HStack {
+                Text("\(carrier.uppercased()) …\(trackingTail)")
+                Spacer()
+                Text(weight.uppercased())
+            }.font(.system(size: 14, weight: .semibold, design: .monospaced))
+            Spacer(minLength: 0)
+            if !marks.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(marks, id: \.self) { m in
+                        Text(m).font(.system(size: 15, weight: .black)).foregroundStyle(.white)
+                            .padding(.horizontal, 8).padding(.vertical, 6).background(.black)
+                            .lineLimit(1).minimumScaleFactor(0.6)
+                    }
+                }
+            }
         }
         .padding(16).frame(width: 400, height: 600, alignment: .topLeading)
         .foregroundStyle(.black).background(.white)

@@ -55,6 +55,8 @@ struct Inspection {
     var destinationVerdict: String
     @Guide(description: "One sentence: why, and what document, license or carrier rule applies at the destination; empty if plainly allowed")
     var destinationNote: String
+    @Guide(description: "Box size judged against the photo: small fits in one hand, medium shoebox to carry-on, large bigger than carry-on, oversize needs two people or a pallet", .anyOf(["small", "medium", "large", "oversize"]))
+    var sizeClass: String
 }
 
 /// One candidate from the Viabox HTS classifier (CBP rulings + US HTS schedule), hts.viaboxwarehouse.com.
@@ -110,7 +112,11 @@ enum Hts {
     }
 }
 
-enum Source: String { case onDevice = "ON DEVICE", cloud = "CLOUD" }
+enum Source: String {
+    case onDevice = "ON DEVICE", cloud = "CLOUD"
+    /// Same values as Firebase hybrid inference on the web (inferenceSource).
+    var stored: String { self == .onDevice ? "on_device" : "in_cloud" }
+}
 
 enum DockError: LocalizedError {
     case noModel, offline, timeout(Int)
@@ -124,7 +130,7 @@ enum DockError: LocalizedError {
 }
 
 struct LabelResult { let read: LabelRead; let ms: Int; let source: Source; let ocr: String; let barcodes: [String] }
-struct InspectResult { let inspection: Inspection; let ms: Int; var source: Source = .cloud }
+struct InspectResult { var inspection: Inspection; let ms: Int; var source: Source = .cloud }
 
 enum Engine {
     static let labelInstructions = """
@@ -235,4 +241,36 @@ enum Engine {
     }
 
     static func ms(since t: Date) -> Int { Int(Date().timeIntervalSince(t) * 1000) }
+
+    // MARK: Ask Dock (voice questions)
+
+    static func askInstructions(_ context: String) -> String {
+        """
+        You are Dock, the receiving assistant at a package forwarding warehouse. A dock worker with gloves on asks you
+        a question out loud; your answer is read aloud. Answer in one or two short sentences, plain words, no lists,
+        no markdown. Use only the data below. If the data does not answer the question, say so.
+        Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL floor, DG dangerous goods, DC damage cage, HD compliance hold.
+        Data (JSON):
+        \(context)
+        """
+    }
+
+    /// Questions are answered on the phone by Apple's model; Gemini only if the device has no model.
+    static func ask(_ question: String, context: String) async throws -> (answer: String, source: Source, ms: Int) {
+        let t0 = Date()
+        let instructions = askInstructions(context)
+        if SystemLanguageModel.default.isAvailable {
+            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+            let r = try await session.respond(to: question)
+            log.notice("[Dock] voice answer on-device in \(ms(since: t0)) ms")
+            return (r.content, .onDevice, ms(since: t0))
+        }
+        guard Cloud.enabled else { throw DockError.noModel }
+        let text = try await withTimeout(cloudTimeout) {
+            let session = LanguageModelSession(model: Cloud.gemini, instructions: instructions)
+            return try await session.respond(to: question).content
+        }
+        log.notice("[Dock] voice answer cloud in \(ms(since: t0)) ms")
+        return (text, .cloud, ms(since: t0))
+    }
 }

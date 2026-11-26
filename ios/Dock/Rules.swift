@@ -95,3 +95,177 @@ enum Rules {
         return (c, d)
     }
 }
+
+// MARK: - Warehouse layout + put-away rules
+// Port of app/src/warehouse.js. Deterministic: the AI describes the parcel, these rules decide where it goes.
+// Keep zones, codes, rule order, consolidation, homeBay math and the receipt-id alphabet identical to the web app.
+
+enum Zone: String, CaseIterable, Codable, Hashable, Sendable {
+    case shelf, floor, dg, cage, hold
+    var name: String {
+        switch self {
+        case .shelf: "Customer shelf"
+        case .floor: "Large box floor"
+        case .dg: "Dangerous goods"
+        case .cage: "Damage cage"
+        case .hold: "Compliance hold"
+        }
+    }
+    /// ZONES[zone].color in warehouse.js.
+    var hex: UInt32 {
+        switch self {
+        case .shelf: 0x5aa9ff
+        case .floor: 0xffb648
+        case .dg: 0xff5d5d
+        case .cage: 0xc77dff
+        case .hold: 0xff8fa3
+        }
+    }
+    /// Firestore `status` for a parcel stored in this zone.
+    var status: String {
+        switch self {
+        case .shelf, .floor: "stored"
+        case .dg: "dg"
+        case .cage: "damage"
+        case .hold: "hold"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .shelf: "square.grid.3x3.fill"
+        case .floor: "shippingbox.fill"
+        case .dg: "flame.fill"
+        case .cage: "exclamationmark.triangle.fill"
+        case .hold: "hand.raised.fill"
+        }
+    }
+}
+
+enum Warehouse {
+    /// DEFAULT_LAYOUT in warehouse.js.
+    struct Layout: Sendable {
+        var aisles = ["A", "B", "C", "D", "E", "F"]
+        var bays = 12
+        var levels = 4
+        var perBin = 4
+        var floorSpots = 24
+        var dgSpots = 8
+        var cageSpots = 8
+        var holdSpots = 8
+        var heavyLb: Double = 50
+        /// `(layout[zone === 'shelf' ? 'floor' : zone] || layout.floor).spots`
+        func spots(_ z: Zone) -> Int {
+            switch z {
+            case .shelf, .floor: floorSpots
+            case .dg: dgSpots
+            case .cage: cageSpots
+            case .hold: holdSpots
+            }
+        }
+    }
+    static let layout = Layout()
+
+    /// The parcel facts the rules read (the `pkg` object on the web).
+    struct Pkg: Sendable {
+        var condition = ""
+        var lithium = ""
+        var handling: [String] = []
+        var destinationVerdict = ""
+        var customsDescription = ""
+        var contents = ""
+        var sizeClass = ""
+        init() {}
+        init(_ i: Inspection) {
+            condition = i.condition; lithium = i.lithium; handling = i.handling; destinationVerdict = i.destinationVerdict
+            customsDescription = i.customsDescription; contents = i.contents; sizeClass = i.sizeClass
+        }
+    }
+
+    /// One parcel in the building: {suite, location:{zone, code}}.
+    struct Stock: Codable, Hashable, Sendable {
+        var suite: String
+        var zone: String
+        var code: String
+        var condition: String = ""
+    }
+
+    struct Decision: Hashable, Sendable {
+        let zone: Zone
+        let code: String
+        let why: [String]
+    }
+
+    static func pad(_ n: Int) -> String { n < 10 ? "0\(n)" : "\(n)" }
+
+    /// Stable shelf bay for a customer suite, so a customer's parcels always meet in the same bay.
+    static func homeBay(_ suite: String, _ L: Layout = layout) -> (aisle: String, bay: Int) {
+        let digits = suite.filter { $0.isASCII && $0.isNumber }
+        let n = digits.isEmpty ? 0 : (Int(String(digits.suffix(5))) ?? 0)
+        return (L.aisles[n % L.aisles.count], (n / L.aisles.count) % L.bays + 1)
+    }
+
+    /// Zone + reasons. Order matters: identity/compliance problems beat damage, damage beats DG, DG beats size.
+    static func decideZone(known: Bool, weightLb: Double?, pkg: Pkg?, _ L: Layout = layout) -> (zone: Zone, why: [String]) {
+        let h = pkg?.handling ?? []
+        var why: [String] = []
+        if !known { why.append("suite not on file") }
+        if pkg?.destinationVerdict == "prohibited" { why.append("prohibited at destination") }
+        let desc = (pkg?.customsDescription.isEmpty == false ? pkg?.customsDescription : pkg?.contents) ?? ""
+        if desc.lowercased() == "unknown" { why.append("contents unknown") }
+        if !why.isEmpty { return (.hold, why) }
+        if pkg?.condition == "major_damage" { return (.cage, ["major damage: customer decides"]) }
+        if pkg?.lithium == "battery_only" { why.append("lithium batteries shipped alone") }
+        if h.contains("aerosol") { why.append("aerosol") }
+        if h.contains("perfume") { why.append("perfume (flammable)") }
+        if !why.isEmpty { return (.dg, why) }
+        if let s = pkg?.sizeClass, s == "large" || s == "oversize" { why.append("\(s) box") }
+        if let w = weightLb, w >= L.heavyLb { why.append("\(Int(w.rounded())) lb") }
+        if h.contains("oversize") { why.append("oversize") }
+        if !why.isEmpty { return (.floor, why) }
+        return (.shelf, ["regular parcel"])
+    }
+
+    /// Concrete location given what is already in the building (live from Firestore).
+    static func assignLocation(suite: String, known: Bool, weightLb: Double?, pkg: Pkg?, inStock: [Stock], _ L: Layout = layout) -> Decision {
+        let (zone, why) = decideZone(known: known, weightLb: weightLb, pkg: pkg, L)
+        var used: [String: Int] = [:]
+        for r in inStock where !r.code.isEmpty { used[r.code, default: 0] += 1 }
+
+        if zone == .shelf {
+            // Consolidate: same customer already on a shelf with room -> same bin.
+            let mine = inStock.filter { $0.suite == suite && $0.zone == Zone.shelf.rawValue }
+            for r in mine where (used[r.code] ?? 0) < L.perBin {
+                return Decision(zone: zone, code: r.code, why: why + ["with \(mine.count) other parcel\(mine.count > 1 ? "s" : "") of \(suite)"])
+            }
+            let (aisle, bay) = homeBay(suite, L)
+            for lv in 1...L.levels {
+                let code = "\(aisle)-\(pad(bay))-\(lv)"
+                if (used[code] ?? 0) < L.perBin { return Decision(zone: zone, code: code, why: why) }
+            }
+            // Home bay full: next bay in the same aisle.
+            for b in 1...L.bays { for lv in 1...L.levels {
+                let code = "\(aisle)-\(pad(b))-\(lv)"
+                if (used[code] ?? 0) == 0 { return Decision(zone: zone, code: code, why: why + ["home bay full"]) }
+            } }
+        }
+        let prefix = [Zone.floor: "FL", .dg: "DG", .cage: "DC", .hold: "HD"][zone] ?? "FL"
+        for i in 1...L.spots(zone) {
+            let code = "\(prefix)-\(pad(i))"
+            if (used[code] ?? 0) == 0 { return Decision(zone: zone, code: code, why: why) }
+        }
+        return Decision(zone: zone, code: "\(prefix)-OVF", why: why + ["zone full: overflow"])
+    }
+
+    /// Short receipt id, readable on a label: R-XXXXXXX (Crockford base32).
+    static func receiptId() -> String {
+        let a = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+        var g = SystemRandomNumberGenerator()
+        return "R-" + String((0..<7).map { _ in a[Int(UInt8.random(in: 0...255, using: &g) & 31)] })
+    }
+
+    /// "A-03-2" -> "A-03" (the bay cell on the map); floor/DG/cage/hold codes map to themselves.
+    static func cell(_ code: String) -> String {
+        let p = code.split(separator: "-")
+        return p.count == 3 ? "\(p[0])-\(p[1])" : code
+    }
+}
