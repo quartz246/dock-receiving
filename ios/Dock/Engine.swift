@@ -61,7 +61,7 @@ enum DockError: LocalizedError {
 }
 
 struct LabelResult { let read: LabelRead; let ms: Int; let source: Source; let ocr: String; let barcodes: [String] }
-struct InspectResult { let inspection: Inspection; let ms: Int }
+struct InspectResult { let inspection: Inspection; let ms: Int; var source: Source = .cloud }
 
 enum Engine {
     static let labelInstructions = """
@@ -144,6 +144,26 @@ enum Engine {
                 log.error("[Dock] cloud call failed: \(String(reflecting: error), privacy: .public)")
                 throw error
             }
+        }
+    }
+
+    /// Offline / cloud-failed fallback: Apple's on-device model looks at the parcel photo.
+    /// Shown as preliminary; the cloud check is re-run when signal is back.
+    static func inspectOnDevice(_ image: CGImage) async throws -> InspectResult {
+        guard SystemLanguageModel.default.isAvailable else { throw DockError.noModel }
+        let t0 = Date()
+        log.notice("[Dock] on-device inspect start")
+        do {
+            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: inspectInstructions)
+            let r = try await session.respond(generating: Inspection.self) {
+                "Inspect this incoming parcel."
+                Attachment(image)
+            }
+            log.notice("[Dock] on-device inspect ok in \(ms(since: t0)) ms condition=\(r.content.condition, privacy: .public)")
+            return InspectResult(inspection: r.content, ms: ms(since: t0), source: .onDevice)
+        } catch {
+            log.error("[Dock] on-device inspect failed: \(String(reflecting: error), privacy: .public)")
+            throw error
         }
     }
 

@@ -79,7 +79,15 @@ final class Dock {
         Task {
             defer { busy = nil }
             do { let r = try await Engine.inspect(cg); inspection = r; bump(.cloud, label: false) }
-            catch { queued.append(cg); self.error = "Package check queued: \(error.localizedDescription)" }
+            catch {
+                let cloudErr = error.localizedDescription
+                queued.append(cg)
+                busy = "Cloud unavailable · checking on this phone…"
+                if let r = try? await Engine.inspectOnDevice(cg) {
+                    inspection = r; bump(.onDevice, label: false)
+                    self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
+                } else { self.error = "Package check queued: \(cloudErr)" }
+            }
         }
     }
 
@@ -186,7 +194,7 @@ struct ContentView: View {
         let p = r.inspection
         let hs = Rules.hsLookup(p.hs6)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack { Text("PACKAGE").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); badge(.cloud); Text(String(format: "%.1f s", Double(r.ms) / 1000)).font(.caption).foregroundStyle(.secondary) }
+            HStack { Text("PACKAGE").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); badge(r.source); Text(String(format: "%.1f s", Double(r.ms) / 1000)).font(.caption).foregroundStyle(.secondary) }
             Text(p.condition.replacingOccurrences(of: "_", with: " ").uppercased()).font(.title2.bold())
                 .foregroundStyle(p.condition == "intact" ? .green : p.condition == "minor_damage" ? .orange : .red)
             row("Contents", p.contents)

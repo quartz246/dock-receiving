@@ -36,7 +36,7 @@ export async function signIn() {
 
 // Remote Config: lets the warehouse change models and escalation rules without a redeploy.
 const DEFAULTS = {
-  cloud_model: 'gemini-3.5-flash',
+  cloud_model: 'gemini-3.5-flash-lite',
   escalate_on_unknown_suite: true,
   cloud_label_reread: 'ask', // ask | never | always
   cost_per_cloud_call_usd: 0.0012,

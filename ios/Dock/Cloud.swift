@@ -9,7 +9,7 @@ import FirebaseAILogic
 /// so it still works on the dock with no network.
 enum Cloud {
     nonisolated(unsafe) static private(set) var enabled = false
-    static let modelName = "gemini-4-hydrogen"
+    static let modelName = "gemini-3.5-flash-lite"  // measured ~2 s per parcel photo vs 6-180 s for gemini-4-hydrogen
 
     static func configure() {
         guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil else { return }
