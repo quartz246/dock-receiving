@@ -32,7 +32,15 @@ final class Dock {
         persist()
     }
 
-    var deviceModel: String {
+    /// Re-checked every few seconds: the model can finish downloading while the app is open.
+    var deviceModel = Dock.modelStatus()
+    func watchModel() async {
+        while !Task.isCancelled {
+            deviceModel = Dock.modelStatus()
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+    nonisolated static func modelStatus() -> String {
         switch SystemLanguageModel.default.availability {
         case .available: "Apple on-device model ready"
         case .unavailable(.appleIntelligenceNotEnabled): "Turn on Apple Intelligence"
@@ -118,6 +126,7 @@ struct ContentView: View {
             .safeAreaInset(edge: .bottom) { meters }
             .navigationTitle("Dock")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Text(dock.deviceModel).font(.caption2).foregroundStyle(.green) } }
+            .task { await dock.watchModel() }
             .sheet(isPresented: $showCamera) { CameraPicker { dock.take($0) }.ignoresSafeArea() }
         }
     }

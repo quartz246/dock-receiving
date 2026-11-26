@@ -47,11 +47,12 @@ struct Inspection {
 enum Source: String { case onDevice = "ON DEVICE", cloud = "CLOUD" }
 
 enum DockError: LocalizedError {
-    case noModel, offline
+    case noModel, offline, timeout(Int)
     var errorDescription: String? {
         switch self {
         case .noModel: "No on-device model and no Firebase project configured."
         case .offline: "Offline: package check queued for the cloud."
+        case .timeout(let s): "Cloud did not answer in \(s) s (check model name, App Check, AI Logic setup)."
         }
     }
 }
@@ -94,10 +95,12 @@ enum Engine {
             return LabelResult(read: r.content, ms: ms(since: t0), source: .onDevice, ocr: ocrText, barcodes: codes)
         }
         guard Cloud.enabled else { throw DockError.noModel }
-        let session = LanguageModelSession(model: Cloud.gemini, instructions: labelInstructions)
-        let r = try await session.respond(generating: LabelRead.self) {
-            prompt
-            Attachment(image)
+        let r = try await withTimeout(cloudTimeout) {
+            let session = LanguageModelSession(model: Cloud.gemini, instructions: labelInstructions)
+            return try await session.respond(generating: LabelRead.self) {
+                prompt
+                Attachment(image)
+            }
         }
         return LabelResult(read: r.content, ms: ms(since: t0), source: .cloud, ocr: ocrText, barcodes: codes)
     }
@@ -107,12 +110,32 @@ enum Engine {
     static func inspect(_ image: CGImage) async throws -> InspectResult {
         guard Cloud.enabled else { throw DockError.noModel }
         let t0 = Date()
-        let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
-        let r = try await session.respond(generating: Inspection.self) {
-            "Inspect this incoming parcel."
-            Attachment(image)
+        let r = try await withTimeout(cloudTimeout) {
+            let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
+            return try await session.respond(generating: Inspection.self) {
+                "Inspect this incoming parcel."
+                Attachment(image)
+            }
         }
         return InspectResult(inspection: r.content, ms: ms(since: t0))
+    }
+
+    static let cloudTimeout = 45
+
+    /// Cloud calls must fail visibly on a dock with bad signal instead of spinning forever.
+    static func withTimeout<T: Sendable>(_ seconds: Int, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { g in
+            g.addTask { try await op() }
+            g.addTask { try await Task.sleep(for: .seconds(seconds)); throw DockError.timeout(seconds) }
+            defer { g.cancelAll() }
+            do {
+                guard let r = try await g.next() else { throw DockError.timeout(seconds) }
+                return r
+            } catch {
+                print("[Dock] cloud call failed: \(String(reflecting: error))")
+                throw error
+            }
+        }
     }
 
     static func ms(since t: Date) -> Int { Int(Date().timeIntervalSince(t) * 1000) }
