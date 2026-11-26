@@ -66,13 +66,31 @@ struct HtsCandidate: Decodable, Hashable, Sendable {
     var digits: String { hts_code.filter(\.isNumber) }
 }
 
+/// Decodes only arrays of candidates; other JSON values in the response are ignored.
+struct AnyList: Decodable {
+    let items: [HtsCandidate]?
+    init(from d: Decoder) throws { items = try? d.singleValueContainer().decode([HtsCandidate].self) }
+}
+
 enum Hts {
     static let base = "https://hts.viaboxwarehouse.com"
-    /// Top candidates for a goods description. Nil on any failure: the app then falls back to Gemini's HS-6.
-    static func classify(_ description: String) async -> [HtsCandidate]? {
-        guard !description.isEmpty, description.lowercased() != "unknown",
-              var c = URLComponents(string: base + "/api/classify") else { return nil }
-        c.queryItems = [URLQueryItem(name: "q", value: description)]
+    /// HTS-10 lines under Gemini's HS-6 first (exact schedule lines), then the rulings classifier's best
+    /// independent match as a second opinion. Nil on any failure: the app then falls back to Gemini's HS-6.
+    static func classify(_ description: String, hs6: String) async -> (lines: [HtsCandidate], agrees: Bool)? {
+        let g = String(hs6.filter(\.isNumber).prefix(6))
+        async let lines = g.count == 6 ? get("/api/lines", ["hs6": g, "q": description], key: "lines") : []
+        async let indep = get("/api/classify", ["q": description], key: "candidates")
+        guard let l = await lines, let i = await indep else { return nil }
+        let agrees = g.count == 6 && i.prefix(3).contains { $0.digits.hasPrefix(g) }
+        var out = Array(l.prefix(3))
+        if let top = i.first, !out.contains(where: { $0.digits == top.digits }) { out.append(top) }
+        return (out, agrees)
+    }
+
+    private static func get(_ path: String, _ q: [String: String], key: String) async -> [HtsCandidate]? {
+        if q["q"].map({ $0.isEmpty || $0.lowercased() == "unknown" }) == true && path == "/api/classify" { return [] }
+        guard var c = URLComponents(string: base + path) else { return nil }
+        c.queryItems = q.map { URLQueryItem(name: $0.key, value: $0.value) }
         guard let url = c.url else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 8)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -81,10 +99,10 @@ enum Hts {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard code == 200 else { log.error("[Dock] hts http \(code)"); return nil }
-            struct R: Decodable { let candidates: [HtsCandidate] }
-            let r = try JSONDecoder().decode(R.self, from: data)
-            log.notice("[Dock] hts ok in \(Engine.ms(since: t0)) ms top=\(r.candidates.first?.hts_code ?? "-", privacy: .public)")
-            return Array(r.candidates.prefix(3))
+            let all = try JSONDecoder().decode([String: AnyList].self, from: data)
+            let r = all[key]?.items ?? []
+            log.notice("[Dock] hts \(path, privacy: .public) ok in \(Engine.ms(since: t0)) ms top=\(r.first?.hts_code ?? "-", privacy: .public)")
+            return r
         } catch {
             log.error("[Dock] hts failed: \(String(reflecting: error), privacy: .public)")
             return nil
@@ -117,6 +135,8 @@ enum Engine {
     You are the senior receiving inspector at a package forwarding warehouse that re-ships US purchases abroad.
     Be strict about damage: crushed corners, torn tape, holes, wet marks or anything spilling out are damage.
     If no parcel is visible, use condition no_parcel.
+    Describe the goods inside, never the shipping box itself. If the box is sealed and nothing printed on it
+    says what is inside, set contents and customsDescription to "unknown" and leave hs6 empty.
     Judge the destination by that country's customs prohibitions and air-courier dangerous-goods rules
     (lithium batteries shipped alone are cargo-aircraft only; aerosols, perfume and flammables are usually restricted).
     """

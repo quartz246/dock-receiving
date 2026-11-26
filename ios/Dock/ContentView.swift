@@ -107,15 +107,11 @@ final class Dock {
     func classify(_ i: Inspection) async {
         busy = "Looking up HTS code…"
         let q = i.customsDescription.isEmpty ? i.contents : i.customsDescription
-        let c = await Hts.classify(q)
-        hts = c; htsTried = true
-        let g = String(i.hs6.filter(\.isNumber).prefix(6))
-        htsPick = c?.first(where: { $0.digits.hasPrefix(g) && g.count == 6 }) ?? c?.first
+        let r = await Hts.classify(q, hs6: i.hs6)
+        hts = r?.lines; htsAgrees = r?.agrees ?? false; htsTried = true
+        htsPick = r?.lines.first
     }
-    var htsAgrees: Bool {
-        guard let p = htsPick, let g = inspection?.inspection.hs6.filter(\.isNumber), g.count >= 6 else { return false }
-        return p.digits.hasPrefix(String(g.prefix(6)))
-    }
+    var htsAgrees = false
 
     func receive() {
         let l = label?.read; let p = inspection?.inspection
@@ -130,7 +126,7 @@ final class Dock {
         ]
         Cloud.saveReceipt(rec)
         nRecv += 1; persist()
-        step = .label; photo = nil; label = nil; inspection = nil; hts = nil; htsPick = nil; htsTried = false; why = []; match = .unknown; error = nil
+        step = .label; photo = nil; label = nil; inspection = nil; hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
     }
 }
 
@@ -242,6 +238,9 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack { Text("CUSTOMS").font(.caption.bold()).foregroundStyle(.secondary); Spacer(); Text("→ \(dock.country)").font(.caption.bold()) }
             row("Goods", p.customsDescription); row("Qty", "\(p.quantity)")
+            if p.customsDescription.lowercased() == "unknown" || p.contents.lowercased() == "unknown" {
+                Text("⚠ Contents unknown: open and inspect, or ask the customer for the invoice before customs.").font(.footnote).foregroundStyle(.orange)
+            }
             if let c = dock.hts, !c.isEmpty {
                 ForEach(c, id: \.self) { h in
                     Button { dock.htsPick = h } label: {
@@ -254,7 +253,7 @@ struct ContentView: View {
                         }
                     }.buttonStyle(.plain)
                 }
-                Text(dock.htsAgrees ? "✓ HTS classifier agrees with Gemini HS-6" : "⚠ HTS classifier and Gemini disagree: pick one").font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
+                Text(dock.htsAgrees ? "✓ CBP rulings classifier agrees with Gemini HS-6" : "⚠ rulings classifier disagrees with Gemini: check the pick").font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
             } else if dock.htsTried {
                 Text("HTS service unreachable: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
             }
