@@ -3,6 +3,9 @@ import CoreGraphics
 import Vision
 import FoundationModels
 import FirebaseAILogic
+import os
+
+let log = Logger(subsystem: "com.viabox.dock", category: "Dock")
 
 @Generable
 struct LabelRead {
@@ -120,19 +123,25 @@ enum Engine {
         return InspectResult(inspection: r.content, ms: ms(since: t0))
     }
 
-    static let cloudTimeout = 45
+    static let cloudTimeout = 15
 
     /// Cloud calls must fail visibly on a dock with bad signal instead of spinning forever.
     static func withTimeout<T: Sendable>(_ seconds: Int, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { g in
-            g.addTask { try await op() }
+            g.addTask {
+                let t0 = Date()
+                log.notice("[Dock] cloud call start model=\(Cloud.modelName, privacy: .public)")
+                let r = try await op()
+                log.notice("[Dock] cloud call ok in \(Engine.ms(since: t0)) ms")
+                return r
+            }
             g.addTask { try await Task.sleep(for: .seconds(seconds)); throw DockError.timeout(seconds) }
             defer { g.cancelAll() }
             do {
                 guard let r = try await g.next() else { throw DockError.timeout(seconds) }
                 return r
             } catch {
-                print("[Dock] cloud call failed: \(String(reflecting: error))")
+                log.error("[Dock] cloud call failed: \(String(reflecting: error), privacy: .public)")
                 throw error
             }
         }

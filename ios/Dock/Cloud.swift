@@ -17,7 +17,16 @@ enum Cloud {
         AppCheck.setAppCheckProviderFactory(AppCheckDebugProviderFactory())
         FirebaseApp.configure()
         enabled = true
-        Task { _ = try? await Auth.auth().signInAnonymously() }
+        Task {
+            let t0 = Date()
+            do { _ = try await Auth.auth().signInAnonymously(); log.notice("[Dock] anon auth ok in \(Engine.ms(since: t0)) ms") }
+            catch { log.error("[Dock] anon auth failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        Task {
+            let t0 = Date()
+            do { let t = try await AppCheck.appCheck().token(forcingRefresh: false); log.notice("[Dock] app check token ok in \(Engine.ms(since: t0)) ms, expires \(t.expirationDate, privacy: .public)") }
+            catch { log.error("[Dock] app check token failed: \(String(reflecting: error), privacy: .public)") }
+        }
     }
 
     static var ai: FirebaseAI { FirebaseAI.firebaseAI(backend: .googleAI()) }
