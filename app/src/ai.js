@@ -1,0 +1,120 @@
+// The hybrid split, measured on our bench (see /bench):
+//   ON DEVICE (Gemini Nano via Firebase AI Logic): read the label. 4.3 s, names 30/30, suites 29/30.
+//   IN CLOUD  (Gemini via Firebase AI Logic): judge the package. Nano under-rates damage and invents HS codes.
+// Escalation is rule-based (suite not on file, tracking fails check, barcode disagrees), never the
+// model's self-reported confidence, which Nano always puts at 0.7-0.95.
+import { getGenerativeModel, InferenceMode, Schema } from 'firebase/ai';
+import { ai, settings } from './firebase.js';
+
+const LABEL_PROMPT = `This is a photo of a shipping label on a parcel arriving at a package forwarding warehouse.
+Read the label exactly. recipient = the person name under SHIP TO. suite = the customer suite/locker code line (like VBX-12345).
+tracking = the tracking number without spaces. carrier = shipping company. sender = the FROM company name.
+weight = weight with unit. fragile = true only if the label says FRAGILE.`;
+
+const labelJson = {
+  type: 'object',
+  properties: {
+    carrier: { type: 'string' }, tracking: { type: 'string' }, recipient: { type: 'string' }, suite: { type: 'string' },
+    street: { type: 'string' }, city: { type: 'string' }, state: { type: 'string' }, zip: { type: 'string' },
+    sender: { type: 'string' }, weight: { type: 'string' }, fragile: { type: 'boolean' },
+  },
+  required: ['carrier', 'tracking', 'recipient', 'suite', 'zip', 'sender', 'weight', 'fragile'],
+};
+
+const labelSchema = Schema.object({
+  properties: {
+    carrier: Schema.string(), tracking: Schema.string(), recipient: Schema.string(), suite: Schema.string(),
+    street: Schema.string(), city: Schema.string(), state: Schema.string(), zip: Schema.string(),
+    sender: Schema.string(), weight: Schema.string(), fragile: Schema.boolean(),
+  },
+  optionalProperties: ['street', 'city', 'state'],
+});
+
+const INSPECT_PROMPT = `You are the senior receiving inspector at a package forwarding warehouse that re-ships US purchases abroad.
+Look at this photo of an incoming parcel (and its contents if open). Be strict about damage: crushed corners, torn tape,
+holes, wet marks or anything spilling out are damage. If no parcel is visible, say so in contents and set condition to "no_parcel".
+Return:
+- condition: intact | minor_damage | major_damage | no_parcel
+- damage_notes: short, concrete
+- contents: what the item most likely is, from box print, brand, visible items or label; "unknown" if you cannot tell
+- hs6: the 6-digit Harmonized System code for the contents (digits only), or "" if contents unknown
+- handling: flags from fragile, liquid, lithium_battery, aerosol, perfume, magnet, heavy, oversize, perishable
+- restricted: true if this is commonly prohibited or restricted for international air shipping (lithium batteries shipped alone, aerosols, perfume, flammables, weapons parts)
+- packing: one sentence of packing instructions for the international leg (e.g. "repack in double-wall box with 5 cm padding")
+- photos_needed: true if the customer should get damage photos before we ship`;
+
+const inspectSchema = Schema.object({
+  properties: {
+    condition: Schema.enumString({ enum: ['intact', 'minor_damage', 'major_damage', 'no_parcel'] }),
+    damage_notes: Schema.string(),
+    contents: Schema.string(),
+    hs6: Schema.string(),
+    handling: Schema.array({ items: Schema.enumString({ enum: ['fragile', 'liquid', 'lithium_battery', 'aerosol', 'perfume', 'magnet', 'heavy', 'oversize', 'perishable'] }) }),
+    restricted: Schema.boolean(),
+    packing: Schema.string(),
+    photos_needed: Schema.boolean(),
+  },
+});
+
+let labelModel, cloudLabelModel, inspectModel, draftModel;
+
+export function buildModels() {
+  const cloud = settings.cloud_model;
+  // Label read: on-device first. Falls back to cloud only if the device has no model.
+  labelModel = getGenerativeModel(ai, {
+    mode: InferenceMode.PREFER_ON_DEVICE,
+    onDeviceParams: {
+      createOptions: { expectedInputs: [{ type: 'text' }, { type: 'image' }], expectedOutputs: [{ type: 'text', languages: ['en'] }], temperature: 0.1, topK: 1 },
+      promptOptions: { responseConstraint: labelJson },
+    },
+    inCloudParams: { model: cloud, generationConfig: { responseMimeType: 'application/json', responseSchema: labelSchema, temperature: 0 } },
+  });
+  // Explicit cloud re-read, used only when the device read fails a rule and the worker allows it.
+  cloudLabelModel = getGenerativeModel(ai, {
+    mode: InferenceMode.ONLY_IN_CLOUD,
+    inCloudParams: { model: cloud, generationConfig: { responseMimeType: 'application/json', responseSchema: labelSchema, temperature: 0 } },
+  });
+  // Package judgment: cloud. Works offline as a device draft, re-judged in the cloud when back online.
+  inspectModel = getGenerativeModel(ai, {
+    mode: InferenceMode.ONLY_IN_CLOUD,
+    inCloudParams: { model: cloud, generationConfig: { responseMimeType: 'application/json', responseSchema: inspectSchema, temperature: 0 } },
+  });
+  draftModel = getGenerativeModel(ai, {
+    mode: InferenceMode.ONLY_ON_DEVICE,
+    onDeviceParams: {
+      createOptions: { expectedInputs: [{ type: 'text' }, { type: 'image' }], expectedOutputs: [{ type: 'text', languages: ['en'] }], temperature: 0.1, topK: 1 },
+      promptOptions: { responseConstraint: {
+        type: 'object',
+        properties: { condition: { type: 'string', enum: ['intact', 'minor_damage', 'major_damage', 'no_parcel'] }, contents: { type: 'string' }, handling: { type: 'array', items: { type: 'string' } } },
+        required: ['condition', 'contents', 'handling'] } },
+    },
+  });
+  return labelModel;
+}
+
+export async function deviceStatus() {
+  if (!('LanguageModel' in self)) return 'unavailable';
+  try {
+    return await self.LanguageModel.availability({ expectedInputs: [{ type: 'text' }, { type: 'image' }], expectedOutputs: [{ type: 'text', languages: ['en'] }] });
+  } catch { return 'unavailable'; }
+}
+
+export function warmDevice(onProgress) {
+  try { labelModel.initializeDeviceModel?.(onProgress); } catch { /* older SDK */ }
+}
+
+const imagePart = (b64, mime = 'image/jpeg') => ({ inlineData: { data: b64, mimeType: mime } });
+
+async function run(model, prompt, b64) {
+  const t0 = performance.now();
+  const res = await model.generateContent([prompt, imagePart(b64)]);
+  const ms = Math.round(performance.now() - t0);
+  const text = res.response.text();
+  let data; try { data = JSON.parse(text); } catch { data = { _raw: text }; }
+  return { data, ms, source: res.response.inferenceSource || 'in_cloud' };
+}
+
+export const readLabel = b64 => run(labelModel, LABEL_PROMPT, b64);
+export const rereadLabelInCloud = b64 => run(cloudLabelModel, LABEL_PROMPT, b64);
+export const inspectInCloud = b64 => run(inspectModel, INSPECT_PROMPT, b64);
+export const inspectDraftOnDevice = b64 => run(draftModel, 'Look at this parcel photo. condition: intact, minor_damage, major_damage or no_parcel. contents: likely item or unknown. handling: any of fragile, liquid, lithium_battery, heavy, oversize.', b64);

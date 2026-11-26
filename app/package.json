@@ -1,0 +1,23 @@
+{
+  "name": "dock-receiving",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 8180 --host 127.0.0.1",
+    "test": "node --test test/"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "firebase": "^13.4.0",
+    "zxing-wasm": "^3.1.8"
+  },
+  "devDependencies": {
+    "vite": "^8.4.0"
+  },
+  "type": "module"
+}

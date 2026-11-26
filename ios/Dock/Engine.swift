@@ -1,0 +1,119 @@
+import Foundation
+import CoreGraphics
+import Vision
+import FoundationModels
+import FirebaseAILogic
+
+@Generable
+struct LabelRead {
+    @Guide(description: "Shipping company: UPS, FedEx, USPS, DHL, OnTrac or as printed")
+    var carrier: String
+    @Guide(description: "Tracking number exactly as printed, without spaces")
+    var tracking: String
+    @Guide(description: "Person name under SHIP TO")
+    var recipient: String
+    @Guide(description: "Customer suite code line, like VBX-12345")
+    var suite: String
+    @Guide(description: "ZIP code of the SHIP TO address")
+    var zip: String
+    @Guide(description: "Company name after FROM")
+    var sender: String
+    @Guide(description: "Weight with unit, like 11.9 LB")
+    var weight: String
+    @Guide(description: "True only if the label says FRAGILE")
+    var fragile: Bool
+}
+
+@Generable
+struct Inspection {
+    @Guide(description: "Parcel condition", .anyOf(["intact", "minor_damage", "major_damage", "no_parcel"]))
+    var condition: String
+    @Guide(description: "Short, concrete description of any damage")
+    var damageNotes: String
+    @Guide(description: "What the item most likely is, from box print, brand, visible items or label; unknown if you cannot tell")
+    var contents: String
+    @Guide(description: "6-digit Harmonized System code for the contents, digits only; empty if contents unknown")
+    var hs6: String
+    @Guide(description: "Handling flags chosen from: fragile, liquid, lithium_battery, aerosol, perfume, magnet, heavy, oversize, perishable")
+    var handling: [String]
+    @Guide(description: "True if commonly prohibited or restricted for international air shipping")
+    var restricted: Bool
+    @Guide(description: "One sentence of packing instructions for the international leg")
+    var packing: String
+    @Guide(description: "True if the customer should get damage photos before we ship")
+    var photosNeeded: Bool
+}
+
+enum Source: String { case onDevice = "ON DEVICE", cloud = "CLOUD" }
+
+enum DockError: LocalizedError {
+    case noModel, offline
+    var errorDescription: String? {
+        switch self {
+        case .noModel: "No on-device model and no Firebase project configured."
+        case .offline: "Offline: package check queued for the cloud."
+        }
+    }
+}
+
+struct LabelResult { let read: LabelRead; let ms: Int; let source: Source; let ocr: String; let barcodes: [String] }
+struct InspectResult { let inspection: Inspection; let ms: Int }
+
+enum Engine {
+    static let labelInstructions = """
+    You read shipping labels at a package forwarding warehouse. You get the OCR text of one label, top to bottom.
+    Copy each field exactly as printed. Do not invent values; use an empty string if a field is missing.
+    """
+    static let inspectInstructions = """
+    You are the senior receiving inspector at a package forwarding warehouse that re-ships US purchases abroad.
+    Be strict about damage: crushed corners, torn tape, holes, wet marks or anything spilling out are damage.
+    If no parcel is visible, use condition no_parcel.
+    """
+
+    /// On-device text + barcode reading with Apple Vision. Nothing leaves the phone.
+    static func ocr(_ image: CGImage) async throws -> (String, [String]) {
+        var text = RecognizeTextRequest()
+        text.recognitionLevel = .accurate
+        text.usesLanguageCorrection = false
+        let lines = try await text.perform(on: image)
+            .sorted { $0.boundingBox.cgRect.midY > $1.boundingBox.cgRect.midY }
+            .compactMap { $0.topCandidates(1).first?.string }
+        let codes = (try? await DetectBarcodesRequest().perform(on: image).compactMap { $0.payloadString }) ?? []
+        return (lines.joined(separator: "\n"), codes)
+    }
+
+    /// Hybrid label read: Apple's on-device model first; Gemini through Firebase AI Logic only if the
+    /// device has no model (or the worker explicitly asks for a cloud re-read).
+    static func readLabel(_ image: CGImage, forceCloud: Bool = false) async throws -> LabelResult {
+        let t0 = Date()
+        let (ocrText, codes) = try await ocr(image)
+        let prompt = "OCR text of the label:\n\(ocrText)"
+        if !forceCloud, SystemLanguageModel.default.isAvailable {
+            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: labelInstructions)
+            let r = try await session.respond(to: prompt, generating: LabelRead.self)
+            return LabelResult(read: r.content, ms: ms(since: t0), source: .onDevice, ocr: ocrText, barcodes: codes)
+        }
+        guard Cloud.enabled else { throw DockError.noModel }
+        let session = LanguageModelSession(model: Cloud.gemini, instructions: labelInstructions)
+        let r = try await session.respond(generating: LabelRead.self) {
+            prompt
+            Attachment(image)
+        }
+        return LabelResult(read: r.content, ms: ms(since: t0), source: .cloud, ocr: ocrText, barcodes: codes)
+    }
+
+    /// Package judgment in the cloud: damage grade, contents, HS code, restrictions, packing.
+    /// Our bench showed on-device models under-rate damage and invent HS codes, so this never runs locally.
+    static func inspect(_ image: CGImage) async throws -> InspectResult {
+        guard Cloud.enabled else { throw DockError.noModel }
+        let t0 = Date()
+        let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
+        let r = try await session.respond(generating: Inspection.self) {
+            "Inspect this incoming parcel."
+            Attachment(image)
+        }
+        return InspectResult(inspection: r.content, ms: ms(since: t0))
+    }
+
+    static func ms(since t: Date) -> Int { Int(Date().timeIntervalSince(t) * 1000) }
+}

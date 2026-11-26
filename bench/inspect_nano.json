@@ -1,0 +1,68 @@
+[
+ {
+  "f": "Apc_backup_ups_xs_1000_package_flap_jpg.jpg",
+  "create_ms": 112490,
+  "infer_ms": 4724,
+  "txt": "{\"condition\":\"intact\",\"damage_notes\":\"Small scuffs on the blue box\",\"contents_guess\":\"TV-related electronics, possibly a TV monitor or accessories\",\"hs_code_guess\":\"8517.12\",\"handling\":[\"oversize\",\"none\"],\"repack_needed\":true,\"confidence\":0.8}"
+ },
+ {
+  "f": "Damaged_Cardboard_Box_Labelled_Fragile_j.jpg",
+  "create_ms": 1,
+  "infer_ms": 2840,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible\", \"contents_guess\": \"Electronics\", \"hs_code_guess\": \"85171200\", \"handling\": [\"fragile\", \"none\"], \"repack_needed\": false, \"confidence\": 0.85}"
+ },
+ {
+  "f": "Damaged_FedEx_Box___Corner_Smashed_In_Ca.jpg",
+  "create_ms": 2,
+  "infer_ms": 3275,
+  "txt": "{\"condition\": \"minor_damage\", \"damage_notes\": \"Cracked and slightly torn flaps. Box corners are slightly crushed.\", \"contents_guess\": \"Electronics (likely a computer or monitor)\", \"hs_code_guess\": \"85050300\", \"handling\": [\"none\"], \"repack_needed\": true, \"confidence\": 0.85}"
+ },
+ {
+  "f": "Damaged_fragile_parcel_delivered_to_door.jpg",
+  "create_ms": 2,
+  "infer_ms": 3681,
+  "txt": "{\"condition\": \"minor_damage\", \"damage_notes\": \"Box is crushed on one side, tape is torn, and a small section of the box is open.\", \"contents_guess\": \"Electronics, possibly a camera or similar device.\", \"hs_code_guess\": \"85171200\", \"handling\": [\"fragile\", \"none\"], \"repack_needed\": true, \"confidence\": 0.7}"
+ },
+ {
+  "f": "Eaton_parcel_with_ruptured_packaging_jpg.jpg",
+  "create_ms": 1,
+  "infer_ms": 3239,
+  "txt": "{\"condition\": \"minor_damage\", \"damage_notes\": \"Box is slightly dented on one side. Some parts are spilled out.\", \"contents_guess\": \"Electrical components/fasteners\", \"hs_code_guess\": \"85369090\", \"handling\": [\"none\"], \"repack_needed\": true, \"confidence\": 0.8}"
+ },
+ {
+  "f": "Flipper_Zero_electronic_multitool_unboxi.jpg",
+  "create_ms": 1,
+  "infer_ms": 3189,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible\", \"contents_guess\": \"Flipper Zero device with accessories (USB cable, quick start guide, sticker)\", \"hs_code_guess\": \"85171200\", \"handling\": [\"none\"], \"repack_needed\": false, \"confidence\": 0.95}"
+ },
+ {
+  "f": "Fragile_Packaging_left_in_blue_recycling.jpg",
+  "create_ms": 1,
+  "infer_ms": 3373,
+  "txt": "{\"condition\": \"minor_damage\", \"damage_notes\": \"Minor creases and scuffs to the box; adhesive tape slightly displaced.\", \"contents_guess\": \"Electronics (likely a computer component or similar)\", \"hs_code_guess\": \"850503\", \"handling\": [\"fragile\"], \"repack_needed\": true, \"confidence\": 0.7}"
+ },
+ {
+  "f": "International_Package_Cleared_Customs_Fe.jpg",
+  "create_ms": 2,
+  "infer_ms": 2532,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible\", \"contents_guess\": \"Unknown\", \"hs_code_guess\": \"9012\", \"handling\": [\"none\"], \"repack_needed\": false, \"confidence\": 0.8}"
+ },
+ {
+  "f": "Meals_To_You____UPS__Delivery__20200814_.jpg",
+  "create_ms": 1,
+  "infer_ms": 2730,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible\", \"contents_guess\": \"Clothing or apparel\", \"hs_code_guess\": \"6204.00\", \"handling\": [\"none\"], \"repack_needed\": false, \"confidence\": 0.85}"
+ },
+ {
+  "f": "Packages_on_UPS_conveyor_belt_jpg.jpg",
+  "create_ms": 2,
+  "infer_ms": 2953,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible.\", \"contents_guess\": \"Likely electronics or small appliances based on the box size and standard packaging.\", \"hs_code_guess\": \"8517\", \"handling\": [\"none\"], \"repack_needed\": false, \"confidence\": 0.8}"
+ },
+ {
+  "f": "Sticking_a_label_onto_a_parcel_for_shipp.jpg",
+  "create_ms": 1,
+  "infer_ms": 2844,
+  "txt": "{\"condition\": \"intact\", \"damage_notes\": \"None visible. Some taping is being applied.\", \"contents_guess\": \"Unknown\", \"hs_code_guess\": \"840360\", \"handling\": [\"none\"], \"repack_needed\": false, \"confidence\": 0.8}"
+ }
+]

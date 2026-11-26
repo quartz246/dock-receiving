@@ -1,0 +1,182 @@
+[
+ {
+  "f": "L00.jpg",
+  "create_ms": 117581,
+  "infer_ms": 6293,
+  "txt": "{\"carrier\": \"USPS\", \"tracking\": \"940560530048126953\", \"recipient\": \"MARCO OKAFOR\", \"suite\": \"VBX-61750\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Bluepeak Electronics\", \"weight\": \"36.2 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L01.jpg",
+  "create_ms": 3,
+  "infer_ms": 4289,
+  "txt": "{\"carrier\": \"ONTRAC\", \"tracking\": \"D38156350026435\", \"recipient\": \"IVAN SCHMIDT\", \"suite\": \"VBX-84830\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"20.3 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L02.jpg",
+  "create_ms": 2,
+  "infer_ms": 4319,
+  "txt": "{\"carrier\": \"FEDEX PRIORITY MAIL\", \"tracking\": \"3434 6051 3949\", \"recipient\": \"SOFIA NOVAK\", \"suite\": \"VBX-85290\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"37.5 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L03.jpg",
+  "create_ms": 4,
+  "infer_ms": 4387,
+  "txt": "{\"carrier\": \"ONTRACT GROUND\", \"tracking\": \"D700 2607 3564 783\", \"recipient\": \"IVAN SCHMIDT\", \"suite\": \"VBX-86008\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Brightlane Beauty\", \"weight\": \"11.9 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L04.jpg",
+  "create_ms": 1,
+  "infer_ms": 4198,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"739414214579\", \"recipient\": \"HANA NGUYEN\", \"suite\": \"VBX-26952\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"10.1 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L05.jpg",
+  "create_ms": 4,
+  "infer_ms": 4310,
+  "txt": "{\"carrier\": \"FEDEX EXPRESS SAVER\", \"tracking\": \"812156318967\", \"recipient\": \"IVAN NOVAK\", \"suite\": \"VBX-73565\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"26.6 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L06.jpg",
+  "create_ms": 6,
+  "infer_ms": 4216,
+  "txt": "{\"carrier\": \"DHL Express Saver\", \"tracking\": \"0021 3001 13\", \"recipient\": \"AMINA SILVA\", \"suite\": \"VBX-62486\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Lumen Books\", \"weight\": \"14.9 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L07.jpg",
+  "create_ms": 1,
+  "infer_ms": 4582,
+  "txt": "{\"carrier\": \"USPS\", \"tracking\": \"9405318944013281095150\", \"recipient\": \"ZARA PETROV\", \"suite\": \"VBX-88941\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"6.4 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L08.jpg",
+  "create_ms": 6,
+  "infer_ms": 4300,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"5732 8988 8725\", \"recipient\": \"MATEO HADDAD\", \"suite\": \"VBX-39201\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"2.4 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L09.jpg",
+  "create_ms": 1,
+  "infer_ms": 4556,
+  "txt": "{\"carrier\": \"ONTRACT EXPRESS SAVER\", \"tracking\": \"D873 9014 3496 093\", \"recipient\": \"SOFIA TANAKA\", \"suite\": \"VBX-68619\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"25.3 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L10.jpg",
+  "create_ms": 5,
+  "infer_ms": 4186,
+  "txt": "{\"carrier\": \"DHL EXPRESS SAVER\", \"tracking\": \"0974701905\", \"recipient\": \"Ivan Benali\", \"suite\": \"VBX-53853\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Lumen Books\", \"weight\": \"40.9 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L11.jpg",
+  "create_ms": 7,
+  "infer_ms": 4555,
+  "txt": "{\"carrier\": \"USPS\", \"tracking\": \"9405507717191802573580\", \"recipient\": \"MATEO MOREAU\", \"suite\": \"VBX-81913\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Bluepeak Electronics\", \"weight\": \"38.8 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L12.jpg",
+  "create_ms": 1,
+  "infer_ms": 4326,
+  "txt": "{\"carrier\": \"ONTRACT\", \"tracking\": \"D158 7671 1610 654\", \"recipient\": \"KENJI NOVAK\", \"suite\": \"VBX-79707\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Bluepeak Electronics\", \"weight\": \"4.3 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L13.jpg",
+  "create_ms": 1,
+  "infer_ms": 4382,
+  "txt": "{\"carrier\": \"UPS\", \"tracking\": \"1ZU1 6PWS 5645 4968 92\", \"recipient\": \"DANIEL ROSSI\", \"suite\": \"VBX-69267\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Summit Sports Supply\", \"weight\": \"29.2 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L14.jpg",
+  "create_ms": 2,
+  "infer_ms": 4127,
+  "txt": "{\"carrier\": \"DHL Express Saver\", \"tracking\": \"6423179632\", \"recipient\": \"FATIMA MOREAU\", \"suite\": \"VBX-19508\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"15.1 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L15.jpg",
+  "create_ms": 1,
+  "infer_ms": 4095,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"145313705403\", \"recipient\": \"KARIM PETROV\", \"suite\": \"VBX-39322\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Lumen Books\", \"weight\": \"33.1 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L16.jpg",
+  "create_ms": 1,
+  "infer_ms": 4199,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"207214982195\", \"recipient\": \"CHLOE SILVA\", \"suite\": \"VBX-21018\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"18.0 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L17.jpg",
+  "create_ms": 1,
+  "infer_ms": 4344,
+  "txt": "{\"carrier\": \"UPS\", \"tracking\": \"12W2D4C54359215211\", \"recipient\": \"LUCAS KOWALSKI\", \"suite\": \"VBX-12206\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"13.4 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L18.jpg",
+  "create_ms": 1,
+  "infer_ms": 4100,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"5130 2075 1491\", \"recipient\": \"LEILA PARK\", \"suite\": \"VBX-68417\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"35.6 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L19.jpg",
+  "create_ms": 1,
+  "infer_ms": 4163,
+  "txt": "{\"carrier\": \"FEDEX\", \"tracking\": \"187199806840\", \"recipient\": \"HANA IBRAHIM\", \"suite\": \"VBX-54918\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Bluepeak Electronics\", \"weight\": \"19.9 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L20.jpg",
+  "create_ms": 1,
+  "infer_ms": 4187,
+  "txt": "{\"carrier\": \"UPS\", \"tracking\": \"12FQ389T2933034525\", \"recipient\": \"AMINA SILVA\", \"suite\": \"VBX-34294\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Brightlane Beauty\", \"weight\": \"17.1 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L21.jpg",
+  "create_ms": 2,
+  "infer_ms": 4378,
+  "txt": "{\"carrier\": \"UPS\", \"tracking\": \"12KW D84F 8757 7426 18\", \"recipient\": \"ZARA COSTA\", \"suite\": \"VBX-12948\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Brightlane Beauty\", \"weight\": \"33.2 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L22.jpg",
+  "create_ms": 1,
+  "infer_ms": 4388,
+  "txt": "{\"carrier\": \"ONTRAQ GROUND\", \"tracking\": \"D586 6201 3185 666\", \"recipient\": \"NOAH MENDES\", \"suite\": \"VBX-99977\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"1.7 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L23.jpg",
+  "create_ms": 1,
+  "infer_ms": 4342,
+  "txt": "{\"carrier\": \"ONTRACT HOME DELIVERY\", \"tracking\": \"D60720272794346\", \"recipient\": \"LUCAS SANTOS\", \"suite\": \"VBX-22051\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Summit Sports Supply\", \"weight\": \"13.1 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L24.jpg",
+  "create_ms": 1,
+  "infer_ms": 4519,
+  "txt": "{\"carrier\": \"USPS\", \"tracking\": \"9405614490247247953042\", \"recipient\": \"SOFIA IBRAHIM\", \"suite\": \"VBX-49900\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Lumen Books\", \"weight\": \"29.4 LB\", \"fragile\": true}"
+ },
+ {
+  "f": "L25.jpg",
+  "create_ms": 2,
+  "infer_ms": 4231,
+  "txt": "{\"carrier\": \"FEDEX EXPRESS SAVER\", \"tracking\": \"072366213483\", \"recipient\": \"OMAR HADDAD\", \"suite\": \"VBX-86214\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"32.7 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L26.jpg",
+  "create_ms": 1,
+  "infer_ms": 4245,
+  "txt": "{\"carrier\": \"FEDEX EXPRESS SAVER\", \"tracking\": \"3133 3391 0720\", \"recipient\": \"HANA REYES\", \"suite\": \"VBX-55083\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Brightlane Beauty\", \"weight\": \"5.5 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L27.jpg",
+  "create_ms": 1,
+  "infer_ms": 4333,
+  "txt": "{\"carrier\": \"UPS\", \"tracking\": \"12BX WF8P 3774 0748 52\", \"recipient\": \"SOFIA OKAFOR\", \"suite\": \"VBX-23331\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Cedar & Pine Home\", \"weight\": \"27.7 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L28.jpg",
+  "create_ms": 1,
+  "infer_ms": 4541,
+  "txt": "{\"carrier\": \"USPS\", \"tracking\": \"9405951422764246160585\", \"recipient\": \"IVAN LAURENT\", \"suite\": \"VBX-16419\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Brightlane Beauty\", \"weight\": \"29.6 LB\", \"fragile\": false}"
+ },
+ {
+  "f": "L29.jpg",
+  "create_ms": 1,
+  "infer_ms": 4251,
+  "txt": "{\"carrier\": \"FEDEX PRIORITY MAIL\", \"tracking\": \"3022 5874 4533\", \"recipient\": \"LUCAS PARK\", \"suite\": \"VBX-32897\", \"street\": \"2100 NW FRONT AVE\", \"city\": \"PORTLAND\", \"state\": \"OR\", \"zip\": \"97209\", \"sender\": \"Northwind Outfitters\", \"weight\": \"18.9 LB\", \"fragile\": true}"
+ }
+]

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f1720" />
+  <title>Dock — receiving companion</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo">▣</span> Dock <small>receiving companion</small></div>
+    <div id="device" class="pill">checking device…</div>
+  </header>
+
+  <main>
+    <section id="capture">
+      <div class="steps">
+        <button class="step active" data-step="label">1 · Label</button>
+        <button class="step" data-step="package">2 · Package</button>
+      </div>
+      <div class="viewer">
+        <video id="video" playsinline muted></video>
+        <img id="still" alt="" hidden />
+        <div id="hint" class="hint">Point at the shipping label</div>
+      </div>
+      <div class="actions">
+        <button id="snap" class="primary">Snap label</button>
+        <label class="ghost">Upload<input id="file" type="file" accept="image/*" capture="environment" hidden /></label>
+        <button id="sample" class="ghost">Sample</button>
+      </div>
+    </section>
+
+    <section id="result" hidden>
+      <div class="card" id="labelCard">
+        <div class="card-h"><h2>Label</h2><span class="src" id="labelSrc"></span><span class="ms" id="labelMs"></span></div>
+        <div class="who"><div id="custName" class="big"></div><div id="custSuite" class="suite"></div><div id="custStatus" class="tag"></div></div>
+        <dl id="labelFields"></dl>
+        <div id="labelWhy" class="why"></div>
+        <div id="consent" class="consent" hidden>
+          <p>The device could not verify this label. Send the label photo to the cloud to re-read it? It contains the customer's name and address.</p>
+          <button id="consentYes" class="primary">Re-read in cloud</button> <button id="consentNo" class="ghost">Fix by hand</button>
+        </div>
+      </div>
+      <div class="card" id="pkgCard" hidden>
+        <div class="card-h"><h2>Package</h2><span class="src" id="pkgSrc"></span><span class="ms" id="pkgMs"></span></div>
+        <div id="cond" class="cond"></div>
+        <dl id="pkgFields"></dl>
+        <div id="flags" class="flags"></div>
+        <div id="packing" class="packing"></div>
+      </div>
+      <div class="actions">
+        <button id="save" class="primary" hidden>Receive &amp; next</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="meter"><b id="nDevice">0</b><span>on device</span></div>
+    <div class="meter"><b id="nCloud">0</b><span>cloud</span></div>
+    <div class="meter"><b id="nPII">0</b><span>labels sent to cloud</span></div>
+    <div class="meter"><b id="avgMs">–</b><span>avg label read</span></div>
+    <div class="meter"><b id="nRecv">0</b><span>received today</span></div>
+    <div id="net" class="net"></div>
+  </footer>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

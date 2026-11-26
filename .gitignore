@@ -1,0 +1,13 @@
+node_modules/
+dist/
+chrome-profile/
+*.log
+.env*
+!.env.example
+bench/img/commons/
+bench/shots/
+bench/*.pid
+ios/Dock.xcodeproj/xcuserdata/
+ios/build/
+GoogleService-Info.plist
+.DS_Store
