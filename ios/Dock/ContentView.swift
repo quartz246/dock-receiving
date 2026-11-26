@@ -83,7 +83,7 @@ final class Dock {
             "condition": p?.condition ?? "pending", "contents": p?.contents ?? "", "hs6": p?.hs6 ?? "",
             "handling": p?.handling ?? [], "restricted": p?.restricted ?? false, "platform": "ios",
         ]
-        Task { await Cloud.saveReceipt(rec) }
+        Cloud.saveReceipt(rec)
         nRecv += 1; persist()
         step = .label; photo = nil; label = nil; inspection = nil; why = []; match = .unknown; error = nil
     }

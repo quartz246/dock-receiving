@@ -24,10 +24,11 @@ enum Cloud {
     static var gemini: GeminiLanguageModel { ai.geminiLanguageModel(name: modelName) }
 
     /// Receipts never store the recipient's name or street: the suite identifies the customer.
-    static func saveReceipt(_ r: [String: Any]) async {
+    /// Fire-and-forget: Firestore's offline cache queues the write until the dock has signal.
+    @MainActor static func saveReceipt(_ r: [String: Any]) {
         guard enabled else { return }
         var doc = r
         doc["createdAt"] = FieldValue.serverTimestamp()
-        _ = try? await Firestore.firestore().collection("receipts").addDocument(data: doc)
+        _ = Firestore.firestore().collection("receipts").addDocument(data: doc)
     }
 }
