@@ -17,7 +17,10 @@ final class Dock {
     var queued: [CGImage] = []
 
     // live counters, kept across launches
-    var nDevice = 0, nCloud = 0, nPII = 0, nRecv = 0
+    var nDevice = 0
+    var nCloud = 0
+    var nPII = 0
+    var nRecv = 0
     var labelMs: [Int] = []
     private let ud = UserDefaults.standard
 
