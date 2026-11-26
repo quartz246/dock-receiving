@@ -425,3 +425,6 @@ window.addEventListener('online', () => drainQueue());
   });
   startCamera();
 })();
+
+// Dev-only test hook (stripped from production builds): lets the e2e test exercise Ask Dock without a microphone.
+if (import.meta.env.DEV) window.dockTest = { ask: q => askDock(q, askContext()), parse: parseCommand };
