@@ -457,6 +457,7 @@ final class Dock {
 
         var hits: [(rid: String, s: Warehouse.Stock)] = []
         var title = raw
+        var spokenWhat: String?     // what the model may repeat: suites, never a customer name
         var single: String?
 
         // 2. A location code: "FL-07", "fl 7", "A 03", "a-03-2".
@@ -480,6 +481,7 @@ final class Dock {
             if !suites.isEmpty {
                 hits = items.filter { suites.contains($0.value.suite) }.map { (rid: $0.key, s: $0.value) }
                 title = suites.count == 1 ? suites.first! : raw
+                spokenWhat = suites.sorted().joined(separator: ", ")
             }
         }
         // 5. A zone word.
@@ -522,7 +524,7 @@ final class Dock {
         let zones = Array(Set(hits.map { Zone(rawValue: $0.s.zone)?.name ?? $0.s.zone }))
         log.notice("[Dock] map \(codes.count) for q=\(raw, privacy: .public): \(codes.joined(separator: ","), privacy: .public)")
         return MapShow(shown: codes.count, codes: codes,
-                       response: ["shown": codes.count, "codes": codes, "parcels": hits.count, "zones": zones, "what": title],
+                       response: ["shown": codes.count, "codes": codes, "parcels": hits.count, "zones": zones, "what": spokenWhat ?? title],
                        chip: "Map: " + codes.prefix(6).joined(separator: " · ") + (codes.count > 6 ? " +\(codes.count - 6)" : ""),
                        clips: clips, spoken: codes.prefix(12).map(Speaker.spell).joined(separator: ", ") + ".")
     }
@@ -579,7 +581,7 @@ final class Dock {
         }
         let status: String
         switch match { case .match: status = "customer on file"; case .corrected: status = "suite corrected, customer on file"; case .nameMismatch: status = "name does not match suite"; case .unknown: status = "suite not on file" }
-        var r: [String: Any] = ["ok": true, "suite": l.suite, "customer": shortName, "status": status, "checks": why,
+        var r: [String: Any] = ["ok": true, "suite": l.suite, "destination": countryName, "status": status, "checks": why,
                                 "read_on": label?.source == .onDevice ? "this phone (on-device model)" : "cloud", "seconds": Double(label?.ms ?? 0) / 1000,
                                 "next": step == .inspect ? "inspect the parcel" : "the label needs checking"]
         if step == .scan { r["note"] = "Escalations need a decision on screen before inspection." }
@@ -678,7 +680,7 @@ final class Dock {
             guard let l = label?.read else {
                 r["parcel"] = "none"; return ToolResult(response: r, chip: "Current parcel: none")
             }
-            r["suite"] = l.suite; r["customer"] = shortName; r["destination"] = countryName; r["condition"] = condition
+            r["suite"] = l.suite; r["destination"] = countryName; r["condition"] = condition
             r["carrier"] = l.carrier; r["weight"] = l.weight; r["checks"] = why
             if let i = inspection?.inspection {
                 r["goods"] = i.customsDescription.isEmpty ? i.contents : i.customsDescription
@@ -695,7 +697,6 @@ final class Dock {
                 let n = c.name.lowercased()
                 return n.contains(q) || q.split(separator: " ").contains { $0.count >= 3 && n.contains($0) }
             }.map(\.suite))
-            let byName = Dictionary(Rules.customers.map { ($0.suite, $0.name) }, uniquingKeysWith: { a, _ in a })
             let hits = inventory.items.filter { _, s in
                 (nq.count >= 3 && nq.contains(where: \.isNumber) && Rules.norm(s.suite).contains(nq))
                     || nameSuites.contains(s.suite)
@@ -704,7 +705,7 @@ final class Dock {
             let list: [[String: Any]] = hits.prefix(10).map { id, s in
                 var d: [String: Any] = ["receipt": id, "suite": s.suite, "location": s.code, "zone": Zone(rawValue: s.zone)?.name ?? s.zone, "condition": s.condition]
                 if let g = s.goods { d["goods"] = g }
-                if let n = byName[s.suite] { d["customer"] = Self.short(n) }
+                if let c = Rules.customers.first(where: { $0.suite == s.suite })?.country { d["destination"] = c }
                 return d
             }
             return ToolResult(response: ["ok": true, "total": hits.count, "parcels": list],
@@ -716,7 +717,7 @@ final class Dock {
             showNextShipment()
             let stops = x.stops
             return ToolResult(response: [
-                "ok": true, "suite": x.suite, "customer": Self.short(x.name), "country": x.country, "parcels": x.parcels.count,
+                "ok": true, "suite": x.suite, "country": x.country, "parcels": x.parcels.count,
                 "lb": Int(x.lb.rounded()), "held_in_cage_or_hold": x.held,
                 "stops": stops.map { st -> [String: Any] in
                     ["code": st.code, "zone": Zone(rawValue: st.zone)?.name ?? st.zone, "goods": st.parcels.map { $0.stock.goods ?? $0.rid }]
@@ -760,7 +761,7 @@ final class Dock {
         if t.range(of: "\\b(next shipment|ship(ment)? next|what('?s| is) (shipping|next to ship)|let'?s (get|do|pick) (the )?next shipment)\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command next shipment"); voiceAnswer = "Next shipment"; showNextShipment(); return
         }
-        if t.range(of: "^(picked|all picked|got (them|it all)|ready to pack)\\b", options: .regularExpression) != nil {
+        if t.range(of: "^(picked|got (them|it all)|ready to pack)\\b|\\ball picked\\b|\\bmark (it|them|this|that|the shipment|everything)( as)? picked\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command picked"); voiceAnswer = "Picked · ready to pack"; markShipmentPicked(); return
         }
         // Demo samples and "where does this box go" (deterministic).
@@ -862,7 +863,9 @@ final class Dock {
             "in_stock": Array(listed), "received_today": received.today.count, "current_parcel": cur,
             "app_can_show_on_map": "Say 'show me' plus a suite, name, location code, zone or goods (or 'where do I pick') and Dock highlights it on the map.",
             "ready_to_ship_in_pick_order": shipments.prefix(10).map { x -> [String: Any] in
-                ["suite": x.suite, "name": Self.short(x.name), "to": x.country, "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
+                var d: [String: Any] = ["suite": x.suite, "to": x.country, "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
+                if deviceReady { d["name"] = Self.short(x.name) }   // on-device only; never spoken (see askInstructions)
+                return d
             },
         ]
         guard let d = try? JSONSerialization.data(withJSONObject: ctx, options: [.sortedKeys]) else { return "{}" }

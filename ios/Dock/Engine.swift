@@ -250,6 +250,7 @@ enum Engine {
         a question out loud; your answer is read aloud. Answer in one or two short sentences, plain words, no lists,
         no markdown. Use only the data below. If the data does not answer the question, say so.
         Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL floor, DG dangerous goods, DC damage cage, HD compliance hold.
+        Never say a customer's name, even if it is in the data. Refer to customers by suite, spoken letter by letter (V B X, 7 0 3 6 1).
         The app can show things on the warehouse map: if the worker wants to see something on the map, tell them to say
         "show me" followed by a suite, a name, a location, a zone or goods. Never say the map cannot be shown.
         Data (JSON):
