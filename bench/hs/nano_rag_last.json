@@ -1,0 +1,566 @@
+[
+ {
+  "q": "Ceramic dinnerware set: plates, bowls and mugs",
+  "want": [
+   "691200",
+   "691110"
+  ],
+  "terms": "Ceramic dinnerware set including plates, bowls, and mugs",
+  "ch": [
+   "70",
+   "61"
+  ],
+  "cands": [
+   "691200",
+   "981795",
+   "701337",
+   "691110",
+   "392410",
+   "691010",
+   "691090",
+   "701322"
+  ],
+  "pick": "691200",
+  "pick2": "691200",
+  "ms": [
+   3358,
+   16,
+   1409
+  ]
+ },
+ {
+  "q": "Men's running shoes with textile uppers and rubber soles",
+  "want": [
+   "640411"
+  ],
+  "terms": "Men's running shoes with textile uppers and rubber soles",
+  "ch": [
+   "40",
+   "61"
+  ],
+  "cands": [
+   "640219",
+   "640411",
+   "640319",
+   "640391",
+   "640220",
+   "640419",
+   "610990",
+   "990214"
+  ],
+  "pick": "640411",
+  "pick2": "640411",
+  "ms": [
+   1591,
+   4,
+   1288
+  ]
+ },
+ {
+  "q": "Laptop computer",
+  "want": [
+   "847130"
+  ],
+  "terms": "Laptop computer, portable electronic device for data processing",
+  "ch": [
+   "39",
+   "85"
+  ],
+  "cands": [
+   "852862",
+   "852852",
+   "847130",
+   "854370",
+   "851762",
+   "847150",
+   "852842",
+   "847330"
+  ],
+  "pick": "847130",
+  "pick2": "847130",
+  "ms": [
+   1549,
+   9,
+   1452
+  ]
+ },
+ {
+  "q": "Men's cotton T-shirts",
+  "want": [
+   "610910"
+  ],
+  "terms": "Men's cotton T-shirts, apparel, knitted or crocheted",
+  "ch": [
+   "52",
+   "61"
+  ],
+  "cands": [
+   "610510",
+   "610910",
+   "610520",
+   "610590",
+   "610610",
+   "610322",
+   "611120",
+   "611420"
+  ],
+  "pick": "610910",
+  "pick2": "610910",
+  "ms": [
+   1724,
+   3,
+   1333
+  ]
+ },
+ {
+  "q": "Brake pads for passenger cars",
+  "want": [
+   "870830"
+  ],
+  "terms": "Brake pads for passenger cars, friction material for vehicles",
+  "ch": [
+   "40",
+   "64"
+  ],
+  "cands": [
+   "681381",
+   "681389",
+   "870829",
+   "870830",
+   "401220",
+   "681320",
+   "400942",
+   "400932"
+  ],
+  "pick": "681381",
+  "pick2": "681381",
+  "ms": [
+   1604,
+   7,
+   1440
+  ]
+ },
+ {
+  "q": "Lipstick",
+  "want": [
+   "330410"
+  ],
+  "terms": "Cosmetic coloring agent for lips, lipstick, personal makeup product",
+  "ch": [
+   "34",
+   "61"
+  ],
+  "cands": [
+   "340130",
+   "330410",
+   "330790",
+   "340220",
+   "340290",
+   "320420",
+   "960330",
+   "330710"
+  ],
+  "pick": "330410",
+  "pick2": "330410",
+  "ms": [
+   1655,
+   2,
+   1462
+  ]
+ },
+ {
+  "q": "Children's picture books",
+  "want": [
+   "490300"
+  ],
+  "terms": "Children's picture books, of paper or cardboard.",
+  "ch": [
+   "49",
+   "61"
+  ],
+  "cands": [
+   "490300",
+   "490199",
+   "490110",
+   "491199",
+   "490191",
+   "490520",
+   "491100",
+   "950300"
+  ],
+  "pick": "490300",
+  "pick2": "490300",
+  "ms": [
+   1540,
+   2,
+   1365
+  ]
+ },
+ {
+  "q": "Bluetooth wireless headphones",
+  "want": [
+   "851830"
+  ],
+  "terms": "Bluetooth wireless headphones, audio playback devices, portable electronic equipment",
+  "ch": [
+   "85",
+   "90"
+  ],
+  "cands": [
+   "851821",
+   "851822",
+   "851830",
+   "851840",
+   "851762",
+   "854370",
+   "851829",
+   "854340"
+  ],
+  "pick": "851821",
+  "pick2": "851821",
+  "ms": [
+   1597,
+   2,
+   1336
+  ]
+ },
+ {
+  "q": "Espresso coffee machine for home use",
+  "want": [
+   "851671"
+  ],
+  "terms": "Espresso coffee machine for home use",
+  "ch": [
+   "30",
+   "92"
+  ],
+  "cands": [
+   "852862",
+   "851690",
+   "852852",
+   "220870",
+   "820551",
+   "940610",
+   "090121",
+   "090111"
+  ],
+  "pick": "851690",
+  "pick2": "852862",
+  "ms": [
+   1483,
+   2,
+   1442
+  ]
+ },
+ {
+  "q": "Plastic toy building blocks set",
+  "want": [
+   "950300"
+  ],
+  "terms": "Plastic toy building blocks set for children",
+  "ch": [
+   "39",
+   "95"
+  ],
+  "cands": [
+   "950300",
+   "392490",
+   "392610",
+   "392113",
+   "490300",
+   "392640",
+   "392590",
+   "392410"
+  ],
+  "pick": "950300",
+  "pick2": "392590",
+  "ms": [
+   1487,
+   2,
+   1355
+  ]
+ },
+ {
+  "q": "Smartphone",
+  "want": [
+   "851713"
+  ],
+  "terms": "Wireless mobile telephone, cellular phone, smart phone, electronic communication device",
+  "ch": [
+   "85",
+   "90"
+  ],
+  "cands": [
+   "851779",
+   "851762",
+   "851770",
+   "851713",
+   "851769",
+   "851718",
+   "851771",
+   "851761"
+  ],
+  "pick": "851779",
+  "pick2": "851779",
+  "ms": [
+   1672,
+   2,
+   1286
+  ]
+ },
+ {
+  "q": "Stainless steel kitchen knives",
+  "want": [
+   "821191",
+   "821192"
+  ],
+  "terms": "Stainless steel kitchen knives for food preparation",
+  "ch": [
+   "73",
+   "82"
+  ],
+  "cands": [
+   "821599",
+   "820830",
+   "732393",
+   "821191",
+   "821490",
+   "732399",
+   "821510",
+   "821192"
+  ],
+  "pick": "820830",
+  "pick2": "821191",
+  "ms": [
+   1475,
+   2,
+   1433
+  ]
+ },
+ {
+  "q": "Wristwatch, battery powered, stainless steel case",
+  "want": [
+   "910211",
+   "910219"
+  ],
+  "terms": "Wristwatch, battery-operated, stainless steel case",
+  "ch": [
+   "91",
+   "40"
+  ],
+  "cands": [
+   "910129",
+   "910211",
+   "910191",
+   "910400",
+   "843311",
+   "910212",
+   "860120",
+   "860110"
+  ],
+  "pick": "910191",
+  "pick2": "910191",
+  "ms": [
+   1589,
+   2,
+   1299
+  ]
+ },
+ {
+  "q": "Vitamin supplement tablets",
+  "want": [
+   "210690"
+  ],
+  "terms": "Vitamin supplement tablets, pharmaceutical preparation, edible health supplement",
+  "ch": [
+   "30",
+   "91"
+  ],
+  "cands": [
+   "300660",
+   "300693",
+   "300450",
+   "300670",
+   "300630",
+   "911490",
+   "300432",
+   "300692"
+  ],
+  "pick": "300450",
+  "pick2": "300660",
+  "ms": [
+   2079,
+   2,
+   1394
+  ]
+ },
+ {
+  "q": "Women's leather handbag",
+  "want": [
+   "420221"
+  ],
+  "terms": "Women's handbag made of leather, apparel accessory",
+  "ch": [
+   "42",
+   "91"
+  ],
+  "cands": [
+   "420310",
+   "420340",
+   "420330",
+   "420329",
+   "420321",
+   "420221",
+   "420229",
+   "420291"
+  ],
+  "pick": "420229",
+  "pick2": "420310",
+  "ms": [
+   1588,
+   2,
+   1272
+  ]
+ },
+ {
+  "q": "Men's denim jeans, cotton",
+  "want": [
+   "620342"
+  ],
+  "terms": "Cotton denim jeans, articles of apparel and clothing accessories",
+  "ch": [
+   "52",
+   "61"
+  ],
+  "cands": [
+   "611120",
+   "610510",
+   "611130",
+   "611790",
+   "611780",
+   "611710",
+   "520942",
+   "521142"
+  ],
+  "pick": "520942",
+  "pick2": "611120",
+  "ms": [
+   1571,
+   5,
+   1373
+  ]
+ },
+ {
+  "q": "Wireless WiFi router",
+  "want": [
+   "851762"
+  ],
+  "terms": "Wireless WiFi router; wireless networking device for home/office use",
+  "ch": [
+   "85",
+   "39"
+  ],
+  "cands": [
+   "851762",
+   "853180",
+   "852852",
+   "854370",
+   "851771",
+   "852862",
+   "853120",
+   "852692"
+  ],
+  "pick": "851762",
+  "pick2": "851762",
+  "ms": [
+   1569,
+   5,
+   1420
+  ]
+ },
+ {
+  "q": "Electric toothbrush",
+  "want": [
+   "850980",
+   "850910"
+  ],
+  "terms": "Electric toothbrush, for oral hygiene, with motor, battery",
+  "ch": [
+   "30",
+   "96"
+  ],
+  "cands": [
+   "960321",
+   "330610",
+   "330620",
+   "330690",
+   "850980",
+   "846721",
+   "846729",
+   "850440"
+  ],
+  "pick": "960321",
+  "pick2": "850980",
+  "ms": [
+   1585,
+   4,
+   1370
+  ]
+ },
+ {
+  "q": "Golf balls",
+  "want": [
+   "950632"
+  ],
+  "terms": "Golf balls, balls made of rubber or similar materials for sports",
+  "ch": [
+   "39",
+   "95"
+  ],
+  "cands": [
+   "950632",
+   "950639",
+   "950631",
+   "950699",
+   "950662",
+   "950661",
+   "950669",
+   "950691"
+  ],
+  "pick": "950632",
+  "pick2": "950632",
+  "ms": [
+   1654,
+   3,
+   1233
+  ]
+ },
+ {
+  "q": "Brass pipe fittings",
+  "want": [
+   "741220"
+  ],
+  "terms": "Brass pipe fittings (for plumbing, irrigation, or similar)",
+  "ch": [
+   "25",
+   "39"
+  ],
+  "cands": [
+   "391723",
+   "391740",
+   "391732",
+   "392350",
+   "920510",
+   "730723",
+   "750720",
+   "730799"
+  ],
+  "pick": "730723",
+  "pick2": "730723",
+  "ms": [
+   1653,
+   2,
+   1340
+  ]
+ }
+]
