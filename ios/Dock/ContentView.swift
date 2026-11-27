@@ -153,12 +153,16 @@ final class Dock {
                 r = LabelResult(read: read, ms: r.ms, source: r.source, ocr: r.ocr, barcodes: r.barcodes)
                 label = r; labelMsSum += r.ms; labelMsCount += 1; bump(r.source, label: true)
                 why = Rules.escalations(label: read, match: match, barcodes: r.barcodes)
-                if why.isEmpty { speaker.say("\(shortName), suite \(Speaker.spell(read.suite))") }
-                else { speaker.say("Check the label. " + why.joined(separator: ". ")) }
+                // The suite, never the name, is spoken on the floor.
+                let status: String
+                switch match { case .match, .corrected: status = "on_file"; case .unknown: status = "not_on_file"; case .nameMismatch: status = "name_mismatch" }
+                let extra = why.contains { $0.contains("tracking") || $0.contains("barcode") } ? ["check_label"] : []
+                speaker.announce(["suite"] + Speaker.code(read.suite) + [status] + extra,
+                                 text: "Suite \(Speaker.spell(read.suite)). " + (why.isEmpty ? "Customer on file." : "Check: " + why.joined(separator: ", ") + "."))
                 if why.isEmpty || !Cloud.enabled || r.source == .cloud { step = .inspect }
             } catch {
                 self.error = error.localizedDescription
-                speaker.say("Could not read the label.")
+                speaker.announce(["unreadable"], text: "Label unreadable. Try again.")
             }
         }
     }
@@ -179,30 +183,38 @@ final class Dock {
                 if let r = try? await Engine.inspectOnDevice(cg, country: country) {
                     inspection = r; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
-                    announceInspection(prefix: "Cloud unavailable. Preliminary check on this phone.")
+                    announceInspection(offline: true)
                     await classify(r.inspection)
                 } else {
                     inspectFailed = true
                     self.error = "Package check queued: \(cloudErr)"
-                    speaker.say("Cloud unavailable. Package check queued.")
+                    speaker.announce(["inspect_failed"], text: "Could not inspect. Try another photo.")
                 }
             }
         }
     }
 
-    func announceInspection(prefix: String = "") {
-        guard let i = inspection?.inspection else { return }
-        var parts = [prefix, conditionText(condition)]
+    /// condition, marks, then where it goes (same line as the web): "Intact. Heavy. Large box floor, F L, 0 7."
+    func announceInspection(offline: Bool = false) {
+        guard inspection != nil, label != nil else { return }
+        place()   // preview of the put-away location over the live inventory
         let t = shipLabels.map(\.title)
         var marks: [String] = []
         if t.contains("HEAVY") { marks.append("heavy") }
         if t.contains(where: { $0.hasPrefix("LITHIUM") }) { marks.append("lithium") }
         if t.contains("FRAGILE") { marks.append("fragile") }
-        if t.contains("THIS SIDE UP") { marks.append("this side up") }
-        if !marks.isEmpty { parts.append(marks.joined(separator: ", ")) }
-        if i.destinationVerdict == "prohibited" { parts.append("Prohibited for \(countryName.capitalized)") }
-        speaker.say(parts.filter { !$0.isEmpty }.joined(separator: ". "))
+        if t.contains("THIS SIDE UP") { marks.append("this_side_up") }
+        var ids = (offline ? ["offline"] : []) + [condition] + marks
+        var text = (offline ? "Offline. Checking on this device. " : "") + conditionText(condition) + ". "
+            + marks.map { $0.replacingOccurrences(of: "_", with: " ") }.joined(separator: ", ")
+        if let l = location {
+            ids += ["z_" + l.zone.rawValue] + Speaker.code(l.code)
+            text += (marks.isEmpty ? "" : ". ") + "\(l.zone.name), \(Speaker.spell(l.code))."
+        }
+        announcedCode = location?.code
+        speaker.announce(ids, text: text)
     }
+    @ObservationIgnored private var announcedCode: String?
 
     func conditionText(_ c: String) -> String {
         switch c {
@@ -232,11 +244,12 @@ final class Dock {
         if rid.isEmpty { rid = Warehouse.receiptId() }
         place()
         step = .putAway
-        announceLocation()
+        if location?.code != announcedCode { announceLocation() }   // already spoken with the inspection unless it moved
     }
 
     /// Deterministic rules over the live inventory decide the location.
     private func place() {
+        if rid.isEmpty { rid = Warehouse.receiptId() }
         location = Warehouse.assignLocation(suite: label?.read.suite ?? "", known: customer != nil,
                                             weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock)
         receivingImage = renderReceivingLabel()
@@ -245,20 +258,22 @@ final class Dock {
 
     func announceLocation() {
         guard let l = location else { return }
-        var s = "\(l.zone.name), \(Speaker.spell(l.code))"
-        if l.zone != .shelf && l.zone != .floor { s += ". " + l.why.joined(separator: ". ") }
-        speaker.say(s)
+        announcedCode = l.code
+        speaker.announce(["z_" + l.zone.rawValue] + Speaker.code(l.code), text: "\(l.zone.name), \(Speaker.spell(l.code)).")
     }
 
     func markDamaged() {
-        guard step == .inspect || step == .putAway else { speaker.say("Scan a label first."); return }
+        guard step == .inspect || step == .putAway, label != nil else { speaker.announce(["show_parcel"], text: "Show me the parcel."); return }
         markedDamaged = true
-        if step == .putAway { place(); speaker.say("Marked damaged."); announceLocation() }
-        else { speaker.say("Marked damaged. Goes to the damage cage unless it is on hold.") }
+        place()
+        guard let l = location else { return }
+        announcedCode = l.code
+        speaker.announce(["marked_damaged", "z_" + l.zone.rawValue] + Speaker.code(l.code),
+                         text: "Marked damaged. \(l.zone.name), \(Speaker.spell(l.code)).")
     }
 
     func confirm() {
-        guard step == .putAway, let loc = location, let l = label?.read else { speaker.say("Nothing to put away yet."); return }
+        guard step == .putAway, let loc = location, let l = label?.read else { speaker.announce(["nothing_to_put"], text: "Nothing to put away yet."); return }
         let p = inspection?.inspection
         let weightLb: Any = Rules.pounds(l.weight).map { ($0 * 10).rounded() / 10 as Any } ?? NSNull()
         var doc: [String: Any] = [
@@ -288,7 +303,7 @@ final class Dock {
         saved = Saved(rid: rid, code: loc.code, zone: loc.zone)
         savedCount += 1
         step = .done
-        speaker.say("Saved.")
+        speaker.announce(["stored"] + Speaker.code(loc.code), text: "Stored. \(Speaker.spell(loc.code)).")
         let token = savedCount
         Task {
             try? await Task.sleep(for: .seconds(1.5))
@@ -301,12 +316,12 @@ final class Dock {
     func next() {
         step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
         hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
-        markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil
+        markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
     }
 
     func cancel() {
         next(); saved = nil
-        speaker.say("Cancelled. Scan the next label.")
+        speaker.announce(["cancel"], text: "Okay.")
     }
 
     // MARK: Labels
@@ -453,7 +468,7 @@ final class Dock {
             if has("next") {
                 log.notice("[Dock] voice command next"); voiceAnswer = "Next"
                 switch step {
-                case .done: next(); speaker.say("Scan the next label.")
+                case .done: next(); speaker.announce(["next"], text: "Next parcel.")
                 case .inspect where canPutAway: goPutAway()
                 case .putAway: confirm()
                 default: speaker.say(step == .scan ? "Scan the label first." : "Still inspecting.")
@@ -463,13 +478,15 @@ final class Dock {
             if has("repeat") || has("again") { log.notice("[Dock] voice command repeat"); voiceAnswer = "Repeat"; speaker.repeatLast(); return }
             if has("print") && (has("contents") || has("content") || has("customs")) {
                 log.notice("[Dock] voice command print contents"); voiceAnswer = "Print contents label"
-                if let img = contentsLabelImage() { Printer.print(img, name: "Contents \(label?.read.suite ?? "")") } else { speaker.say("Inspect the parcel first.") }
+                if let img = contentsLabelImage() { speaker.announce(["printing"], text: "Printing."); Printer.print(img, name: "Contents \(label?.read.suite ?? "")") }
+                else { speaker.announce(["show_parcel"], text: "Show me the parcel.") }
                 return
             }
             if has("print") {
                 log.notice("[Dock] voice command print label"); voiceAnswer = "Print receiving label"
                 if step == .inspect && canPutAway { goPutAway() }
-                if let img = receivingImage { Printer.print(img, name: "Receiving \(rid)") } else { speaker.say("Scan and inspect the parcel first.") }
+                if let img = receivingImage { speaker.announce(["printing"], text: "Printing."); Printer.print(img, name: "Receiving \(rid)") }
+                else { speaker.announce(["show_parcel"], text: "Show me the parcel.") }
                 return
             }
             if has("damaged") || has("damage") || has("broken") || has("crushed") {
@@ -539,6 +556,7 @@ struct ContentView: View {
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
         }
         .tint(Color(hex: 0x5aa9ff))
+        .task { await Speaker.shared.prefetch() }
         .task { await dock.watchModel() }
     }
 }

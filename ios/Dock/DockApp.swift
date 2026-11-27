@@ -75,38 +75,278 @@ enum Printer {
 
 // MARK: - Voice out
 
-/// Spoken announcements so a worker with full hands never has to look at the screen.
+/// Dock's voice is Gemini (voice Charon), never the stock iOS voice unless everything else fails:
+///  - fixed announcements play from a phrase bank of pre-rendered Gemini clips, cached on the phone (instant, offline);
+///  - codes ("FL-07", "VBX-86008") are spoken by chaining letter / digit clips;
+///  - free text (Ask Dock answers, errors) is spoken by a short Gemini Live session in the same voice;
+///  - AVSpeechSynthesizer only when the clips are missing, or Live is offline / slower than 4 s.
+/// Customer names are never spoken: the suite identifies the customer on a loud, public dock.
 @MainActor
 @Observable
 final class Speaker {
     static let shared = Speaker()
-    var on: Bool { didSet { UserDefaults.standard.set(on, forKey: "dock.voice.on"); if !on { synth.stopSpeaking(at: .immediate) } } }
+    static let bankURL = "https://firebase.viaboxwarehouse.com/voice/"
+    static let voiceName = "Charon"
+    static let rate = 24_000.0
+
+    var on: Bool { didSet { UserDefaults.standard.set(on, forKey: "dock.voice.on"); if !on { stop() } } }
     private(set) var last = ""
+    private(set) var clipCount = 0
+    /// Set while a Gemini Live conversation runs: Dock talks through that session, and this engine lets go of the audio hardware.
+    @ObservationIgnored var muted = false { didSet { if muted { stop(); releaseEngine() } } }
+
+    @ObservationIgnored private var lastIds: [String]?
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
-    /// Set while a Gemini Live session talks, so two voices never overlap.
-    @ObservationIgnored var muted = false
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var player: AVAudioPlayerNode?
+    @ObservationIgnored private var cache: [String: AVAudioPCMBuffer] = [:]
+    @ObservationIgnored private var gen = 0
+    @ObservationIgnored private var ttsSession: LiveSession?
+    @ObservationIgnored private var ttsGotAudio = false
+    @ObservationIgnored private var ttsDone = false
+    static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
 
     init() { on = UserDefaults.standard.object(forKey: "dock.voice.on") as? Bool ?? true }
 
+    static var dir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("voice", isDirectory: true)
+    }
+
+    /// "FL-07" -> c_F c_L _pause c_0 c_7 (same as codeClips in app/src/voice.js).
+    static func code(_ s: String) -> [String] {
+        s.uppercased().flatMap { ch -> [String] in
+            if ch.isASCII && (ch.isLetter || ch.isNumber) { return ["c_\(ch)"] }
+            return ch == "-" ? ["_pause"] : []
+        }
+    }
+
+    /// "VBX-61750" -> "V B X, 6 1 7 5 0": the text fallback spells codes too.
+    static func spell(_ s: String) -> String {
+        s.uppercased().split(separator: "-").map { $0.map(String.init).joined(separator: " ") }.joined(separator: ", ")
+    }
+
+    // MARK: phrase bank
+
+    /// Once per launch: download the clips this phone does not have yet. They then play offline.
+    func prefetch() async {
+        let t0 = Date()
+        let r = await Self.download()
+        clipCount = r.have
+        log.notice("[Dock] voice bank \(r.have)/\(r.total) clips, downloaded \(r.new) in \(Engine.ms(since: t0)) ms\(r.error.map { " error=" + $0 } ?? "", privacy: .public)")
+    }
+
+    nonisolated private static func download() async -> (have: Int, total: Int, new: Int, error: String?) {
+        let fm = FileManager.default
+        let dir = Self.dir
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let indexFile = dir.appendingPathComponent("index.json")
+        var ids: [String] = []
+        var err: String?
+        if let url = URL(string: bankURL + "index.json") {
+            do {
+                let (d, resp) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 10))
+                if (resp as? HTTPURLResponse)?.statusCode == 200, let j = try JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                    ids = Array(j.keys); try? d.write(to: indexFile)
+                } else { err = "index http \((resp as? HTTPURLResponse)?.statusCode ?? 0)" }
+            } catch { err = "index \(error.localizedDescription)" }
+        }
+        if ids.isEmpty, let d = try? Data(contentsOf: indexFile), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { ids = Array(j.keys) }
+        let missing = ids.filter { !fm.fileExists(atPath: dir.appendingPathComponent("\($0).wav").path) }
+        let fetched = await withTaskGroup(of: Bool.self) { g in
+            for id in missing {
+                g.addTask {
+                    guard let url = URL(string: bankURL + "\(id).wav"),
+                          let (d, resp) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 15)),
+                          (resp as? HTTPURLResponse)?.statusCode == 200, d.count > 44, d.prefix(4) == Data("RIFF".utf8) else { return false }
+                    return (try? d.write(to: dir.appendingPathComponent("\(id).wav"), options: .atomic)) != nil
+                }
+            }
+            var n = 0
+            for await ok in g where ok { n += 1 }
+            return n
+        }
+        let have = ids.filter { fm.fileExists(atPath: dir.appendingPathComponent("\($0).wav").path) }.count
+        if fetched < missing.count && err == nil { err = "\(missing.count - fetched) clips failed" }
+        return (have, ids.count, fetched, err)
+    }
+
+    private func clip(_ id: String) -> AVAudioPCMBuffer? {
+        if let b = cache[id] { return b }
+        guard let d = try? Data(contentsOf: Self.dir.appendingPathComponent("\(id).wav")), let b = Self.wav(d) else { return nil }
+        cache[id] = b
+        return b
+    }
+
+    /// 16-bit mono WAV at 24 kHz -> Float32 buffer. Walks the RIFF chunks to find "data".
+    static func wav(_ d: Data) -> AVAudioPCMBuffer? {
+        let b = [UInt8](d)
+        guard b.count > 44, b[0] == 0x52, b[1] == 0x49 else { return nil }
+        func u32(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24 }
+        func u16(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+        var i = 12, rate = 0, ch = 0, bits = 0
+        while i + 8 <= b.count {
+            let tag = String(bytes: b[i..<i + 4], encoding: .ascii) ?? "", size = u32(i + 4)
+            if tag == "fmt " { ch = u16(i + 10); rate = u32(i + 12); bits = u16(i + 22) }
+            if tag == "data" {
+                guard ch == 1, bits == 16, Double(rate) == Self.rate else { return nil }
+                return pcm(Data(b[(i + 8)..<min(b.count, i + 8 + size)]))
+            }
+            i += 8 + size + (size & 1)
+        }
+        return nil
+    }
+
+    /// Little-endian Int16 PCM at 24 kHz -> Float32 buffer for the player.
+    static func pcm(_ data: Data) -> AVAudioPCMBuffer? {
+        let n = data.count / 2
+        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return nil }
+        buf.frameLength = AVAudioFrameCount(n)
+        let dst = buf.floatChannelData![0]
+        data.withUnsafeBytes { raw in
+            for k in 0..<n { dst[k] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: k * 2, as: Int16.self))) / 32768 }
+        }
+        return buf
+    }
+
+    static func silence(_ seconds: Double) -> AVAudioPCMBuffer? {
+        let n = AVAudioFrameCount(rate * seconds)
+        guard let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n) else { return nil }
+        b.frameLength = n   // zero-filled
+        return b
+    }
+
+    // MARK: playback
+
+    private func ensurePlayer() -> AVAudioPlayerNode? {
+        let s = AVAudioSession.sharedInstance()
+        // Never switch the category while a recording path owns the session.
+        if s.category != .playAndRecord { try? s.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers]) }
+        try? s.setActive(true)
+        if let engine, let player, engine.isRunning { return player }
+        releaseEngine()
+        let e = AVAudioEngine(), p = AVAudioPlayerNode()
+        e.attach(p)
+        e.connect(p, to: e.mainMixerNode, format: Self.format)
+        do { try e.start() } catch {
+            log.error("[Dock] voice engine start failed: \(String(reflecting: error), privacy: .public)")
+            return nil
+        }
+        engine = e; player = p
+        return p
+    }
+
+    private func releaseEngine() {
+        player?.stop(); engine?.stop()
+        player = nil; engine = nil
+    }
+
+    func stop() {
+        gen += 1
+        player?.stop()
+        synth.stopSpeaking(at: .immediate)
+        if let s = ttsSession { ttsSession = nil; Task { await s.close() } }
+    }
+
+    /// Phrase-bank line: clips back to back, 60 ms apart, 120 ms for "_pause". Free-text voice if any clip is missing.
+    func announce(_ ids: [String], text: String) {
+        last = text; lastIds = ids
+        guard on, !muted else { return }
+        var seq: [AVAudioPCMBuffer] = []
+        for (k, id) in ids.enumerated() {
+            if id == "_pause" { if let p = Self.silence(0.12) { seq.append(p) }; continue }
+            guard let b = clip(id) else {
+                log.notice("[Dock] voice clip \(id, privacy: .public) missing, speaking text")
+                speak(text)
+                return
+            }
+            seq.append(b)
+            if k < ids.count - 1, ids[k + 1] != "_pause", let g = Self.silence(0.06) { seq.append(g) }
+        }
+        stop()
+        guard let p = ensurePlayer() else { synthSay(text); return }
+        for b in seq { p.scheduleBuffer(b, completionHandler: nil) }
+        p.play()
+    }
+
+    /// Free text in Dock's Gemini voice.
     func say(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        last = t
+        last = t; lastIds = nil
         guard on, !muted else { return }
+        speak(t)
+    }
+
+    func repeatLast() {
+        if let ids = lastIds { announce(ids, text: last) } else if !last.isEmpty { say(last) } else { announce(["ready"], text: "Dock is ready.") }
+    }
+
+    private func speak(_ text: String) {
+        stop()
+        guard Cloud.enabled else { synthSay(text); return }
+        let g = gen
+        Task { await liveSay(text, gen: g) }
+    }
+
+    /// A short Gemini Live session that reads the line aloud; audio is played as it streams in.
+    private func liveSay(_ text: String, gen g: Int) async {
+        let t0 = Date()
+        ttsGotAudio = false; ttsDone = false
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, g == gen, !ttsGotAudio, !ttsDone else { return }
+            log.error("[Dock] voice tts no audio in 4 s, system voice")
+            ttsDone = true
+            if let s = ttsSession { ttsSession = nil; Task { await s.close() } }
+            synthSay(text)
+        }
+        defer { watchdog.cancel() }
+        do {
+            let model = Cloud.ai.liveModel(
+                modelName: Live.modelName,
+                generationConfig: LiveGenerationConfig(responseModalities: [.audio], speech: SpeechConfig(voiceName: Self.voiceName)),
+                systemInstruction: ModelContent(role: "system", parts: "Say exactly the user's line, nothing else.")
+            )
+            let s = try await model.connect()
+            guard g == gen, !ttsDone else { await s.close(); return }
+            ttsSession = s
+            log.notice("[Dock] voice tts setup \(Engine.ms(since: t0)) ms")
+            await s.sendContent(text, turnComplete: true)
+            for try await msg in s.responses {
+                guard g == gen, !ttsDone || ttsGotAudio else { break }
+                guard case .content(let c) = msg.payload else { continue }
+                for part in c.modelTurn?.parts ?? [] {
+                    guard let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio"), let b = Self.pcm(a.data) else { continue }
+                    if !ttsGotAudio {
+                        if ttsDone { break }   // the system voice already took over
+                        ttsGotAudio = true
+                        log.notice("[Dock] voice tts first audio \(Engine.ms(since: t0)) ms")
+                    }
+                    guard let p = ensurePlayer() else { continue }
+                    p.scheduleBuffer(b, completionHandler: nil)
+                    if !p.isPlaying { p.play() }
+                }
+                if c.isTurnComplete { break }
+            }
+            ttsDone = true
+            if ttsSession === s { ttsSession = nil }
+            await s.close()
+        } catch {
+            log.error("[Dock] voice tts failed after \(Engine.ms(since: t0)) ms: \(String(reflecting: error), privacy: .public)")
+            if g == gen && !ttsGotAudio && !ttsDone { ttsDone = true; synthSay(text) }
+        }
+    }
+
+    /// Last resort: the system voice.
+    private func synthSay(_ text: String) {
         let s = AVAudioSession.sharedInstance()
         if s.category != .playAndRecord { try? s.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers]) }
         try? s.setActive(true)
         synth.stopSpeaking(at: .immediate)
-        let u = AVSpeechUtterance(string: t)
+        let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice(language: "en-US")
         u.rate = AVSpeechUtteranceDefaultSpeechRate
         synth.speak(u)
-    }
-    func repeatLast() { say(last.isEmpty ? "Nothing to repeat yet." : last) }
-
-    /// "VBX-61750" -> "V B X, 6 1 7 5 0": letter by letter, a pause at each dash.
-    static func spell(_ s: String) -> String {
-        s.uppercased().split(separator: "-").map { $0.map(String.init).joined(separator: " ") }.joined(separator: ", ")
     }
 }
 
@@ -139,6 +379,9 @@ final class Listener {
 
     func toggle() { listening ? finish() : start() }
 
+    /// Stop without acting on what was heard (Talk to Dock is taking over the mic).
+    func cancel() { guard listening else { return }; teardown() }
+
     func start() {
         guard !listening else { return }
         error = nil; transcript = ""
@@ -156,6 +399,7 @@ final class Listener {
     }
 
     private func begin(_ recognizer: SFSpeechRecognizer) throws {
+        Speaker.shared.muted = true   // release Dock's clip player while the mic is open
         let s = AVAudioSession.sharedInstance()
         try s.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
         try s.setActive(true, options: .notifyOthersOnDeactivation)
@@ -203,7 +447,9 @@ final class Listener {
         request?.endAudio(); request = nil
         task?.cancel(); task = nil
         listening = false
+        guard !Live.shared.active && !Live.shared.connecting else { return }   // never take the session from a live conversation
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        Speaker.shared.muted = false
     }
 
     // Callbacks below run on audio / recognizer threads: keep them out of the main actor.
@@ -273,6 +519,7 @@ final class Live {
     @ObservationIgnored private var lastActivity = Date()
     @ObservationIgnored private var t0 = Date()
     @ObservationIgnored private var firstAudio = true
+    @ObservationIgnored private var firstMessage = true
     @ObservationIgnored private var pendingBuffers = 0
     @ObservationIgnored private var mic: AsyncStream<Data>.Continuation?
 
@@ -294,10 +541,14 @@ final class Live {
         lines = []
         connecting = true
         t0 = Date()
+        // Only one audio path at a time: Dock's clip player and push-to-talk let go of the hardware first.
+        if Listener.shared.listening { Listener.shared.cancel() }
+        Speaker.shared.muted = true
         Task {
             guard await AVAudioApplication.requestRecordPermission() else {
-                connecting = false; error = "Microphone is off for Dock in Settings."; return
+                connecting = false; Speaker.shared.muted = false; error = "Microphone is off for Dock in Settings."; return
             }
+            log.notice("[Dock] live mic permission ok, connecting")
             do {
                 let model = Cloud.ai.liveModel(
                     modelName: Self.modelName,
@@ -311,10 +562,10 @@ final class Live {
                 guard connecting else { await s.close(); return }   // worker tapped stop while connecting
                 session = s
                 log.notice("[Dock] live connect ok in \(Engine.ms(since: self.t0)) ms model=\(Self.modelName, privacy: .public)")
-                try startAudio(s)
-                connecting = false; active = true; firstAudio = true; lastActivity = Date()
-                Speaker.shared.muted = true
+                connecting = false; active = true; firstAudio = true; firstMessage = true; lastActivity = Date()
+                // Listen before sending, so nothing the server says is missed.
                 tasks.append(Task { await self.receive(s) })
+                try startAudio(s)
                 tasks.append(Task { await self.watchSilence() })
             } catch {
                 log.error("[Dock] live connect failed after \(Engine.ms(since: self.t0)) ms: \(String(reflecting: error), privacy: .public)")
@@ -350,8 +601,23 @@ final class Live {
     /// Live failed: say so, then fall back to the on-device push-to-talk path.
     private func fallback(_ why: String) {
         error = why
-        Speaker.shared.say(why.hasPrefix("Live voice unavailable") ? "Live voice unavailable. Using push to talk on this phone." : why)
-        Listener.shared.start()
+        Speaker.shared.announce(["offline"], text: "Offline. Checking on this device.")
+        // Let the line finish before push-to-talk takes the microphone.
+        Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            if !active && !connecting { Listener.shared.start() }
+        }
+    }
+
+    static func kind(_ p: LiveServerMessage.Payload) -> String {
+        switch p {
+        case .content(let c):
+            "content audio=\(c.modelTurn?.parts.contains { $0 is InlineDataPart } ?? false) in=\(c.inputAudioTranscription?.text != nil) out=\(c.outputAudioTranscription?.text != nil)"
+        case .toolCall: "toolCall"
+        case .toolCallCancellation: "toolCallCancellation"
+        case .goingAwayNotice: "goingAway"
+        default: "other"
+        }
     }
 
     static func describe(_ e: Error) -> String {
@@ -377,15 +643,27 @@ final class Live {
         else { throw DockError.noModel }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        // Keep the mic node in the render graph (muted): with voice processing on, an unconnected input node may never render.
+        let sink = AVAudioMixerNode()
+        engine.attach(sink)
+        engine.connect(input, to: sink, format: input.outputFormat(forBus: 0))
+        engine.connect(sink, to: engine.mainMixerNode, format: nil)
+        sink.outputVolume = 0
         let (stream, cont) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(64))
         try Self.tapMic(input, to: sendFormat, cont)
         engine.prepare()
         try engine.start()
         player.play()
+        log.notice("[Dock] live audio engine running=\(engine.isRunning) vp=\(input.isVoiceProcessingEnabled) session=\(a.category.rawValue, privacy: .public)/\(a.mode.rawValue, privacy: .public) inputAvailable=\(a.isInputAvailable) route=\(a.currentRoute.inputs.first?.portName ?? "none", privacy: .public)")
         self.engine = engine; self.player = player; self.playFormat = playFormat; self.mic = cont
         // One sender keeps audio chunks in order.
         tasks.append(Task.detached {
-            for await chunk in stream { await s.sendAudioRealtime(chunk) }
+            var first = true
+            for await chunk in stream {
+                await s.sendAudioRealtime(chunk)
+                if first { first = false; log.notice("[Dock] live first mic chunk sent (\(chunk.count) bytes)") }
+            }
+            log.notice("[Dock] live mic stream ended")
         })
         // Every 2 s: is the mic delivering audio, and how loud? (peak of 32767 = full scale; speech is usually > 2000)
         Self.micBytes = 0; Self.micPeak = 0; Self.micTaps = 0
@@ -483,8 +761,13 @@ final class Live {
 
     private func receive(_ s: LiveSession) async {
         do {
+            log.notice("[Dock] live receive loop started")
             for try await msg in s.responses {
                 guard !Task.isCancelled else { return }
+                if firstMessage {
+                    firstMessage = false
+                    log.notice("[Dock] live first server message in \(Engine.ms(since: self.t0)) ms: \(Self.kind(msg.payload), privacy: .public)")
+                }
                 switch msg.payload {
                 case .content(let c):
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
