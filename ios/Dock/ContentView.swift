@@ -689,6 +689,9 @@ final class Dock {
     }
     var countryFull: String { Self.countryFull(customer?.country) }
 
+    /// HS-6 to be read by the app (clips) right after Live's inspect reply.
+    @ObservationIgnored var pendingHS: String?
+
     // MARK: Samples (Sample button, voice, Live tools)
 
     /// The label read or inspection in flight, so a voice tool can wait for its result.
@@ -779,8 +782,7 @@ final class Dock {
                                 "labels_to_apply": shipLabels.map(\.title), "checked_in": inspection?.source == .cloud ? "cloud" : "this phone",
                                 "seconds": Double(inspection?.ms ?? 0) / 1000]
         r["contents"] = contentsLine
-        // Speech gets the HS-6 only; the HTS-10 stays on the card.
-        if let hs = hs6Dotted { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
+        // No HS digits for the model at all: the app reads the code itself from clips after the reply (Live rewords digits).
         if let p = packPlan { r["pack"] = p.summary }
         if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why; r["goes_to"] = "\(loc.zone.name), \(loc.code)" }
         if preliminary {
@@ -793,10 +795,10 @@ final class Dock {
         // The sentence Dock speaks, built from the same fields as the card, so voice and screen never disagree.
         let word = ["intact": "intact", "minor_damage": "minor damage", "major_damage": "major damage"][condition] ?? condition.replacingOccurrences(of: "_", with: " ")
         var say = (condition == "intact" ? "The box is intact" : "The box has \(word)") + "; it holds \(contentsLine)"
-        if let hs = hs6Dotted { say += ", \(Self.spokenHS(hs))" }
         say += "."
         if let loc = location { say += " It goes to \(loc.zone.name), \(Speaker.spell(loc.code))." }
         r["say"] = say
+        if ["intact", "minor_damage", "major_damage"].contains(condition), let hs = hs6Dotted { pendingHS = hs }
         return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (hsCode.map { " · HS \($0)" } ?? "") + (location.map { " → \($0.code)" } ?? ""))
     }
 

@@ -171,6 +171,20 @@ final class Speaker {
         return (have, ids.count, fetched, err)
     }
 
+    /// Clips back to back as 24 kHz Int16 PCM (60 ms gaps, 120 ms for "_pause"), for the Live output path. Nil if any clip is missing.
+    func clipPCM(_ ids: [String]) -> Data? {
+        var out = Data()
+        for (k, id) in ids.enumerated() {
+            if id == "_pause" { out += Data(count: Int(Self.rate * 0.12) * 2); continue }
+            guard let b = clip(id), let f = b.floatChannelData?[0] else { return nil }
+            var s = [Int16](repeating: 0, count: Int(b.frameLength))
+            for i in 0..<s.count { s[i] = Int16(max(-1, min(1, f[i])) * 32767) }
+            out += s.withUnsafeBufferPointer { Data(buffer: $0) }
+            if k < ids.count - 1, ids[k + 1] != "_pause" { out += Data(count: Int(Self.rate * 0.06) * 2) }
+        }
+        return out
+    }
+
     private func clip(_ id: String) -> AVAudioPCMBuffer? {
         if let b = cache[id] { return b }
         guard let d = try? Data(contentsOf: Self.dir.appendingPathComponent("\(id).wav")), let b = Self.wav(d) else { return nil }
@@ -578,6 +592,7 @@ final class Live {
     @ObservationIgnored private var pendingBuffers = 0
     @ObservationIgnored private var stream: PCMStream?
     @ObservationIgnored private var turnText = ""
+    @ObservationIgnored private var hsAfterReply: String?
     @ObservationIgnored private var mic: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var sendFormat: AVAudioFormat?
     @ObservationIgnored private var configObserver: NSObjectProtocol?
@@ -1014,6 +1029,18 @@ final class Live {
         stream.append(data)
     }
 
+    /// "H S code" + 4 digits + pause + 2 digits from the phrase bank, appended to the reply's audio: it plays right after
+    /// the reply through the same jitter buffer, so the echo gate covers it and "play done" comes after it.
+    private func appendHS(_ hs: String) {
+        let d = hs.filter(\.isNumber)
+        guard d.count == 6, let stream else { return }
+        let ids = ["hs"] + d.prefix(4).map { "c_\($0)" } + ["_pause"] + d.suffix(2).map { "c_\($0)" }
+        guard let pcm = Speaker.shared.clipPCM(ids) else { log.notice("[Dock] hs clips missing, not announced"); return }
+        stream.append(Data(count: Int(0.3 * 24_000) * 2) + pcm)   // 300 ms after the reply
+        lines.append(LiveLine(role: .dock, text: "HS \(hs)"))
+        log.notice("[Dock] hs announced \(hs, privacy: .public) via clips")
+    }
+
     private func stopPlayback() {
         stream?.reset()
         speaking = false
@@ -1038,7 +1065,12 @@ final class Live {
                         log.notice("[Dock] live msg audio=\(audioBytes)B said=\(c.outputAudioTranscription?.text ?? "", privacy: .public) turnComplete=\(c.isTurnComplete) interrupted=\(c.wasInterrupted)")
                     }
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
-                    defer { if c.isTurnComplete { stream?.endTurn(text: turnText); turnText = "" } }
+                    defer {
+                        if c.isTurnComplete {
+                            if let hs = hsAfterReply { hsAfterReply = nil; appendHS(hs) }
+                            stream?.endTurn(text: turnText); turnText = ""
+                        }
+                    }
                     if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date(); log.notice("[Dock] live heard: \(t, privacy: .public)") }
                     if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t); turnText += t }
                     for part in c.modelTurn?.parts ?? [] {
@@ -1058,6 +1090,8 @@ final class Live {
                         out.append(FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId))
                     }
                     if !out.isEmpty { await s.sendFunctionResponses(out); log.notice("[Dock] live tool responses sent n=\(out.count)") }
+                    // inspect_box: read the HS code after the model's reply, in the same voice and the same turn.
+                    if let hs = dock?.pendingHS { dock?.pendingHS = nil; hsAfterReply = hs }
                 case .goingAwayNotice:
                     log.notice("[Dock] live server going away")
                 default:
@@ -1120,7 +1154,7 @@ final class Live {
     Never contradict the condition it reports: if ok is false (for example no box in the photo), say only the `say` sentence and do not put anything away.
     Tool results that carry a `say` field: speak that sentence.
     Do not offer to print labels; print only when the worker asks.
-    Never read out the 10-digit HTS code; it stays on the screen. Say countries by their full name ("India", "United Kingdom"), never as a code.
+    Never say any HS or HTS digits: the app reads the HS code aloud itself right after your inspect reply, and the 10-digit HTS stays on the screen. Say countries by their full name ("India", "United Kingdom"), never as a code.
     When the worker asks how to pack it, call packing_plan and say the summary in one sentence.
     Never say the word "sample"; it is just the label and the box in front of the worker.
     When the worker asks where this box or parcel goes, call current_parcel and say the zone and the location code.
