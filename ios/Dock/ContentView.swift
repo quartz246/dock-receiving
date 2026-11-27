@@ -295,7 +295,9 @@ final class Dock {
         doc["at"] = at; doc["day"] = String(at.prefix(10))
         Cloud.saveReceipt(id: rid, doc)
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
-                                    goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription }))
+                                    goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription },
+                                    status: loc.zone.status, destinationVerdict: p?.destinationVerdict, weightLb: weightLb as? Double,
+                                    at: at, destination: country))
         received.add(.init(id: rid, suite: l.suite, carrier: l.carrier, trackingTail: String(l.tracking.suffix(6)), zone: loc.zone.rawValue,
                            code: loc.code, condition: condition, labelSource: label?.source.rawValue ?? "",
                            packageSource: inspection?.source.rawValue ?? "", labelMs: label?.ms, at: Date()))
@@ -343,6 +345,50 @@ final class Dock {
                                                      lithium: p.lithium, marks: shipLabels.map(\.title).filter { $0 != "CONTENTS" }))
         r.scale = 3
         return r.uiImage
+    }
+
+    // MARK: Ship (outbound)
+
+    static let shipTab = 3
+    var tab = 0
+    var pickedRids: Set<String> = []
+    var shippedCount = 0          // haptic trigger
+    var shipments: [Shipping.Shipment] { Shipping.readyShipments(inventory.items) }
+
+    /// Ship tab, or the "next shipment" command: show it and read the pick path.
+    func showNextShipment() {
+        if tab != Self.shipTab { tab = Self.shipTab } else { announceShipment() }   // switching tabs announces
+    }
+
+    /// ['next_shipment','suite', …suite, c_n, 'parcels', 'pick', stop, 'then', stop …] as on the web.
+    func announceShipment() {
+        guard let x = shipments.first else { speaker.announce(["no_shipments"], text: "No shipments ready."); return }
+        let stops = x.stops
+        var ids = ["next_shipment", "suite"] + Speaker.code(x.suite)
+        if x.parcels.count < 10 { ids += ["c_\(x.parcels.count)", "parcels"] }
+        ids.append("pick")
+        for (i, st) in stops.enumerated() {
+            if i > 0 { ids.append("then") }
+            if st.zone == Zone.floor.rawValue { ids.append("z_floor") }
+            ids += Speaker.code(st.code)
+        }
+        speaker.announce(ids, text: "Next shipment. Suite \(Speaker.spell(x.suite)), \(x.parcels.count) parcels. Pick "
+                         + stops.map { Speaker.spell($0.code) }.joined(separator: ", then ") + ".")
+    }
+
+    func togglePicked(_ st: Shipping.Stop) {
+        let ids = st.parcels.map(\.rid)
+        if ids.allSatisfy(pickedRids.contains) { pickedRids.subtract(ids) } else { pickedRids.formUnion(ids) }
+    }
+
+    /// Marks the next shipment's receipts shipped (Firestore batch) and returns it.
+    @discardableResult func markShipmentPicked() -> Shipping.Shipment? {
+        guard let x = shipments.first else { speaker.announce(["no_shipments"], text: "No shipments ready."); return nil }
+        inventory.markShipped(x.parcels.map(\.rid), suite: x.suite)
+        pickedRids = []
+        shippedCount += 1
+        speaker.announce(["picked"], text: "Picked. Ready to pack.")
+        return x
     }
 
     // MARK: Talk to Dock tools (Gemini Live function calls, executed here)
@@ -432,6 +478,25 @@ final class Dock {
             }
             return ToolResult(response: ["ok": true, "total": hits.count, "parcels": list],
                               chip: "Found \(hits.count) parcel\(hits.count == 1 ? "" : "s") for “\(args["query"] ?? "")”")
+        case "next_shipment":
+            guard let x = shipments.first else {
+                return ToolResult(response: ["ok": false, "message": "No shipments ready."], chip: "No shipments ready", ok: false)
+            }
+            showNextShipment()
+            let stops = x.stops
+            return ToolResult(response: [
+                "ok": true, "suite": x.suite, "customer": Self.short(x.name), "country": x.country, "parcels": x.parcels.count,
+                "lb": Int(x.lb.rounded()), "held_in_cage_or_hold": x.held,
+                "stops": stops.map { st -> [String: Any] in
+                    ["code": st.code, "zone": Zone(rawValue: st.zone)?.name ?? st.zone, "goods": st.parcels.map { $0.stock.goods ?? $0.rid }]
+                },
+            ], chip: "Next shipment \(x.suite): \(stops.count) stop\(stops.count == 1 ? "" : "s")")
+        case "mark_shipment_picked":
+            guard let x = markShipmentPicked() else {
+                return ToolResult(response: ["ok": false, "message": "No shipments ready."], chip: "No shipments ready", ok: false)
+            }
+            return ToolResult(response: ["ok": true, "suite": x.suite, "parcels": x.parcels.count, "status": "shipped"],
+                              chip: "Picked \(x.suite) · \(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")")
         case "warehouse_summary":
             var zones: [String: Any] = [:]
             for z in Zone.allCases { zones[z.name] = inventory.count(z) }
@@ -457,6 +522,13 @@ final class Dock {
         let t = text.lowercased()
         let words = t.split(whereSeparator: { !$0.isLetter }).map(String.init)
         func has(_ w: String) -> Bool { t.range(of: "\\b\(w)\\b", options: .regularExpression) != nil }
+        // Outbound (same patterns as app/src/voice.js).
+        if t.range(of: "\\b(next shipment|ship(ment)? next|what('?s| is) (shipping|next to ship)|let'?s (get|do|pick) (the )?next shipment)\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command next shipment"); voiceAnswer = "Next shipment"; showNextShipment(); return
+        }
+        if t.range(of: "^(picked|all picked|got (them|it all)|ready to pack)\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command picked"); voiceAnswer = "Picked · ready to pack"; markShipmentPicked(); return
+        }
         // Short utterances are commands; anything longer is a question.
         if words.count <= 4 {
             if has("cancel") { log.notice("[Dock] voice command cancel"); voiceAnswer = "Cancelled"; cancel(); return }
@@ -532,6 +604,9 @@ final class Dock {
         let ctx: [String: Any] = [
             "in_stock_total": stock.count, "in_stock_listed": listed.count, "in_stock_by_zone": zones,
             "in_stock": Array(listed), "received_today": received.today.count, "current_parcel": cur,
+            "ready_to_ship_in_pick_order": shipments.prefix(10).map { x -> [String: Any] in
+                ["suite": x.suite, "name": Self.short(x.name), "to": x.country, "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
+            },
         ]
         guard let d = try? JSONSerialization.data(withJSONObject: ctx, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: d, as: UTF8.self)
@@ -547,15 +622,17 @@ extension Zone { var color: Color { Color(hex: hex) } }
 
 struct ContentView: View {
     @State private var dock = Dock()
-    @State private var tab = 0
 
     var body: some View {
-        TabView(selection: $tab) {
+        TabView(selection: Bindable(dock).tab) {
             Tab("Receive", systemImage: "barcode.viewfinder", value: 0) { ReceiveView(dock: dock) }
+            Tab("Ship", systemImage: "shippingbox.and.arrow.backward", value: 3) { ShipView(dock: dock) }
+                .badge(dock.shipments.count)
             Tab("Warehouse", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
         }
         .tint(Color(hex: 0x5aa9ff))
+        .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
         .task { await Speaker.shared.prefetch() }
         .task { await dock.watchModel() }
     }
@@ -1165,15 +1242,18 @@ struct WarehouseMap: View {
     let occupancy: [String: Int]
     var target: String? = nil
     var targetZone: Zone? = nil
+    /// Several pulsing cells at once (the pick path on the Ship tab).
+    var targets: Set<String> = []
     var L = Warehouse.layout
+    private var pulsing: Bool { target != nil || !targets.isEmpty }
 
     static let unitsWide: CGFloat = 13
     static let unitsHigh: CGFloat = 11.8
 
     var body: some View {
-        TimelineView(.animation(paused: target == nil)) { tl in
+        TimelineView(.animation(paused: !pulsing)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate
-            let pulse = target == nil ? 0 : (sin(t * 2 * .pi / 1.1) + 1) / 2
+            let pulse = !pulsing ? 0 : (sin(t * 2 * .pi / 1.1) + 1) / 2
             Canvas { ctx, size in draw(ctx, size: size, pulse: pulse) }
         }
         .aspectRatio(Self.unitsWide / Self.unitsHigh, contentMode: .fit)
@@ -1198,7 +1278,7 @@ struct WarehouseMap: View {
             } else {
                 ctx.fill(path, with: .color(.white.opacity(0.07)))
             }
-            if key == target {
+            if key == target || targets.contains(key) {
                 let grow = u * 0.12 * pulse
                 let rr = Path(roundedRect: r.insetBy(dx: -grow, dy: -grow), cornerRadius: u * 0.18)
                 ctx.fill(rr, with: .color((targetZone ?? zone).color.opacity(0.55 + 0.45 * pulse)))
@@ -1275,6 +1355,118 @@ struct MapLegend: View {
             Spacer()
             Text("\(inventory.items.count) in stock").font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+// MARK: - Ship tab
+
+struct ShipView: View {
+    let dock: Dock
+    var body: some View {
+        let all = dock.shipments
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if let x = all.first {
+                        let stops = x.stops
+                        header(x, ready: all.count)
+                        if x.held > 0 {
+                            Label("\(x.held) more parcel\(x.held > 1 ? "s" : "") for \(x.suite) wait in the cage or on hold: not in this shipment.",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(.orange).card()
+                        }
+                        pickList(stops)
+                        VStack(alignment: .leading, spacing: 10) {
+                            CardHeader(title: "PICK PATH", trailing: dock.inventory.live ? "LIVE" : "ON THIS PHONE")
+                            WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }))
+                        }.card()
+                        if all.count > 1 { queue(Array(all.dropFirst().prefix(7))) }
+                        Button { dock.markShipmentPicked() } label: { Label("Picked · ready to pack", systemImage: "checkmark.circle.fill") }
+                            .buttonStyle(BigButton(color: .green))
+                    } else {
+                        ContentUnavailableView("No shipments ready", systemImage: "shippingbox",
+                                               description: Text("Parcels on the shelf or the large box floor appear here, oldest customer first."))
+                            .padding(.top, 40)
+                    }
+                }.padding()
+            }
+            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
+            .navigationTitle("Ship")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
+            .sensoryFeedback(.success, trigger: dock.shippedCount)
+            .sensoryFeedback(.selection, trigger: dock.pickedRids)
+        }
+    }
+
+    func header(_ x: Shipping.Shipment, ready: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CardHeader(title: "NEXT SHIPMENT", trailing: "\(ready) customer\(ready == 1 ? "" : "s") ready")
+            Text(x.name.isEmpty ? "—" : x.name).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
+            HStack {
+                Text(x.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
+                Spacer()
+                Text("→ \((Locale.current.localizedString(forRegionCode: x.country) ?? x.country).uppercased())").font(.headline)
+            }
+            Text("\(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s") · \(Int(x.lb.rounded())) lb · oldest waiting \(Self.days(x.oldest)) day\(Self.days(x.oldest) == 1 ? "" : "s")")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
+        .card()
+        .accessibilityElement(children: .combine)
+    }
+
+    func pickList(_ stops: [Shipping.Stop]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "PICK LIST", trailing: "\(stops.count) stop\(stops.count == 1 ? "" : "s")")
+            ForEach(Array(stops.enumerated()), id: \.element.id) { i, st in
+                let done = st.parcels.allSatisfy { dock.pickedRids.contains($0.rid) }
+                let z = Zone(rawValue: st.zone) ?? .shelf
+                Button { dock.togglePicked(st) } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: done ? "checkmark.circle.fill" : "\(min(i + 1, 50)).circle")
+                            .font(.title2).foregroundStyle(done ? Color.green : Color.secondary)
+                        Text(st.code).font(.headline.monospaced()).padding(.horizontal, 10).padding(.vertical, 6)
+                            .foregroundStyle(.black).background(z.color, in: RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(st.parcels.count) ×").font(.subheadline.bold())
+                            ForEach(st.parcels) { p in
+                                Text(p.stock.goods ?? p.rid).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 8).frame(minHeight: 56).contentShape(Rectangle())
+                    .opacity(done ? 0.55 : 1)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Stop \(i + 1), \(st.code.map(String.init).joined(separator: " ")), \(st.parcels.count) parcels\(done ? ", picked" : "")")
+                .accessibilityHint("Double tap to mark picked")
+            }
+        }.card()
+    }
+
+    func queue(_ rest: [Shipping.Shipment]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CardHeader(title: "NEXT UP")
+            ForEach(rest) { x in
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack { Text(x.suite).font(.body.monospaced().bold()); Text(x.name).font(.subheadline).foregroundStyle(.secondary) }
+                        Text("→ \(x.country) · " + x.stops.map(\.code).joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(x.parcels.count)").font(.callout.monospacedDigit().bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                        .foregroundStyle(.black).background(Zone.shelf.color, in: Capsule())
+                }.accessibilityElement(children: .combine)
+            }
+        }.card()
+    }
+
+    static func days(_ iso: String) -> Int {
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let g = ISO8601DateFormatter()
+        guard let d = f.date(from: iso) ?? g.date(from: iso) else { return 0 }
+        return max(0, Int((Date().timeIntervalSince(d) / 86_400).rounded()))
     }
 }
 

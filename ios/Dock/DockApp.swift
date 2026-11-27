@@ -901,6 +901,8 @@ final class Live {
     Use the tools for every action and every lookup; never guess what is in the warehouse or what happened.
     After an action, confirm in a few words what you did. If a tool says it cannot do something, say why in one sentence.
     Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL large box floor, DG dangerous goods, DC damage cage, HD compliance hold.
+    When asked for the next shipment, call next_shipment and read the suite, the number of parcels, then every pick stop in order ("pick A 0 3 2, then F L 0 7").
+    When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
     """
 
     static let declarations: [FunctionDeclaration] = [
@@ -913,6 +915,8 @@ final class Live {
         FunctionDeclaration(name: "current_parcel", description: "The parcel being received now: suite, customer short name, condition, goods, assigned location and open checks.", parameters: [:]),
         FunctionDeclaration(name: "find_parcels", description: "Search parcels in stock by suite, customer name or goods.",
                             parameters: ["query": .string(description: "Suite like VBX-61750, a customer name, or goods like shoes")]),
+        FunctionDeclaration(name: "next_shipment", description: "The next customer to ship (oldest waiting first) with the pick stops in walking order; also opens the Ship screen.", parameters: [:]),
+        FunctionDeclaration(name: "mark_shipment_picked", description: "Mark every parcel of the next shipment as picked and shipped, ready to pack.", parameters: [:]),
         FunctionDeclaration(name: "warehouse_summary", description: "Parcels in stock per zone and parcels received today.", parameters: [:]),
     ]
 }

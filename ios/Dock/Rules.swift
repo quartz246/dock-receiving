@@ -188,6 +188,12 @@ enum Warehouse {
         var code: String
         var condition: String = ""
         var goods: String? = nil
+        // Outbound needs these (optional so phones with an older cached inventory still decode it).
+        var status: String? = nil
+        var destinationVerdict: String? = nil
+        var weightLb: Double? = nil
+        var at: String? = nil
+        var destination: String? = nil
     }
 
     struct Decision: Hashable, Sendable {
@@ -268,5 +274,79 @@ enum Warehouse {
     static func cell(_ code: String) -> String {
         let p = code.split(separator: "-")
         return p.count == 3 ? "\(p[0])-\(p[1])" : code
+    }
+}
+
+// MARK: - Shipping (port of app/src/shipping.js)
+// Ready = in the building on a customer shelf or the large box floor, not damaged, not prohibited at the destination.
+// Damage cage, dangerous goods and compliance hold never ship from here: they need a person's decision first.
+
+enum Shipping {
+    struct Parcel: Hashable, Identifiable {
+        let rid: String
+        let stock: Warehouse.Stock
+        var id: String { rid }
+    }
+    struct Shipment: Identifiable {
+        let suite: String
+        let name: String
+        let country: String
+        let parcels: [Parcel]     // pick order
+        let oldest: String
+        let lb: Double
+        let held: Int
+        var id: String { suite }
+        var stops: [Stop] { Shipping.pickStops(parcels) }
+    }
+    struct Stop: Identifiable {
+        let code: String
+        let zone: String
+        var parcels: [Parcel]
+        var id: String { code }
+    }
+
+    static let readyZones: Set<String> = ["shelf", "floor"]
+
+    static func isShippable(_ r: Warehouse.Stock) -> Bool {
+        r.status == "stored" && readyZones.contains(r.zone)
+            && r.condition != "major_damage" && r.condition != "no_parcel"
+            && r.destinationVerdict != "prohibited"
+    }
+
+    /// Walking order: shelf aisles A→F, bays ascending, levels ascending; then the large box floor by spot.
+    static func pickKey(_ code: String) -> [Int] {
+        let p = code.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        if p.count == 3, p[0].count == 1, let c = p[0].unicodeScalars.first, ("A"..."Z").contains(c),
+           let bay = Int(p[1]), let lv = Int(p[2]), p[1].allSatisfy(\.isNumber), p[2].allSatisfy(\.isNumber) {
+            return [0, Int(c.value), bay, lv]
+        }
+        if p.count == 2, p[0] == "FL", let n = Int(p[1]), p[1].allSatisfy(\.isNumber) { return [1, 0, n, 0] }
+        return [1, 0, 999, 0]
+    }
+    static func pickOrder(_ a: Parcel, _ b: Parcel) -> Bool { pickKey(a.stock.code).lexicographicallyPrecedes(pickKey(b.stock.code)) }
+
+    /// Best first: the customer whose oldest ready parcel has waited longest (FIFO), ties broken by more parcels.
+    static func readyShipments(_ inStock: [String: Warehouse.Stock], customers: [Rules.Customer] = Rules.customers) -> [Shipment] {
+        var bySuite: [String: [Parcel]] = [:]
+        for (rid, r) in inStock where isShippable(r) && !r.suite.isEmpty { bySuite[r.suite, default: []].append(Parcel(rid: rid, stock: r)) }
+        let names = Dictionary(customers.map { ($0.suite, $0) }, uniquingKeysWith: { a, _ in a })
+        return bySuite.map { suite, ps in
+            let parcels = ps.sorted { pickOrder($0, $1) || (!pickOrder($1, $0) && $0.rid < $1.rid) }
+            let ats = parcels.map { $0.stock.at ?? "undefined" }   // JS String(undefined)
+            let lb = parcels.reduce(0) { $0 + ($1.stock.weightLb ?? 0) }
+            let held = inStock.values.filter { $0.suite == suite && !isShippable($0) }.count
+            return Shipment(suite: suite, name: names[suite]?.name ?? "", country: names[suite]?.country ?? parcels[0].stock.destination ?? "",
+                            parcels: parcels, oldest: ats.min() ?? "", lb: lb, held: held)
+        }.sorted { a, b in a.oldest != b.oldest ? a.oldest < b.oldest : (a.parcels.count != b.parcels.count ? a.parcels.count > b.parcels.count : a.suite < b.suite) }
+    }
+
+    /// Parcels in the same bin are one stop.
+    static func pickStops(_ parcels: [Parcel]) -> [Stop] {
+        var stops: [Stop] = []
+        for r in parcels {
+            if let last = stops.last, last.code == r.stock.code { stops[stops.count - 1].parcels.append(r) }
+            else { stops.append(Stop(code: r.stock.code, zone: r.stock.zone, parcels: [r])) }
+        }
+        return stops
     }
 }

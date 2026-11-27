@@ -96,7 +96,10 @@ final class Inventory {
                     let loc = x["location"] as? [String: Any]
                     m[d.documentID] = Warehouse.Stock(suite: x["suite"] as? String ?? "", zone: loc?["zone"] as? String ?? "",
                                                       code: loc?["code"] as? String ?? "", condition: x["condition"] as? String ?? "",
-                                                      goods: (x["customs_description"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? x["contents"] as? String)
+                                                      goods: (x["customs_description"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? x["contents"] as? String,
+                                                      status: x["status"] as? String, destinationVerdict: x["destination_verdict"] as? String,
+                                                      weightLb: (x["weight_lb"] as? NSNumber)?.doubleValue, at: x["at"] as? String,
+                                                      destination: x["destination"] as? String)
                 }
                 let n = m.count, pending = snap.metadata.hasPendingWrites
                 log.notice("[Dock] inventory snapshot n=\(n) pending=\(pending) listening \(Engine.ms(since: t0) / 1000) s, fromCache=\(snap.metadata.isFromCache)")
@@ -105,6 +108,24 @@ final class Inventory {
                     self.items = m; self.live = true; self.lastError = nil; self.persist()
                 }
             }
+    }
+
+    /// Outbound: mark these receipts shipped (batch update, same fields as the web), and drop them from the building.
+    func markShipped(_ rids: [String], suite: String) {
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
+        let at = iso.string(from: Date())
+        let shipment = "S-\(suite)-\(at.prefix(10))"
+        for r in rids { items[r] = nil }
+        persist()
+        guard Cloud.enabled else { return }
+        let col = Firestore.firestore().collection("receipts")
+        let b = Firestore.firestore().batch()
+        for r in rids { b.updateData(["status": "shipped", "shipped_at": at, "shipment": shipment], forDocument: col.document(r)) }
+        let t0 = Date(), n = rids.count
+        b.commit { err in
+            if let err { log.error("[Dock] ship \(shipment, privacy: .public) batch failed: \(String(reflecting: err), privacy: .public)") }
+            else { log.notice("[Dock] ship \(shipment, privacy: .public) \(n) receipts shipped in \(Engine.ms(since: t0)) ms") }
+        }
     }
 
     /// Optimistic add; the snapshot listener confirms it.
