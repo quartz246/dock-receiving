@@ -145,7 +145,7 @@ function renderParcel() {
   const p = S.pkg; $('pkgCard').hidden = false;
   srcBadge($('pkgSrc'), S.pkgSource, S.pkgMs);
   $('cond').className = 'cond ' + p.condition; $('cond').textContent = (p.condition || '').replace('_', ' ').toUpperCase();
-  $('damage').textContent = p.damage_notes || '';
+  $('damage').textContent = /^(none|n\/a|no damage\.?)$/i.test((p.damage_notes || '').trim()) ? '' : p.damage_notes || '';
   $('pkgFields').innerHTML = [['Contents', p.contents], ['Size', p.size_class], ['Packing', p.packing]].map(([k, v]) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '').join('');
   $('applyLabels').innerHTML = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: p }).map(l => `<span class="${l.color}" title="${esc(l.detail)}">${esc(l.title)}</span>`).join('');
 }
@@ -303,6 +303,7 @@ function renderToday() {
   $('todayList').innerHTML = todayList.length ? todayList.map(row).join('') : '<li class="muted">Nothing received yet today.</li>';
   $('todayCount').textContent = todayList.length ? `· ${todayList.length}` : '';
   $('recvCount').textContent = todayList.length || '';
+  $('doneList').innerHTML = todayList.slice(0, 4).map(row).join('');
 }
 function renderMeters() {
   $('mDevice').textContent = stats.device; $('mCloud').textContent = stats.cloud; $('mPII').textContent = stats.pii;

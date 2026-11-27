@@ -14,8 +14,7 @@ button { font:inherit; color:inherit; cursor:pointer; }
   padding:10px 14px calc(10px); padding-top:calc(10px + env(safe-area-inset-top)); background:#0b1118f2; backdrop-filter:blur(8px); border-bottom:1px solid var(--line); }
 .brand { display:flex; align-items:center; gap:8px; font-weight:800; font-size:19px; letter-spacing:-.01em; }
 .brand small { font-weight:500; font-size:13px; color:var(--dim); }
-.mark { width:22px; height:22px; border-radius:6px; background:var(--dev); display:inline-block;
-  mask:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='white'/><path d='M8 12l8-4 8 4v9l-8 4-8-4z' fill='black' stroke='black' stroke-width='2.4'/></svg>"); }
+.mark { width:24px; height:24px; display:inline-block; }
 .status { display:flex; align-items:center; gap:6px; }
 .chip { font-size:12px; padding:4px 9px; border-radius:999px; border:1px solid var(--line); color:var(--dim); white-space:nowrap; }
 .chip.ok { color:var(--dev); border-color:#2fd08a66; } .chip.warn { color:var(--warn); border-color:#ffb64866; } .chip.cloud { color:var(--cloud); border-color:#5aa9ff66; }
@@ -100,8 +99,7 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .label-preview iframe { width:192px; height:288px; border:0; border-radius:6px; background:#fff; box-shadow:0 6px 24px #0008; }
 
 .done { text-align:center; padding:28px 14px; }
-.check { width:64px; height:64px; margin:0 auto 10px; border-radius:50%; background:var(--dev);
-  mask:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='12' fill='white'/><path d='M6.5 12.5l3.5 3.5 7.5-8' stroke='black' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>"); animation:pop .35s ease; }
+.check { width:64px; height:64px; display:block; margin:0 auto 10px; animation:pop .35s ease; }
 @keyframes pop { from { transform:scale(.6); opacity:0; } }
 .done-text { font:800 22px ui-monospace,Menlo,monospace; }
 
@@ -147,3 +145,4 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 
 .ask { display:flex; gap:8px; margin-top:10px; } .ask input { flex:1; min-height:46px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--ink); padding:0 12px; font:inherit; }
 .ask .btn { min-height:46px; }
+.done .list { text-align:left; } .done .section { text-align:left; }
