@@ -18,6 +18,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.viabox.dock
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSCameraUsageDescription: "Dock reads shipping labels and photographs parcels on arrival."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Dock listens when you talk to it, to take voice commands and answer questions on the dock."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Dock turns your voice commands into text on this iPhone."
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_CFBundleDisplayName: Dock
         SWIFT_VERSION: "6.0"
