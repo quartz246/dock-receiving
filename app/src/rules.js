@@ -93,3 +93,26 @@ export async function htsClassify(description, hs6) {
     return { lines: out, agrees };
   } catch (e) { console.warn('hts failed', e); return null; }
 }
+
+/**
+ * Packing plan for the international leg: Gemini's suggestion, then deterministic rules that override it
+ * (dangerous-goods marks, damaged batteries, fragile, heavy, liquids). Returns { box, voidFill, fragile, battery, notes[], summary }.
+ */
+export function packingPlan({ pkg, weight, fragile: labelFragile }) {
+  const h = pkg?.handling || [], lb = pounds(weight);
+  let box = pkg?.box_type || 'single_wall', voidFill = !!pkg?.void_fill, battery = '';
+  const notes = [];
+  const fragile = !!labelFragile || h.includes('fragile') || /glass|ceramic|porcelain|mirror|crystal/i.test(pkg?.customs_description || pkg?.contents || '');
+  if (fragile) { box = box === 'crate' ? 'crate' : 'double_wall'; voidFill = true; }
+  if (lb != null && lb >= 50) { box = lb >= 70 ? 'crate' : 'double_wall'; notes.push('team lift; strap the carton'); }
+  if (h.includes('liquid')) { notes.push('seal liquids in a leak-proof bag; this side up'); voidFill = true; }
+  if (pkg?.lithium === 'in_equipment' || pkg?.lithium === 'with_equipment') battery = `UN3481 lithium mark; device switched off, terminals protected${pkg.lithium === 'with_equipment' ? '; spare cells in their own bag' : ''}`;
+  if (pkg?.lithium === 'battery_only') battery = 'UN3480 lithium mark + cargo aircraft only; state of charge 30% or less; terminals taped';
+  const holdBattery = (pkg?.lithium && pkg.lithium !== 'none' || h.includes('lithium_battery')) && pkg?.condition === 'major_damage';
+  if (holdBattery) battery = 'Do not ship: damaged lithium battery. Hold for inspection.';
+  if (h.includes('aerosol') || h.includes('perfume')) notes.push('flammable: ground or dangerous-goods service only');
+  const BOX = { single_wall: 'Single-wall box', double_wall: 'Double-wall box', crate: 'Wooden crate', original_box_ok: 'Original box is fine' };
+  const summary = holdBattery ? battery
+    : `${BOX[box] || 'Box'}${voidFill ? ' with bubble wrap' : ''}${fragile ? ', fragile labels' : ''}${battery ? `; ${battery.split(';')[0]}` : ''}.`;
+  return { box, boxLabel: BOX[box], voidFill, fragile, battery, notes, summary, hold: holdBattery };
+}

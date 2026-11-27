@@ -97,6 +97,7 @@ export const unlockAudio = () => audioCtx();
 const COMMANDS = [
   ['confirm', /^(confirm|put (it )?away|done|stored?|ok(ay)?|yes)\b/],
   ['show_map', /^(show|find|highlight)( me)?\b|\bon (the )?map\b|^where (do i|should i|to) pick\b|^where (is|are)\b/],
+  ['pack', /\b(how (should|do) i pack|packing|pack it)\b/],
   ['next_shipment', /\b(next shipment|ship(ment)? next|what('?s| is) (shipping|next to ship)|let'?s (get|do|pick) (the )?next shipment)\b/],
   ['picked', /^(picked|all picked|got (them|it all)|ready to pack)\b/],
   ['next', /^(next|new parcel|skip)\b/],

@@ -3,7 +3,7 @@ import { readBarcodes } from 'zxing-wasm/full';
 import { collection, doc, setDoc, getDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
-import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
+import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds, packingPlan } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
 import { readyShipments, pickStops, pickOrder } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
@@ -132,7 +132,7 @@ async function doParcel(b64) {
   setBusy(false);
   if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
   S.pkg = r.data; S.pkgSource = r.source; S.pkgMs = r.ms;
-  renderParcel();
+  renderParcel(); renderContents(); renderPack();
   computePutaway();
   setStep('putaway');
   const MARK_CLIP = { HEAVY: 'heavy', LITHIUM: 'lithium', FRAGILE: 'fragile', THIS: 'this_side_up' };
@@ -160,7 +160,7 @@ async function customs() {
   $('htsList').innerHTML = '<span class="muted"><span class="spin"></span>Looking up HTS code…</span>'; $('htsNote').textContent = '';
   S.hts = await htsClassify(p.customs_description || p.contents, p.hs6);
   S.htsPick = S.hts?.lines?.[0] || null;
-  renderHts(); refreshPreview();
+  renderHts(); renderContents(); refreshPreview();
 }
 function renderHts() {
   const h = S.hts;
@@ -196,7 +196,7 @@ function buildReceipt(rid = receiptId()) {
     label_source: S.labelSource, package_source: S.pkgSource, condition: p.condition || '', damage_notes: p.damage_notes || '', contents: p.contents || '',
     customs_description: p.customs_description || '', quantity: p.quantity ?? 1, size_class: p.size_class || '', lithium: p.lithium || 'none', hs6: p.hs6 || '',
     hts10: S.htsPick?.hts_code || '', hts_agrees_hs6: !!S.hts?.agrees, destination_verdict: p.destination_verdict || '', handling: p.handling || [],
-    labels: shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title), location: { zone: S.loc.zone, code: S.loc.code }, status, platform: 'web',
+    labels: shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title), pack_summary: S.pack?.summary || '', box_type: S.pack?.box || '', battery_handling: S.pack?.battery || '', location: { zone: S.loc.zone, code: S.loc.code }, status, platform: 'web',
     customer_name: custName(), // printed on the label only; stripped before saving
   };
 }
@@ -235,7 +235,7 @@ function nextParcel() {
   Object.assign(S, { thumb: null, labelB64: null, label: null, match: null, barcode: null, why: [], pkg: null, hts: null, htsPick: null, loc: null, rec: null });
   resetCards(); setStep('scan');
 }
-function resetCards() { ['custCard', 'pkgCard', 'customsCard', 'putCard', 'doneCard'].forEach(id => $(id).hidden = true); $('consent').hidden = true; }
+function resetCards() { ['custCard', 'pkgCard', 'contentsCard', 'packCard', 'customsCard', 'putCard', 'doneCard'].forEach(id => $(id).hidden = true); $('consent').hidden = true; }
 
 function markDamaged() {
   if (!S.pkg) return announce(['show_parcel'], 'Show me the parcel.');
@@ -367,6 +367,7 @@ async function handleUtterance(heard) {
     damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
     next_shipment: () => { document.querySelector('.tabs button[data-tab="ship"]').click(); }, picked: () => markPicked(),
     show_map: () => showOnMap(heard),
+    pack: () => { if (!S.pack) return announce(['show_parcel'], 'Show me the parcel.'); $('answer').textContent = S.pack.summary; speak(S.pack.summary, { force: true }); },
   }[cmd];
   if (act) { $('answer').textContent = '✓ ' + cmd.replace('_', ' '); act(); setTimeout(() => $('voicePanel').hidden = true, 1500); return; }
   $('answer').innerHTML = '<span class="spin"></span>Thinking…';
@@ -621,3 +622,25 @@ document.addEventListener('click', e => {
 });
 $('dClose').onclick = () => $('detail').hidden = true;
 $('detail').onclick = e => { if (e.target.id === 'detail') $('detail').hidden = true; };
+
+// ---------- contents → HS, and packing plan ----------
+function renderContents() {
+  const p = S.pkg; if (!p) return;
+  $('contentsCard').hidden = false;
+  const goods = p.customs_description || p.contents || 'unknown';
+  $('contentsText').textContent = `${goods}${p.quantity > 1 ? ` × ${p.quantity}` : ''}`;
+  const hs6 = String(p.hs6 || '').replace(/\D/g, '').slice(0, 6);
+  const hts = S.htsPick?.hts_code;
+  $('hsLine').textContent = /^unknown$/i.test(goods) ? 'HS — open the box or ask for the invoice' : `HS ${hs6 ? hs6.slice(0, 4) + '.' + hs6.slice(4) : '—'}${hts ? ` · HTS ${hts}` : ''}`;
+  $('hsAgree').className = 'note ' + (S.hts?.agrees ? 'ok' : 'warn');
+  $('hsAgree').textContent = S.hts ? (S.hts.agrees ? '✓ rulings agree' : '⚠ check code') : '';
+}
+function renderPack() {
+  const p = S.pkg; if (!p) return;
+  S.pack = packingPlan({ pkg: p, weight: S.label?.weight, fragile: S.label?.fragile });
+  $('packCard').hidden = false;
+  $('packSummary').textContent = S.pack.summary;
+  $('packChips').innerHTML = [S.pack.boxLabel, S.pack.voidFill && 'Bubble wrap', S.pack.fragile && 'Fragile'].filter(Boolean).map(t => `<span>${esc(t)}</span>`).join('');
+  $('packBattery').hidden = !S.pack.battery; $('packBattery').textContent = S.pack.battery;
+  $('packNotes').innerHTML = S.pack.notes.map(n => `<li>${esc(n)}</li>`).join('');
+}

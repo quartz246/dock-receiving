@@ -44,6 +44,9 @@ Return:
 - photos_needed: true if the customer should get damage photos before we ship
 - customs_description: plain customs description for a CN23 form, specific about material and use (e.g. "Men's cotton T-shirts")
 - quantity: estimated number of items inside, at least 1
+- box_type: single_wall | double_wall | crate | original_box_ok, for repacking for the international leg
+- void_fill: true if bubble wrap or void fill is needed
+- pack_summary: one short sentence, e.g. "Double-wall box with bubble wrap; apply the UN3481 lithium label."
 - size_class: small (fits in one hand) | medium (shoebox to carry-on) | large (bigger than a carry-on) | oversize (needs two people or a pallet), judged against the photo
 - lithium: none | in_equipment | with_equipment | battery_only
 - destination_verdict: allowed | restricted | prohibited, for air courier into the destination country, judged by that country's customs prohibitions and dangerous-goods rules
@@ -64,6 +67,9 @@ const inspectSchema = Schema.object({
     customs_description: Schema.string(),
     quantity: Schema.integer(),
     size_class: Schema.enumString({ enum: ['small', 'medium', 'large', 'oversize'] }),
+    box_type: Schema.enumString({ enum: ['single_wall', 'double_wall', 'crate', 'original_box_ok'] }),
+    void_fill: Schema.boolean(),
+    pack_summary: Schema.string(),
     lithium: Schema.enumString({ enum: ['none', 'in_equipment', 'with_equipment', 'battery_only'] }),
     destination_verdict: Schema.enumString({ enum: ['allowed', 'restricted', 'prohibited'] }),
     destination_note: Schema.string(),

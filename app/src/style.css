@@ -172,3 +172,7 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .modal-card img { width:100%; max-height:240px; object-fit:cover; border-radius:12px; margin-top:10px; }
 .modal-card .loc { margin-top:10px; } .modal-card .loc b { font-size:44px; }
 .list li { cursor:pointer; }
+
+.card.result .big-line { font:800 22px/1.25 system-ui; margin-top:4px; }
+.hs-line { font:800 26px ui-monospace,Menlo,monospace; color:var(--cloud); margin-top:6px; }
+#packBattery { background:#ff5d5d22; color:#ff9a9a; }
