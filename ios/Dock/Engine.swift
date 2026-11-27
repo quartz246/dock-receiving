@@ -185,7 +185,7 @@ enum Engine {
         guard Cloud.enabled else { throw DockError.noModel }
         let r = try await cloudRetry("label re-read") {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: labelInstructions)
-            return try await session.respond(generating: LabelRead.self) {
+            return try await session.respond(generating: LabelRead.self, options: GenerationOptions(temperature: 0)) {
                 prompt
                 Attachment(image)
             }
@@ -200,7 +200,8 @@ enum Engine {
         let t0 = Date()
         let r = try await cloudRetry("inspect") {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
-            return try await session.respond(generating: Inspection.self) {
+            // Temperature 0: the same photo gets the same verdict (web: 5/5 identical at 0).
+            return try await session.respond(generating: Inspection.self, options: GenerationOptions(temperature: 0)) {
                 "Inspect this incoming parcel. Destination country: \(country)."
                 Attachment(image)
             }

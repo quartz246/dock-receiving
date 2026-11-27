@@ -669,6 +669,19 @@ final class Dock {
         return "H S \(pair(d[0], d[1])) \(pair(d[2], d[3])), \(pair(d[4], d[5]))"
     }
 
+    /// Launch self-check of the HS pair builder (chapter + heading, subheading).
+    static func hsSelfTest() {
+        let cases = ["6911.10": "sixty-nine eleven, ten", "6912.00": "sixty-nine twelve, zero zero", "8517.62": "eighty-five seventeen, sixty-two",
+                     "0901.21": "zero nine zero one, twenty-one", "3304.99": "thirty-three zero four, ninety-nine"]
+        var bad: [String] = []
+        for (code, want) in cases.sorted(by: { $0.key < $1.key }) {
+            let got = spokenHS(code)
+            if got != "H S " + want { bad.append("\(code) -> \(got)") }
+        }
+        if bad.isEmpty { log.notice("[Dock] hs_spoken selftest ok (\(cases.count) codes)") }
+        else { log.error("[Dock] hs_spoken selftest FAIL: \(bad.joined(separator: "; "), privacy: .public)") }
+    }
+
     /// Full English country name for speech and cards ("IN" -> "India", "GB" -> "United Kingdom").
     static func countryFull(_ iso: String?) -> String {
         guard let iso, !iso.isEmpty else { return "unknown" }
@@ -1093,6 +1106,7 @@ struct ContentView: View {
         .task { await Speaker.shared.prefetch() }
         .task { await dock.watchModel() }
         .task { await Self.demoFlags(dock) }
+        .task { Dock.hsSelfTest() }
     }
 }
 
@@ -1429,6 +1443,7 @@ struct ReceiveView: View {
     let dock: Dock
     @State private var showCamera = false
     @State private var sample = 0
+    @State private var zoom: UIImage?
 
     var body: some View {
         NavigationStack {
@@ -1463,6 +1478,16 @@ struct ReceiveView: View {
                 }
             }
             .sheet(isPresented: $showCamera) { CameraPicker { dock.take($0) }.ignoresSafeArea() }
+            .fullScreenCover(isPresented: Binding(get: { zoom != nil }, set: { if !$0 { zoom = nil } })) {
+                ZStack(alignment: .topTrailing) {
+                    Color.black.ignoresSafeArea()
+                    if let z = zoom { Image(uiImage: z).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    Button { zoom = nil } label: {
+                        Image(systemName: "xmark.circle.fill").font(.largeTitle).foregroundStyle(.white.opacity(0.85)).frame(width: 64, height: 64)
+                    }.accessibilityLabel("Close")
+                }
+                .onTapGesture { zoom = nil }
+            }
             .sensoryFeedback(.success, trigger: dock.savedCount)
             .sensoryFeedback(.warning, trigger: dock.why)
             .sensoryFeedback(.selection, trigger: dock.step)
@@ -1472,7 +1497,31 @@ struct ReceiveView: View {
     // Step 1
     @ViewBuilder var scanStep: some View {
         if let photo = dock.labelPhoto {
-            photoStrip(photo, retake: "Rescan", icon: "camera.viewfinder")
+            // The label is what was read: show it big (about 40% of the screen), tap for full screen.
+            Image(uiImage: photo).resizable().scaledToFit()
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical) { h, _ in h * 0.4 }
+                .background(.black, in: RoundedRectangle(cornerRadius: 16))
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(alignment: .bottom) {
+                    if let b = dock.busy {
+                        HStack(spacing: 8) { ProgressView().tint(.white); Text(b).foregroundStyle(.white) }
+                            .font(.callout.weight(.medium)).padding(10).frame(maxWidth: .infinity).background(.black.opacity(0.6))
+                            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 16, bottomTrailingRadius: 16))
+                    }
+                }
+                .onTapGesture { zoom = photo }
+                .accessibilityLabel("Scanned label")
+                .accessibilityHint("Shows the label full screen")
+                .accessibilityAddTraits(.isButton)
+            HStack(spacing: 8) {
+                Button { showCamera = true } label: { Label("Rescan", systemImage: "camera.viewfinder").frame(maxWidth: .infinity, minHeight: 44) }
+                    .buttonStyle(.bordered).tint(Color(hex: 0x5aa9ff))
+                Button { loadSample() } label: { Label("Sample", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity, minHeight: 44) }
+                    .buttonStyle(.bordered).tint(.secondary)
+            }
+            .font(.subheadline.weight(.semibold))
+            .disabled(dock.busy != nil)
         } else {
             viewer(nil, hint: "Point at the shipping label", icon: "barcode.viewfinder")
             captureButtons(title: "Scan label", icon: "camera.viewfinder")
@@ -1727,23 +1776,27 @@ struct ReceiveView: View {
     }
 
     func customerSummary(_ l: LabelResult) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: .top, spacing: 12) {
             if let p = dock.labelPhoto {
-                Image(uiImage: p).resizable().scaledToFill().frame(width: 84, height: 63)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.12)))
+                // At least half the width through Inspect, so viewers see what was read; tap for full screen.
+                Image(uiImage: p).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 170)
+                    .background(.black, in: RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.12)))
+                    .onTapGesture { zoom = p }
                     .accessibilityLabel("Scanned label")
+                    .accessibilityHint("Shows the label full screen")
+                    .accessibilityAddTraits(.isButton)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(dock.shortName.isEmpty ? "Unknown customer" : dock.shortName).font(.headline)
-                Text(l.read.suite).font(.subheadline.monospaced()).foregroundStyle(.green)
-            }
-            Spacer()
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("→ \(dock.countryName)").font(.subheadline.bold())
+                Text(l.read.suite).font(.title3.monospaced().bold()).foregroundStyle(.green).minimumScaleFactor(0.7).lineLimit(1)
+                Text("→ \(dock.countryName)").font(.subheadline.bold()).lineLimit(2).minimumScaleFactor(0.7)
                 if !dock.why.isEmpty { Label("\(dock.why.count) to check", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
                 else { Label("on file", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }.card()
     }
 

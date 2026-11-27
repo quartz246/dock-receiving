@@ -1046,6 +1046,7 @@ final class Live {
                     }
                 case .toolCall(let call):
                     lastActivity = Date()
+                    stream?.toolPending(true)
                     var out: [FunctionResponsePart] = []
                     for fc in call.functionCalls ?? [] {
                         let t = Date()
@@ -1545,6 +1546,10 @@ final class PCMStream: @unchecked Sendable {
     private var turn = 0, chunks = 0, underruns = 0, prebufferMs = 0.0, maxGapMs = 0.0
     private var firstChunk: CFAbsoluteTime = 0
     private var turnStart: CFAbsoluteTime = 0
+    /// Underruns count only inside a turn: after its first scheduled buffer, before turnComplete, not across a tool call.
+    private var scheduledInTurn = false
+    private var gapExcluded = false
+    private var turnEnded = false
     /// DOCK_DEMO_RECORD: the Live voice goes to Documents/demo/dock_voice.wav exactly as scheduled.
     var record = false
     /// Echo gate: when the scheduled audio really ends (plus what is still queued).
@@ -1577,12 +1582,20 @@ final class PCMStream: @unchecked Sendable {
         }
     }
 
+    /// A tool call is running: the silence until the model speaks again is not an underrun.
+    func toolPending(_ on: Bool) {
+        q.async { [self] in if on { gapExcluded = true } }
+    }
+
     /// The model finished its turn: flush whatever is left and log the turn.
     func endTurn(text: String = "") {
         q.async { [self] in
             guard chunks > 0 || !pending.isEmpty else { return }
             pump(final: true)
             turn += 1
+            scheduledInTurn = false
+            turnEnded = true
+            if outstanding == 0 && pending.isEmpty { playedOut() }
             if record, turnStart > 0 { DemoRecorder.current?.turn(start: turnStart, end: scheduledEnd, underruns: underruns, text: text) }
             turnStart = 0
             let used = target
@@ -1599,6 +1612,7 @@ final class PCMStream: @unchecked Sendable {
             player.stop()
             pending.removeAll(); started = false; scheduledEnd = 0; outstanding = 0
             chunks = 0; underruns = 0; prebufferMs = 0; maxGapMs = 0
+            scheduledInTurn = false; gapExcluded = false; turnEnded = false
             onSpeakingUntil?(0)
         }
     }
@@ -1621,10 +1635,11 @@ final class PCMStream: @unchecked Sendable {
             }
         }
         guard !pending.isEmpty else { report(now); return }
-        if scheduledEnd > 0 && ahead < 0 {
+        if scheduledInTurn && !gapExcluded && ahead < 0 {
             underruns += 1
             maxGapMs = max(maxGapMs, -ahead * 1000)
         }
+        scheduledInTurn = true; gapExcluded = false
         let n = pending.count
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
         buf.frameLength = AVAudioFrameCount(n)
@@ -1639,11 +1654,23 @@ final class PCMStream: @unchecked Sendable {
             guard let self else { return }
             self.q.async {
                 self.outstanding = max(0, self.outstanding - 1)
-                if self.outstanding == 0 && self.pending.isEmpty { self.onDrained?() }
+                if self.outstanding == 0 && self.pending.isEmpty { self.playedOut() }
             }
         }
         if !player.isPlaying { player.play() }
         report(now)
+    }
+
+    /// Local playback really finished: release the echo gate from now (+0.4 s tail in the gate), log the end of the turn.
+    private func playedOut() {
+        let now = CFAbsoluteTimeGetCurrent()
+        onSpeakingUntil?(now)
+        if turnEnded {
+            turnEnded = false
+            let t = String(format: "%.3f", Date().timeIntervalSince1970)   // epoch seconds
+            log.notice("[Dock] \(self.label, privacy: .public) play done turn \(self.turn) at \(t, privacy: .public)")
+        }
+        onDrained?()
     }
 
     private func report(_ now: CFAbsoluteTime) {
