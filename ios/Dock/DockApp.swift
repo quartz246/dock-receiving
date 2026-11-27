@@ -387,12 +387,28 @@ final class Live {
         tasks.append(Task.detached {
             for await chunk in stream { await s.sendAudioRealtime(chunk) }
         })
+        // Every 2 s: is the mic delivering audio, and how loud? (peak of 32767 = full scale; speech is usually > 2000)
+        Self.micBytes = 0; Self.micPeak = 0; Self.micTaps = 0
+        tasks.append(Task.detached {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                let b = Self.micBytes, pk = Self.micPeak, t = Self.micTaps
+                Self.micBytes = 0; Self.micPeak = 0; Self.micTaps = 0
+                log.notice("[Dock] live mic 2s: taps=\(t) sent=\(b / 1024) KB peak=\(pk)")
+            }
+        })
     }
+
+    /// Mic diagnostics (audio thread writes, a logger task reads; approximate counters are fine for logs).
+    nonisolated(unsafe) static var micBytes = 0
+    nonisolated(unsafe) static var micPeak: Int16 = 0
+    nonisolated(unsafe) static var micTaps = 0
 
     /// Mic -> 16 kHz mono Int16 PCM. Runs on the audio thread, outside the main actor.
     nonisolated private static func tapMic(_ input: AVAudioInputNode, to out: AVAudioFormat, _ cont: AsyncStream<Data>.Continuation) throws {
         let inFormat = input.outputFormat(forBus: 0)
-        guard let conv = AVAudioConverter(from: inFormat, to: out) else { throw DockError.noModel }
+        log.notice("[Dock] live mic format \(inFormat.sampleRate, privacy: .public) Hz ch=\(inFormat.channelCount) common=\(inFormat.commonFormat.rawValue)")
+        guard let conv = AVAudioConverter(from: inFormat, to: out) else { log.error("[Dock] live mic converter failed"); throw DockError.noModel }
         nonisolated(unsafe) let converter = conv
         nonisolated(unsafe) let outFormat = out
         let ratio = out.sampleRate / inFormat.sampleRate
@@ -407,8 +423,13 @@ final class Live {
                 if fed { status.pointee = .noDataNow; return nil }
                 fed = true; status.pointee = .haveData; return input
             }
+            micTaps += 1
             let n = Int(o.frameLength)
             guard err == nil, n > 0, let p = o.int16ChannelData else { return }
+            var pk: Int16 = 0
+            for i in 0..<n { let v = p[0][i]; let a = v == .min ? .max : abs(v); if a > pk { pk = a } }
+            if pk > micPeak { micPeak = pk }
+            micBytes += n * MemoryLayout<Int16>.size
             cont.yield(Data(bytes: p[0], count: n * MemoryLayout<Int16>.size))
         }
     }
@@ -458,7 +479,7 @@ final class Live {
                 switch msg.payload {
                 case .content(let c):
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
-                    if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date() }
+                    if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date(); log.notice("[Dock] live heard: \(t, privacy: .public)") }
                     if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t) }
                     for part in c.modelTurn?.parts ?? [] {
                         if let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio") { play(a.data, mimeType: a.mimeType); lastActivity = Date() }
