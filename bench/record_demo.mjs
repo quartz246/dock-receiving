@@ -47,4 +47,20 @@ await clip('c4_ask', async () => {
   console.log('ask', await page.$eval('#answer', e => e.innerText));
   await wait(4500);
 });
+await clip('c5_ship', async () => {
+  await page.evaluate(() => { document.getElementById('voicePanel').hidden = false; document.getElementById('answer').textContent = ''; });
+  await page.type('#askInput', "Let's get the next shipment", { delay: 60 }); await wait(250); await page.keyboard.press('Enter');
+  await wait(1800); await page.evaluate(() => { document.getElementById('voicePanel').hidden = true; });
+  const ship = await page.evaluate(() => ({ suite: document.getElementById('shipSuite').textContent, stops: [...document.querySelectorAll('#pickList li')].map(li => li.dataset.code) }));
+  console.log('ship', JSON.stringify(ship));
+  fs.writeFileSync(OUT + 'ship.json', JSON.stringify(ship));
+  await wait(2500); await scrollTo('#pickList', 1200); await wait(2500);
+  const img = await page.$('#pickList img:not([hidden])'); if (img) { await img.click(); await wait(2200); await img.click(); }
+  await scrollTo('#shipMap', 1000); await wait(2500);
+  await page.evaluate(() => { document.getElementById('voicePanel').hidden = false; });
+  await page.type('#askInput', 'Show me the damage cage', { delay: 55 }); await page.keyboard.press('Enter'); await wait(3200);
+  await page.evaluate(() => { document.getElementById('voicePanel').hidden = true; scrollTo(0, 0); }); await wait(2500);
+  await page.click('.tabs button[data-tab="ship"]'); await wait(1500);
+  await page.click('#primary'); await wait(3000);
+});
 await browser.close();

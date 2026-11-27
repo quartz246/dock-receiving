@@ -370,16 +370,30 @@ async function handleUtterance(heard) {
   if (act) { $('answer').textContent = '✓ ' + cmd.replace('_', ' '); act(); setTimeout(() => $('voicePanel').hidden = true, 1500); return; }
   $('answer').innerHTML = '<span class="spin"></span>Thinking…';
   try {
+    askQuestion = text;
     const r = await askDock(text, askContext());
     $('answer').textContent = r.text;
     $('answer').insertAdjacentHTML('beforeend', ` <span class="src ${r.source}">${r.source === 'on_device' ? 'ON DEVICE' : 'CLOUD'} · ${(r.ms / 1000).toFixed(1)} s</span>`);
     count(r.source, 0, false); speak(r.text, { force: true });
   } catch (e) { console.error(e); $('answer').textContent = 'Could not answer right now.'; }
 }
+const COUNTRY = { NG: 'nigeria', DE: 'germany', AU: 'australia', AE: 'emirates|uae|dubai', BR: 'brazil', JP: 'japan', IN: 'india', FR: 'france',
+  SA: 'saudi', CA: 'canada', MX: 'mexico', KR: 'korea', ZA: 'south africa', IL: 'israel', GB: 'britain|england|uk|united kingdom' };
+/** Retrieval before generation: narrow the inventory to what the question names (country, suite, customer), so the small
+ *  on-device model answers from a handful of rows instead of guessing across the whole building. */
+function focusFor(q) {
+  const t = String(q || '').toLowerCase();
+  const cc = Object.entries(COUNTRY).filter(([, re]) => new RegExp(`\\b(${re})\\b`).test(t)).map(([c]) => c);
+  const st = t.match(/\b[a-z]{2,4}[- ]?\d{4,6}\b|\b\d{4,6}\b/); const nq = st ? st[0].toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+  const names = customers.filter(c => t.split(/\W+/).some(w => w.length >= 3 && c.name.toLowerCase().split(' ').includes(w))).map(c => c.suite);
+  return r => (cc.length ? cc.includes(r.destination) : true) && (nq ? String(r.suite).replace(/[^A-Z0-9]/g, '').includes(nq) : true) && (names.length ? names.includes(r.suite) : true);
+}
+let askQuestion = '';
 function askContext() {
   // Customer names stay on the device: include them only when the on-device model will answer.
   const names = deviceState === 'available' ? Object.fromEntries(customers.map(c => [c.suite, c.name])) : {};
-  const stock = inStock.slice(0, 120).map(r => ({ suite: r.suite, name: names[r.suite], where: `${ZONES[r.location?.zone]?.name} ${r.location?.code}`, condition: r.condition, goods: r.customs_description || r.contents, to: r.destination }));
+  const f = focusFor(askQuestion), focused = inStock.filter(f);
+  const stock = (focused.length && focused.length < inStock.length ? focused : inStock).slice(0, 120).map(r => ({ suite: r.suite, name: names[r.suite], where: `${ZONES[r.location?.zone]?.name} ${r.location?.code}`, condition: r.condition, goods: r.customs_description || r.contents, to: r.destination }));
   const current = S.label ? { suite: S.label.suite, name: names[S.label.suite], step: S.step, condition: S.pkg?.condition, goods: S.pkg?.customs_description, location: S.loc && `${ZONES[S.loc.zone].name} ${S.loc.code}`, checks: S.why } : null;
   const ready = shipments.slice(0, 10).map(x => ({ suite: x.suite, name: names[x.suite], to: x.country, parcels: x.parcels.length, pick: pickStops(x.parcels).map(st => st.code) }));
   return { current, in_stock: stock, ready_to_ship_in_pick_order: ready, received_today: todayList.length };
@@ -450,7 +464,7 @@ window.addEventListener('online', () => drainQueue());
 })();
 
 // Dev-only test hook (stripped from production builds): lets the e2e test exercise Ask Dock without a microphone.
-if (import.meta.env.DEV) window.dockTest = { ask: q => askDock(q, askContext()), parse: parseCommand, utter: q => handleUtterance(q), announce, codeClips, loadBank };
+if (import.meta.env.DEV) window.dockTest = { ask: q => { askQuestion = q; return askDock(q, askContext()); }, parse: parseCommand, utter: q => handleUtterance(q), announce, codeClips, loadBank };
 if (import.meta.env.DEV) window.dockTest.liveProbe = async model => {
   const { getLiveGenerativeModel, ResponseModality } = await import('firebase/ai');
   const { ai } = await import('./firebase.js');

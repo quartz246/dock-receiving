@@ -9,7 +9,7 @@ if (process.env.NANO) { // download Gemini Nano first, then reload so Firebase A
   console.log('nano', a); await page.reload();
 }
 await new Promise(r => setTimeout(r, 6000));
-for (const q of ['confirm', 'print the label', "it's damaged", 'where are the parcels for VBX-26952?', 'what is in the damage cage?', 'how many parcels did we receive today?', 'anything going to Brazil?']) {
+for (const q of ['anything going to Brazil?', 'anything going to Israel?', 'what does Lukas Brandt have here?', 'how many parcels did we receive today?']) {
   const p = await page.evaluate(q => window.dockTest.parse(q), q);
   if (p.cmd !== 'ask') { console.log(`[cmd] "${q}" -> ${p.cmd}`); continue; }
   const r = await page.evaluate(q => window.dockTest.ask(q), q).catch(e => ({ text: 'ERR ' + e.message }));
