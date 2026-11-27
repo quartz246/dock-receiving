@@ -234,3 +234,52 @@ final class Photos {
         }
     }
 }
+
+// MARK: - Receipt detail (receipts/{rid}, read on open)
+
+struct ReceiptInfo: Sendable {
+    var rid, suite, carrier, tracking: String
+    var weightLb: Double?
+    var condition, damageNotes, contents, customs: String
+    var quantity: Int
+    var sizeClass, lithium, hs6, hts10, destination, verdict: String
+    var labels: [String]
+    var zone, code, status: String
+    var at: String?
+
+    init(rid: String, suite: String, carrier: String, tracking: String, weightLb: Double?, condition: String, damageNotes: String,
+         contents: String, customs: String, quantity: Int, sizeClass: String, lithium: String, hs6: String, hts10: String,
+         destination: String, verdict: String, labels: [String], zone: String, code: String, status: String, at: String?) {
+        self.rid = rid; self.suite = suite; self.carrier = carrier; self.tracking = tracking; self.weightLb = weightLb
+        self.condition = condition; self.damageNotes = damageNotes; self.contents = contents; self.customs = customs
+        self.quantity = quantity; self.sizeClass = sizeClass; self.lithium = lithium; self.hs6 = hs6; self.hts10 = hts10
+        self.destination = destination; self.verdict = verdict; self.labels = labels; self.zone = zone; self.code = code
+        self.status = status; self.at = at
+    }
+
+    /// Only the fields shown on the detail sheet; recipient name and street are never stored, so never read.
+    init(rid: String, _ x: [String: Any]) {
+        func s(_ k: String) -> String { x[k] as? String ?? "" }
+        let loc = x["location"] as? [String: Any]
+        self.init(rid: rid, suite: s("suite"), carrier: s("carrier"), tracking: s("tracking"),
+                  weightLb: (x["weight_lb"] as? NSNumber)?.doubleValue, condition: s("condition"),
+                  damageNotes: [s("damage_notes"), s("damage_note_worker")].filter { !$0.isEmpty }.joined(separator: " · "),
+                  contents: s("contents"), customs: s("customs_description"), quantity: (x["quantity"] as? NSNumber)?.intValue ?? 0,
+                  sizeClass: s("size_class"), lithium: s("lithium"), hs6: s("hs6"), hts10: s("hts10"), destination: s("destination"),
+                  verdict: s("destination_verdict"), labels: x["labels"] as? [String] ?? [], zone: loc?["zone"] as? String ?? "",
+                  code: loc?["code"] as? String ?? "", status: s("status"), at: x["at"] as? String)
+    }
+
+    @MainActor static func fetch(_ rid: String) async -> ReceiptInfo? {
+        guard Cloud.enabled else { return nil }
+        let t0 = Date()
+        return await withCheckedContinuation { (c: CheckedContinuation<ReceiptInfo?, Never>) in
+            Firestore.firestore().collection("receipts").document(rid).getDocument { snap, err in
+                let info = snap?.data().map { ReceiptInfo(rid: rid, $0) }
+                if let err { log.error("[Dock] receipt \(rid, privacy: .public) read failed: \(String(reflecting: err), privacy: .public)") }
+                else { log.notice("[Dock] receipt \(rid, privacy: .public) read in \(Engine.ms(since: t0)) ms found=\(info != nil)") }
+                c.resume(returning: info)
+            }
+        }
+    }
+}

@@ -289,6 +289,7 @@ final class Dock {
         ]
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
+        if let n = p?.damageNotes, !n.isEmpty { doc["damage_notes"] = n }
         // Same as the web: `at` = new Date().toISOString(), `day` = its first 10 chars (UTC); the Today list queries `day`.
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
         let at = iso.string(from: Date())
@@ -361,6 +362,7 @@ final class Dock {
 
     /// Ship tab, or the "next shipment" command: show it and read the pick path.
     func showNextShipment() {
+        mapSheet = false; detail = nil; shipFocus += 1
         if tab != Self.shipTab { tab = Self.shipTab } else { announceShipment() }   // switching tabs announces
     }
 
@@ -401,9 +403,30 @@ final class Dock {
     struct MapFocus: Equatable {
         let title: String
         let codes: [String]       // pick order
+        var rids: [String] = []
         var cells: Set<String> { Set(codes.map(Warehouse.cell)) }
     }
     var mapFocus: MapFocus?
+    /// The full-screen map for "show me …" answers (Stock): the map is the answer, not something to scroll to.
+    var mapSheet = false
+    /// Bumped whenever the Ship map should be brought to the top.
+    var shipFocus = 0
+    /// Parcel detail sheet.
+    struct Detail: Identifiable, Hashable { let id: String }
+    var detail: Detail?
+
+    func openParcel(_ rid: String) { detail = Detail(id: rid) }
+
+    /// Tap on a map cell: one parcel -> its detail; several -> the map sheet listing them.
+    func openCell(_ key: String) {
+        let hits = inventory.items.filter { Warehouse.cell($0.value.code) == key }
+            .sorted { Shipping.pickKey($0.value.code).lexicographicallyPrecedes(Shipping.pickKey($1.value.code)) }
+        log.notice("[Dock] map tap \(key, privacy: .public) parcels=\(hits.count)")
+        guard !hits.isEmpty else { return }
+        if hits.count == 1 { openParcel(hits[0].key); return }
+        mapFocus = MapFocus(title: "\(hits.count) parcels at \(key)", codes: Array(Set(hits.map(\.value.code))).sorted(), rids: hits.map(\.key))
+        mapSheet = true
+    }
 
     struct MapShow {
         let shown: Int
@@ -440,6 +463,7 @@ final class Dock {
                                clips: ["no_shipments"], spoken: "No shipments ready.")
             }
             tab = Self.shipTab
+            mapSheet = false; detail = nil; shipFocus += 1
             let stops = x.stops, codes = stops.map(\.code)
             var clips = ["pick"]
             for (i, st) in stops.enumerated() {
@@ -514,8 +538,11 @@ final class Dock {
             return MapShow(shown: 0, codes: [], response: ["shown": 0, "message": "Nothing in stock matches \(raw)."],
                            chip: "Map: nothing for “\(raw)”", clips: [], spoken: "Nothing in stock matches that.")
         }
-        mapFocus = MapFocus(title: "Showing \(codes.count) location\(codes.count == 1 ? "" : "s") for \(title)", codes: codes)
+        mapFocus = MapFocus(title: "Showing \(codes.count) location\(codes.count == 1 ? "" : "s") for \(title)", codes: codes,
+                            rids: hits.sorted { Shipping.pickKey($0.s.code).lexicographicallyPrecedes(Shipping.pickKey($1.s.code)) }.map(\.rid))
         tab = 1
+        detail = nil
+        mapSheet = true
         var clips: [String] = []
         for (i, c) in codes.prefix(12).enumerated() {
             if i > 0 { clips += ["_pause", "_pause"] }
@@ -893,6 +920,9 @@ struct ContentView: View {
         }
         .tint(Color(hex: 0x5aa9ff))
         .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
+        .sheet(isPresented: Bindable(dock).mapSheet) { MapSheet(dock: dock) }
+        // Detail from the tabs; when the map sheet is up it presents the detail itself.
+        .sheet(item: Binding(get: { dock.mapSheet ? nil : dock.detail }, set: { dock.detail = $0 })) { d in ParcelDetail(rid: d.id, dock: dock) }
         .task { await Speaker.shared.prefetch() }
         .task { await dock.watchModel() }
         .task { await Self.demoFlags(dock) }
@@ -1030,29 +1060,87 @@ struct VoiceBar: View {
     let listener = Listener.shared
     let live = Live.shared
 
-    var liveOn: Bool { live.active || live.connecting }
+    @State private var expanded = false
 
+    var liveOn: Bool { live.active || live.connecting }
+    var hasPTT: Bool { dock.voiceHeard != nil || listener.listening || listener.error != nil || live.error != nil || dock.voiceBusy }
+
+    /// Compact by design: the latest exchange in two lines next to the mic; tap for the full transcript.
     var body: some View {
-        VStack(spacing: 8) {
-            if liveOn || !live.lines.isEmpty { livePanel }
-            else if dock.voiceHeard != nil || listener.listening || listener.error != nil || live.error != nil { pttPanel }
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(statusTitle).font(.subheadline.bold())
-                    Text(statusDetail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 6) {
+            if expanded && !live.lines.isEmpty { livePanel }
+            HStack(alignment: .center, spacing: 12) {
+                Group {
+                    if liveOn || !live.lines.isEmpty { liveSummary }
+                    else if hasPTT { pttSummary }
+                    else {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Talk to Dock").font(.subheadline.bold())
+                            Text("Hands-free: tap once and speak").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Button { tap() } label: { micButton }
                     .accessibilityLabel(liveOn ? "End conversation with Dock" : listener.listening ? "Stop listening" : "Talk to Dock")
             }
         }
-        .padding(.horizontal).padding(.top, 8).padding(.bottom, 6)
+        .padding(.horizontal).padding(.vertical, 6)
         .background(.bar)
         .animation(.snappy, value: listener.listening)
         .animation(.snappy, value: liveOn)
-        .animation(.snappy, value: live.lines)
-        .animation(.snappy, value: dock.voiceHeard)
+        .animation(.snappy, value: expanded)
         .sensoryFeedback(.start, trigger: liveOn)
         .sensoryFeedback(.start, trigger: listener.listening)
+    }
+
+    var liveSummary: some View {
+        let worker = live.lines.last { $0.role == .worker }?.text
+        let reply = live.lines.last { $0.role == .dock }?.text
+        let action = live.lines.last { $0.role == .action || $0.role == .failed }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Circle().fill(live.active ? Color.red : Color.secondary).frame(width: 7, height: 7)
+                Text(statusTitle).font(.caption.bold()).foregroundStyle(.secondary).lineLimit(1)
+                if let action {
+                    Label(action.text, systemImage: action.role == .action ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .font(.caption2.bold()).lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .foregroundStyle(action.role == .action ? Color.green : Color.orange)
+                        .background((action.role == .action ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                }
+            }
+            if let e = live.error { Text(e).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+            else {
+                if let worker { Text("“\(worker.trimmingCharacters(in: .whitespaces))”").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                if let reply { Text(reply.trimmingCharacters(in: .whitespaces)).font(.subheadline.weight(.semibold)).lineLimit(1) }
+                if worker == nil && reply == nil && live.active { Text("Say something…").font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { expanded.toggle() }
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "Hides the conversation" : "Shows the whole conversation")
+    }
+
+    var pttSummary: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(listener.listening ? "Listening on this phone" : "Ask Dock").font(.caption.bold()).foregroundStyle(.secondary)
+                if let s = dock.voiceSource { SourceBadge(source: s).scaleEffect(0.85) }
+                Spacer(minLength: 0)
+                if !listener.listening {
+                    Button { dock.voiceHeard = nil; dock.voiceAnswer = nil; listener.error = nil; live.error = nil } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 28)
+                    }.accessibilityLabel("Close")
+                }
+            }
+            if let e = live.error ?? listener.error { Text(e).font(.caption).foregroundStyle(.orange).lineLimit(2) }
+            let heard = listener.listening ? listener.transcript : (dock.voiceHeard ?? "")
+            if !heard.isEmpty { Text("“\(heard)”").font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            if dock.voiceBusy { HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Thinking…").font(.caption) } }
+            else if let a = dock.voiceAnswer, !listener.listening { Text(a).font(.subheadline.weight(.semibold)).lineLimit(2) }
+        }
     }
 
     func tap() {
@@ -1076,7 +1164,7 @@ struct VoiceBar: View {
         let on = liveOn || listener.listening
         return ZStack {
             if live.active {
-                Circle().stroke(Color.red.opacity(0.5), lineWidth: 3).frame(width: 60, height: 60)
+                Circle().stroke(Color.red.opacity(0.5), lineWidth: 3).frame(width: 54, height: 54)
                     .phaseAnimator([false, true]) { v, up in v.scaleEffect(up ? 1.35 : 1).opacity(up ? 0 : 1) }
                         animation: { _ in .easeOut(duration: 1.1) }
             }
@@ -1088,7 +1176,7 @@ struct VoiceBar: View {
                     .symbolEffect(.variableColor.iterative, isActive: live.speaking || listener.listening)
             }
         }
-        .frame(width: 64, height: 64)
+        .frame(width: 58, height: 58)
         .background(on ? Color.red : Color.white.opacity(0.14), in: Circle())
     }
 
@@ -1098,11 +1186,9 @@ struct VoiceBar: View {
                 Text("TALK TO DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
                 if liveOn { SourceBadge(source: .cloud) }
                 Spacer()
-                if !liveOn {
-                    Button { live.clear() } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
-                    }.accessibilityLabel("Close transcript")
-                }
+                Button { expanded = false; if !liveOn { live.clear() } } label: {
+                    Image(systemName: liveOn ? "chevron.down.circle.fill" : "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
+                }.accessibilityLabel(liveOn ? "Hide transcript" : "Close transcript")
             }
             if let e = live.error { Text(e).font(.footnote).foregroundStyle(.orange) }
             ScrollViewReader { proxy in
@@ -1111,7 +1197,7 @@ struct VoiceBar: View {
                         ForEach(live.lines) { l in line(l).id(l.id) }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 180)
+                .frame(maxHeight: 150)
                 .onChange(of: live.lines) { if let id = live.lines.last?.id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } } }
             }
             if live.lines.isEmpty && live.active { Text("Say something…").font(.callout).foregroundStyle(.secondary) }
@@ -1216,8 +1302,12 @@ struct ReceiveView: View {
 
     // Step 1
     @ViewBuilder var scanStep: some View {
-        viewer(dock.labelPhoto, hint: "Point at the shipping label", icon: "barcode.viewfinder")
-        captureButtons(title: "Scan label", icon: "camera.viewfinder")
+        if let photo = dock.labelPhoto {
+            photoStrip(photo, retake: "Rescan", icon: "camera.viewfinder")
+        } else {
+            viewer(nil, hint: "Point at the shipping label", icon: "barcode.viewfinder")
+            captureButtons(title: "Scan label", icon: "camera.viewfinder")
+        }
         errorText
         if let l = dock.label { customerCard(l) }
     }
@@ -1225,13 +1315,17 @@ struct ReceiveView: View {
     // Step 2
     @ViewBuilder var inspectStep: some View {
         if let l = dock.label { customerSummary(l) }
-        viewer(dock.packagePhoto, hint: "Show the whole parcel", icon: "shippingbox")
-        captureButtons(title: dock.inspection == nil ? "Photograph parcel" : "Retake parcel", icon: "camera")
+        if let photo = dock.packagePhoto {
+            photoStrip(photo, retake: "Retake", icon: "camera")
+        } else {
+            viewer(nil, hint: "Show the whole parcel", icon: "shippingbox")
+            captureButtons(title: "Photograph parcel", icon: "camera")
+        }
         errorText
+        // Lead with the result: condition, where it goes, then the next action; customs and labels below.
         if let p = dock.inspection {
             packageCard(p)
-            customsCard(p.inspection)
-            labelsCard
+            if let loc = dock.location { goesTo(loc) }
         }
         if dock.inspection != nil || dock.inspectFailed {
             Button { dock.goPutAway() } label: {
@@ -1239,6 +1333,10 @@ struct ReceiveView: View {
             }
             .buttonStyle(BigButton())
             .disabled(!dock.canPutAway)
+        }
+        if let p = dock.inspection {
+            customsCard(p.inspection)
+            labelsCard
         }
     }
 
@@ -1312,6 +1410,51 @@ struct ReceiveView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
         .accessibilityElement(children: .combine)
+    }
+
+    /// Taken photo as a small thumbnail with the busy state and retake / sample next to it.
+    func photoStrip(_ photo: UIImage, retake: String, icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(uiImage: photo).resizable().scaledToFill()
+                .frame(width: 128, height: 96).clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.1)))
+                .accessibilityLabel("Photo taken")
+            VStack(alignment: .leading, spacing: 8) {
+                if let b = dock.busy {
+                    HStack(spacing: 6) { ProgressView(); Text(b).font(.subheadline.weight(.medium)).lineLimit(2) }
+                }
+                HStack(spacing: 8) {
+                    Button { showCamera = true } label: { Label(retake, systemImage: icon).frame(minHeight: 44) }
+                        .buttonStyle(.bordered).tint(Color(hex: 0x5aa9ff))
+                    Button { loadSample() } label: { Label("Sample", systemImage: "photo.on.rectangle").frame(minHeight: 44) }
+                        .buttonStyle(.bordered).tint(.secondary)
+                }
+                .font(.subheadline.weight(.semibold))
+                .disabled(dock.busy != nil)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// Where the parcel will go, right under the inspection result.
+    func goesTo(_ loc: Warehouse.Decision) -> some View {
+        Button { dock.goPutAway() } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GOES TO").font(.caption2.bold()).tracking(1)
+                    Text(loc.code).font(.system(size: 40, weight: .heavy, design: .monospaced)).minimumScaleFactor(0.5).lineLimit(1)
+                    Text(loc.zone.name).font(.subheadline.weight(.semibold))
+                }
+                Spacer()
+                Image(systemName: loc.zone.symbol).font(.title)
+            }
+            .foregroundStyle(.black)
+            .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(loc.zone.color, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .disabled(!dock.canPutAway)
+        .accessibilityLabel("Goes to \(loc.code.map(String.init).joined(separator: " ")), \(loc.zone.name)")
     }
 
     func captureButtons(title: String, icon: String) -> some View {
@@ -1517,8 +1660,10 @@ struct WarehouseMap: View {
     let occupancy: [String: Int]
     var target: String? = nil
     var targetZone: Zone? = nil
-    /// Several pulsing cells at once (the pick path on the Ship tab).
+    /// Several pulsing cells at once (the pick path, a "show me" answer).
     var targets: Set<String> = []
+    /// Tap on a cell ("A-03", "FL-07").
+    var onTapCell: ((String) -> Void)? = nil
     var L = Warehouse.layout
     private var pulsing: Bool { target != nil || !targets.isEmpty }
 
@@ -1532,50 +1677,45 @@ struct WarehouseMap: View {
             Canvas { ctx, size in draw(ctx, size: size, pulse: pulse) }
         }
         .aspectRatio(Self.unitsWide / Self.unitsHigh, contentMode: .fit)
+        .overlay {
+            if let onTapCell {
+                GeometryReader { geo in
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture(coordinateSpace: .local) { p in
+                            if let key = Self.hit(p, size: geo.size, L) { onTapCell(key) }
+                        }
+                }
+            }
+        }
         .accessibilityElement()
-        .accessibilityLabel(target.map { "Warehouse map, target \($0)" } ?? "Warehouse map")
+        .accessibilityLabel(pulsing ? "Warehouse map, highlighted: " + ([target].compactMap { $0 } + targets.sorted()).joined(separator: ", ") : "Warehouse map")
     }
 
-    private func draw(_ ctx: GraphicsContext, size: CGSize, pulse: Double) {
-        let u = size.width / Self.unitsWide
+    /// One walk over the layout, used for drawing and for hit-testing taps.
+    struct Cell { let key: String; let zone: Zone; let capacity: Int; let rect: CGRect }
+    struct Caption { let text: String; let at: CGPoint; let size: CGFloat; let color: Color; let leading: Bool; let mono: Bool }
+
+    static func layout(_ size: CGSize, _ L: Warehouse.Layout) -> (cells: [Cell], captions: [Caption]) {
+        let u = size.width / unitsWide
         let gap = u * 0.12
         var y: CGFloat = 0
-
+        var cells: [Cell] = [], caps: [Caption] = []
         func header(_ s: String, x: CGFloat, color: Color) {
-            ctx.draw(Text(s).font(.system(size: max(8, u * 0.42), weight: .bold)).foregroundStyle(color), at: CGPoint(x: x, y: y + u * 0.35), anchor: .leading)
+            caps.append(Caption(text: s, at: CGPoint(x: x, y: y + u * 0.35), size: max(8, u * 0.42), color: color, leading: true, mono: false))
         }
-        func cell(_ r: CGRect, key: String, zone: Zone, capacity: Int) {
-            let n = occupancy[key] ?? 0
-            let path = Path(roundedRect: r, cornerRadius: u * 0.14)
-            if n > 0 {
-                let f = min(1, Double(n) / Double(capacity))
-                ctx.fill(path, with: .color(zone.color.opacity(0.35 + 0.6 * f)))
-            } else {
-                ctx.fill(path, with: .color(.white.opacity(0.07)))
-            }
-            if key == target || targets.contains(key) {
-                let grow = u * 0.12 * pulse
-                let rr = Path(roundedRect: r.insetBy(dx: -grow, dy: -grow), cornerRadius: u * 0.18)
-                ctx.fill(rr, with: .color((targetZone ?? zone).color.opacity(0.55 + 0.45 * pulse)))
-                ctx.stroke(rr, with: .color(.white), lineWidth: max(1.5, u * 0.1))
-            }
-        }
-
         // Shelf
         header("CUSTOMER SHELF", x: u, color: Zone.shelf.color)
         y += u * 0.8
         let rowH = u * 0.68
         for a in L.aisles {
-            ctx.draw(Text(a).font(.system(size: max(8, u * 0.45), weight: .bold, design: .monospaced)).foregroundStyle(.secondary),
-                     at: CGPoint(x: u * 0.45, y: y + rowH / 2))
+            caps.append(Caption(text: a, at: CGPoint(x: u * 0.45, y: y + rowH / 2), size: max(8, u * 0.45), color: .secondary, leading: false, mono: true))
             for b in 1...L.bays {
-                let r = CGRect(x: u * CGFloat(b), y: y, width: u - gap, height: rowH)
-                cell(r, key: "\(a)-\(Warehouse.pad(b))", zone: .shelf, capacity: L.levels * L.perBin)
+                cells.append(Cell(key: "\(a)-\(Warehouse.pad(b))", zone: .shelf, capacity: L.levels * L.perBin,
+                                  rect: CGRect(x: u * CGFloat(b), y: y, width: u - gap, height: rowH)))
             }
             y += rowH + gap
         }
         y += u * 0.3
-
         // Floor
         header("LARGE BOX FLOOR", x: u, color: Zone.floor.color)
         y += u * 0.8
@@ -1583,19 +1723,17 @@ struct WarehouseMap: View {
         let floorRows = Int((Double(L.floorSpots) / Double(perRow)).rounded(.up))
         for row in 0..<floorRows {
             if row == 0 {
-                ctx.draw(Text("FL").font(.system(size: max(7, u * 0.36), weight: .bold, design: .monospaced)).foregroundStyle(.secondary),
-                         at: CGPoint(x: u * 0.45, y: y + (u - gap) / 2))
+                caps.append(Caption(text: "FL", at: CGPoint(x: u * 0.45, y: y + (u - gap) / 2), size: max(7, u * 0.36), color: .secondary, leading: false, mono: true))
             }
             for i in 0..<perRow {
                 let n = row * perRow + i + 1
                 guard n <= L.floorSpots else { break }
-                let r = CGRect(x: u * CGFloat(i + 1), y: y, width: u - gap, height: u - gap)
-                cell(r, key: "FL-\(Warehouse.pad(n))", zone: .floor, capacity: 1)
+                cells.append(Cell(key: "FL-\(Warehouse.pad(n))", zone: .floor, capacity: 1,
+                                  rect: CGRect(x: u * CGFloat(i + 1), y: y, width: u - gap, height: u - gap)))
             }
             y += u
         }
         y += u * 0.3
-
         // DG · cage · hold
         let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, "DANGEROUS"), (.cage, "DC", L.cageSpots, "DAMAGE CAGE"), (.hold, "HD", L.holdSpots, "HOLD")]
         let blockW = u * 4
@@ -1608,10 +1746,190 @@ struct WarehouseMap: View {
             let pitch = (blockW - u * 0.4) / CGFloat(cols)
             for n in 1...b.2 {
                 let col = (n - 1) % cols, row = (n - 1) / cols
-                let r = CGRect(x: x0 + pitch * CGFloat(col), y: top + u * 0.8 + u * CGFloat(row), width: pitch - gap, height: u - gap)
-                cell(r, key: "\(b.1)-\(Warehouse.pad(n))", zone: b.0, capacity: 1)
+                cells.append(Cell(key: "\(b.1)-\(Warehouse.pad(n))", zone: b.0, capacity: 1,
+                                  rect: CGRect(x: x0 + pitch * CGFloat(col), y: top + u * 0.8 + u * CGFloat(row), width: pitch - gap, height: u - gap)))
             }
         }
+        return (cells, caps)
+    }
+
+    static func hit(_ p: CGPoint, size: CGSize, _ L: Warehouse.Layout) -> String? {
+        let cells = layout(size, L).cells
+        let slop = size.width / unitsWide * 0.1
+        return cells.first { $0.rect.insetBy(dx: -slop, dy: -slop).contains(p) }?.key
+    }
+
+    private func draw(_ ctx: GraphicsContext, size: CGSize, pulse: Double) {
+        let u = size.width / Self.unitsWide
+        let (cells, caps) = Self.layout(size, L)
+        for c in caps {
+            let t = Text(c.text).font(.system(size: c.size, weight: .bold, design: c.mono ? .monospaced : .default)).foregroundStyle(c.color)
+            ctx.draw(t, at: c.at, anchor: c.leading ? .leading : .center)
+        }
+        for c in cells {
+            let n = occupancy[c.key] ?? 0
+            let path = Path(roundedRect: c.rect, cornerRadius: u * 0.14)
+            if n > 0 {
+                let f = min(1, Double(n) / Double(c.capacity))
+                ctx.fill(path, with: .color(c.zone.color.opacity(0.35 + 0.6 * f)))
+            } else {
+                ctx.fill(path, with: .color(.white.opacity(0.07)))
+            }
+            if c.key == target || targets.contains(c.key) {
+                let grow = u * 0.12 * pulse
+                let rr = Path(roundedRect: c.rect.insetBy(dx: -grow, dy: -grow), cornerRadius: u * 0.18)
+                ctx.fill(rr, with: .color((targetZone ?? c.zone).color.opacity(0.55 + 0.45 * pulse)))
+                ctx.stroke(rr, with: .color(.white), lineWidth: max(1.5, u * 0.1))
+            }
+        }
+    }
+}
+
+/// "Show me …": the map is the answer. Full sheet with the banner, the pulsing cells and the parcels behind them.
+struct MapSheet: View {
+    let dock: Dock
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        let f = dock.mapFocus
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let f {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "scope").foregroundStyle(Color(hex: 0x5aa9ff)).font(.title3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.title).font(.headline)
+                                Text(f.codes.joined(separator: " · ")).font(.subheadline.monospaced()).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    WarehouseMap(occupancy: dock.inventory.perCell, targets: f?.cells ?? [], onTapCell: { dock.openCell($0) })
+                    MapLegend(inventory: dock.inventory)
+                    ForEach(f?.rids ?? [], id: \.self) { rid in
+                        if let s = dock.inventory.items[rid] {
+                            let z = Zone(rawValue: s.zone) ?? .shelf
+                            Button { dock.openParcel(rid) } label: {
+                                HStack(spacing: 12) {
+                                    Text(s.code).font(.headline.monospaced()).padding(.horizontal, 10).padding(.vertical, 6)
+                                        .foregroundStyle(.black).background(z.color, in: RoundedRectangle(cornerRadius: 8))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(s.suite).font(.subheadline.monospaced().bold())
+                                        Text(s.goods ?? rid).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    ParcelThumb(rid: rid, width: 56, height: 42, placeholder: false)
+                                    Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                                }.frame(minHeight: 52).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }.padding()
+            }
+            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
+            .navigationTitle("Map")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() }.font(.headline) } }
+            .sheet(item: Bindable(dock).detail) { d in ParcelDetail(rid: d.id, dock: dock) }
+        }
+        .presentationDetents([.large])
+    }
+}
+
+/// Everything about one received parcel. Never the customer's name.
+struct ParcelDetail: View {
+    let rid: String
+    let dock: Dock
+    @State private var info: ReceiptInfo?
+    @State private var loading = true
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let s = dock.inventory.items[rid]
+        let i = info
+        let zone = Zone(rawValue: i?.zone ?? s?.zone ?? "")
+        let code = i?.code ?? s?.code ?? ""
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ParcelThumb(rid: rid, width: nil, height: nil, placeholder: true)
+                    if !code.isEmpty {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(code).font(.system(size: 44, weight: .heavy, design: .monospaced)).minimumScaleFactor(0.5).lineLimit(1)
+                                Text(zone?.name ?? "").font(.subheadline.weight(.semibold))
+                            }
+                            Spacer()
+                            if let zone { Image(systemName: zone.symbol).font(.title) }
+                        }
+                        .foregroundStyle(.black).padding(16)
+                        .background(zone?.color ?? .gray, in: RoundedRectangle(cornerRadius: 16))
+                        .accessibilityElement(children: .combine)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let d = Self.date(i?.at ?? s?.at) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("Received").foregroundStyle(.secondary).frame(width: 84, alignment: .leading)
+                                VStack(alignment: .leading) {
+                                    Text(d.formatted(date: .abbreviated, time: .shortened)).font(.callout.monospaced())
+                                    Text(d, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.font(.callout)
+                        }
+                        Row(key: "Suite", value: i?.suite ?? s?.suite ?? "")
+                        Row(key: "Weight", value: (i?.weightLb ?? s?.weightLb).map { String(format: "%.1f lb", $0) } ?? "")
+                        Row(key: "Carrier", value: i?.carrier ?? "")
+                        Row(key: "Tracking", value: i?.tracking ?? "")
+                        Row(key: "Condition", value: (i?.condition ?? s?.condition ?? "").replacingOccurrences(of: "_", with: " "))
+                        if let n = i?.damageNotes, !n.isEmpty { Row(key: "Damage", value: n) }
+                        Row(key: "Goods", value: i?.customs ?? s?.goods ?? "")
+                        if let c = i?.contents, !c.isEmpty, c != i?.customs { Row(key: "Contents", value: c) }
+                        if let q = i?.quantity, q > 0 { Row(key: "Qty", value: "\(q)") }
+                        if let z = i?.sizeClass, !z.isEmpty { Row(key: "Size", value: z) }
+                        Row(key: "HS-6", value: i?.hs6 ?? "")
+                        Row(key: "HTS-10", value: i?.hts10 ?? "")
+                        Row(key: "To", value: [i?.destination ?? s?.destination, i?.verdict ?? s?.destinationVerdict].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                        if let l = i?.lithium, !l.isEmpty, l != "none" { Row(key: "Lithium", value: l.replacingOccurrences(of: "_", with: " ")) }
+                        Row(key: "Status", value: i?.status ?? s?.status ?? "")
+                        Row(key: "Receipt", value: rid)
+                    }.card()
+                    if let labels = i?.labels, !labels.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            CardHeader(title: "LABELS / MARKS")
+                            FlowChips(items: labels.map { ($0, $0 == "CONTENTS" ? Color.gray : Color.orange) })
+                        }.card()
+                    }
+                    if loading && Cloud.enabled { HStack { ProgressView(); Text("Loading receipt…").font(.footnote).foregroundStyle(.secondary) } }
+                }.padding()
+            }
+            .navigationTitle(rid)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() }.font(.headline) } }
+        }
+        .task(id: rid) {
+            loading = true
+            info = await ReceiptInfo.fetch(rid) ?? ReceiptInfo.local(rid, dock: dock)
+            loading = false
+        }
+    }
+
+    static func date(_ iso: String?) -> Date? {
+        guard let iso else { return nil }
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+    }
+}
+
+extension ReceiptInfo {
+    /// Without Firebase: what this phone knows from its own log and inventory.
+    @MainActor static func local(_ rid: String, dock: Dock) -> ReceiptInfo? {
+        let s = dock.inventory.items[rid]
+        let r = dock.received.all.first { $0.id == rid }
+        guard s != nil || r != nil else { return nil }
+        return ReceiptInfo(rid: rid, suite: s?.suite ?? r?.suite ?? "", carrier: r?.carrier ?? "", tracking: r.map { "…" + $0.trackingTail } ?? "",
+                           weightLb: s?.weightLb, condition: s?.condition ?? r?.condition ?? "", damageNotes: "", contents: "", customs: s?.goods ?? "",
+                           quantity: 0, sizeClass: "", lithium: "", hs6: "", hts10: "", destination: s?.destination ?? "",
+                           verdict: s?.destinationVerdict ?? "", labels: [], zone: s?.zone ?? r?.zone ?? "", code: s?.code ?? r?.code ?? "",
+                           status: s?.status ?? "", at: s?.at ?? r.map { ISO8601DateFormatter().string(from: $0.at) })
     }
 }
 
@@ -1637,25 +1955,25 @@ struct MapLegend: View {
 
 struct ShipView: View {
     let dock: Dock
-    @State private var zoomRid: String?
     var body: some View {
         let all = dock.shipments
         NavigationStack {
+            ScrollViewReader { proxy in
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: 12) {
                     if let x = all.first {
                         let stops = x.stops
-                        header(x, ready: all.count)
+                        // The map is the answer: compact header, then the pulsing pick path, then the list.
+                        header(x, ready: all.count).id("shipTop")
+                        WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }), onTapCell: { dock.openCell($0) })
+                            .padding(10)
+                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
                         if x.held > 0 {
                             Label("\(x.held) more parcel\(x.held > 1 ? "s" : "") for \(x.suite) wait in the cage or on hold: not in this shipment.",
                                   systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(.orange).card()
                         }
                         pickList(stops)
-                        VStack(alignment: .leading, spacing: 10) {
-                            CardHeader(title: "PICK PATH", trailing: dock.inventory.live ? "LIVE" : "ON THIS PHONE")
-                            WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }))
-                        }.card()
                         if all.count > 1 { queue(Array(all.dropFirst().prefix(7))) }
                         Button { dock.markShipmentPicked() } label: { Label("Picked · ready to pack", systemImage: "checkmark.circle.fill") }
                             .buttonStyle(BigButton(color: .green))
@@ -1666,6 +1984,8 @@ struct ShipView: View {
                     }
                 }.padding()
             }
+            .onChange(of: dock.shipFocus) { withAnimation { proxy.scrollTo("shipTop", anchor: .top) } }
+            }
             .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Ship")
             .navigationBarTitleDisplayMode(.inline)
@@ -1675,19 +1995,19 @@ struct ShipView: View {
         }
     }
 
+    /// Compact: suite · → country · n parcels; the map sits right under it.
     func header(_ x: Shipping.Shipment, ready: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            CardHeader(title: "NEXT SHIPMENT", trailing: "\(ready) customer\(ready == 1 ? "" : "s") ready")
-            Text(x.name.isEmpty ? "—" : x.name).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
-            HStack {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(x.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
+                Text("→ \((Locale.current.localizedString(forRegionCode: x.country) ?? x.country).uppercased())").font(.headline).lineLimit(1).minimumScaleFactor(0.7)
                 Spacer()
-                Text("→ \((Locale.current.localizedString(forRegionCode: x.country) ?? x.country).uppercased())").font(.headline)
+                Text("\(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")").font(.headline.monospacedDigit())
             }
-            Text("\(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s") · \(Int(x.lb.rounded())) lb · oldest waiting \(Self.days(x.oldest)) day\(Self.days(x.oldest) == 1 ? "" : "s")")
-                .font(.subheadline).foregroundStyle(.secondary)
+            Text("NEXT SHIPMENT · \(Int(x.lb.rounded())) lb · oldest waiting \(Self.days(x.oldest)) day\(Self.days(x.oldest) == 1 ? "" : "s") · \(ready) customer\(ready == 1 ? "" : "s") ready")
+                .font(.caption.bold()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
         }
-        .card()
+        .padding(.horizontal, 4)
         .accessibilityElement(children: .combine)
     }
 
@@ -1721,17 +2041,13 @@ struct ShipView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(st.parcels) { p in
-                            ParcelThumb(rid: p.rid, width: 96, height: 72)
-                                .onTapGesture { withAnimation(.snappy) { zoomRid = zoomRid == p.rid ? nil : p.rid } }
+                            Button { dock.openParcel(p.rid) } label: { ParcelThumb(rid: p.rid, width: 96, height: 72, alwaysTile: true) }
+                                .buttonStyle(.plain)
+                                .accessibilityHint("Shows the parcel details")
                         }
                     }.padding(.leading, 44)
                 }
                 .opacity(done ? 0.55 : 1)
-                if let z = zoomRid, st.parcels.contains(where: { $0.rid == z }) {
-                    ParcelThumb(rid: z, width: nil, height: nil)
-                        .onTapGesture { withAnimation(.snappy) { zoomRid = nil } }
-                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                }
             }
         }.card()
     }
@@ -1767,6 +2083,8 @@ struct ParcelThumb: View {
     let width: CGFloat?       // nil = full width (enlarged)
     let height: CGFloat?
     var placeholder = true
+    /// Keep a tappable tile (info icon) even when there is no photo.
+    var alwaysTile = false
     let photos = Photos.shared
 
     var body: some View {
@@ -1785,6 +2103,11 @@ struct ParcelThumb: View {
                     .accessibilityElement()
                     .accessibilityLabel(e.demo ? (e.credit ?? "Demo photo") : "Photo of parcel \(rid)")
                     .accessibilityAddTraits(.isButton)
+            } else if alwaysTile && (!Cloud.enabled || photos.missing.contains(rid)) {
+                RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06))
+                    .frame(width: width ?? 96, height: height ?? 72)
+                    .overlay(Image(systemName: "info.circle").font(.title3).foregroundStyle(.secondary))
+                    .accessibilityLabel("Parcel \(rid)")
             } else if placeholder && Cloud.enabled && !photos.missing.contains(rid) {
                 RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06))
                     .frame(width: width ?? 96, height: height ?? 72)
@@ -1818,7 +2141,7 @@ struct WarehouseView: View {
                         }
                         .accessibilityElement(children: .combine)
                     }
-                    WarehouseMap(occupancy: dock.inventory.perCell, targets: dock.mapFocus?.cells ?? [])
+                    WarehouseMap(occupancy: dock.inventory.perCell, targets: dock.mapFocus?.cells ?? [], onTapCell: { dock.openCell($0) })
                         .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 8, trailing: 12))
                     MapLegend(inventory: dock.inventory)
                 } header: {
@@ -1835,7 +2158,7 @@ struct WarehouseView: View {
                         Section {
                             ForEach(rows, id: \.key) { e in
                                 let id = e.key, s = e.value
-                                HStack(spacing: 12) {
+                                Button { dock.openParcel(id) } label: { HStack(spacing: 12) {
                                     Text(s.code).font(.body.monospaced().bold()).foregroundStyle(z.color).frame(width: 92, alignment: .leading)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(s.suite).font(.body.monospaced())
@@ -1846,7 +2169,9 @@ struct WarehouseView: View {
                                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("Damaged")
                                     }
                                     ParcelThumb(rid: id, width: 56, height: 42, placeholder: false)
-                                }.frame(minHeight: 44)
+                                }.frame(minHeight: 44).contentShape(Rectangle()) }
+                                .buttonStyle(.plain)
+                                .accessibilityHint("Shows the parcel details")
                             }
                         } header: {
                             Label("\(z.name) · \(rows.count)", systemImage: z.symbol).foregroundStyle(z.color)
@@ -1891,7 +2216,7 @@ struct TodayView: View {
                     }
                     ForEach(dock.received.today) { r in
                         let z = Zone(rawValue: r.zone) ?? .shelf
-                        HStack(spacing: 12) {
+                        Button { dock.openParcel(r.id) } label: { HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(r.id).font(.body.monospaced().bold())
                                 Text("\(r.suite) · \(r.carrier) …\(r.trackingTail)").font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -1904,7 +2229,7 @@ struct TodayView: View {
                             Spacer()
                             Text(r.code).font(.callout.monospaced().bold()).padding(.horizontal, 10).padding(.vertical, 6)
                                 .foregroundStyle(.black).background(z.color, in: RoundedRectangle(cornerRadius: 8))
-                        }.frame(minHeight: 52).accessibilityElement(children: .combine)
+                        }.frame(minHeight: 52).contentShape(Rectangle()) }.buttonStyle(.plain).accessibilityElement(children: .combine)
                     }
                 }
             }
