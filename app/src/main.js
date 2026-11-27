@@ -5,7 +5,7 @@ import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js'
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
-import { readyShipments, pickStops } from './shipping.js';
+import { readyShipments, pickStops, pickOrder } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
 import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
 
@@ -287,8 +287,9 @@ function drawMap(svg, targetCode, { onCell, targets } = {}) {
 
 function renderWarehouse() {
   const byZone = Object.fromEntries(Object.keys(ZONES).map(z => [z, inStock.filter(r => r.location?.zone === z)]));
+  $('mapBanner').hidden = !mapFocus; if (mapFocus) $('mapBanner').textContent = mapFocus.label;
   $('legend').innerHTML = Object.entries(ZONES).map(([z, v]) => `<span><i style="background:${v.color}"></i>${v.name} · ${byZone[z].length}</span>`).join('');
-  drawMap($('bigMap'), null, { onCell: key => {
+  drawMap($('bigMap'), null, { targets: mapFocus?.codes, onCell: key => {
     const here = inStock.filter(r => r.location?.code === key || r.location?.code?.startsWith(key + '-'));
     $('cellInfo').hidden = false;
     $('cellInfo').innerHTML = `<header><h2>${esc(key)}</h2><span class="muted small">${here.length} parcel${here.length === 1 ? '' : 's'}</span></header>` + (here.length ? `<ul class="list">${here.map(row).join('')}</ul>` : '<p class="muted">Empty</p>');
@@ -363,6 +364,7 @@ async function handleUtterance(heard) {
     next: () => nextParcel(), repeat: () => repeat(), print: () => printReceiving(), print_contents: () => printContents(),
     damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
     next_shipment: () => { document.querySelector('.tabs button[data-tab="ship"]').click(); }, picked: () => markPicked(),
+    show_map: () => showOnMap(heard),
   }[cmd];
   if (act) { $('answer').textContent = '✓ ' + cmd.replace('_', ' '); act(); setTimeout(() => $('voicePanel').hidden = true, 1500); return; }
   $('answer').innerHTML = '<span class="spin"></span>Thinking…';
@@ -513,3 +515,39 @@ async function markPicked() {
 }
 
 function setShipPrimary() { $('primary').textContent = shipments.length ? 'Picked · ready to pack' : 'No shipments ready'; $('primary').disabled = !shipments.length; }
+
+// ---------- show on map ----------
+let mapFocus = null;
+/** Resolve a spoken/typed request to map locations: next shipment, a suite or customer, a code, a zone, or goods. */
+function resolveMap(text) {
+  const q = String(text || '').toLowerCase().replace(/^(please )?(show|find|highlight)( me)?|on (the )?map|^where (do i|should i|to) pick( from)?|^where (is|are)|the |\?/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!q || /^(it|them|where|pick|picks|pick list|the pick|next shipment|shipment|what to pick|where to pick)( from)?$/.test(q) || /\b(pick|shipment)\b/.test(q)) {
+    const s0 = shipments[0]; if (!s0) return { kind: 'none', label: 'No shipments ready', codes: [] };
+    const stops = pickStops(s0.parcels); return { kind: 'ship', label: `Pick for ${s0.suite}: ${stops.map(x => x.code).join(' → ')}`, codes: stops.map(x => x.code) };
+  }
+  const norm = x => String(x || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const st = q.match(/\b[a-z]{2,4}[- ]?\d{4,6}\b|\b\d{4,6}\b/); const nq = st ? norm(st[0]) : '';
+  const code = q.toUpperCase().match(/\b(FL|DG|DC|HD)[ -]?(\d{1,2})\b|\b([A-F])[ -]?(\d{1,2})(?:[ -]?(\d))?\b/);
+  const zones = { cage: 'cage', damage: 'cage', hold: 'hold', 'dangerous': 'dg', dg: 'dg', floor: 'floor', large: 'floor', shelf: 'shelf', shelves: 'shelf' };
+  let hits = [], label = '';
+  const suiteHit = inStock.filter(r => nq.length >= 4 && /\d/.test(nq) && norm(r.suite).includes(nq));
+  const nameSuites = new Set(customers.filter(c => q.length >= 3 && q.split(' ').some(w => w.length >= 3 && c.name.toLowerCase().includes(w))).map(c => c.suite));
+  const zw = Object.keys(zones).find(w => new RegExp(`\\b${w}\\b`).test(q));
+  if (suiteHit.length) { hits = suiteHit; label = `${suiteHit[0].suite}`; }
+  else if (code) { const c = code[1] ? `${code[1]}-${code[2].padStart(2, '0')}` : `${code[3]}-${code[4].padStart(2, '0')}${code[5] ? '-' + code[5] : ''}`; hits = inStock.filter(r => r.location?.code?.startsWith(c)); label = c; if (!hits.length) return { kind: 'code', label: `${c}: empty`, codes: [c] }; }
+  else if (zw) { hits = inStock.filter(r => r.location?.zone === zones[zw]); label = ZONES[zones[zw]].name; }
+  else if (nameSuites.size) { hits = inStock.filter(r => nameSuites.has(r.suite)); label = customers.filter(c => nameSuites.has(c.suite)).map(c => c.name).join(', '); }
+  else { const words = q.split(' ').filter(w => w.length >= 4); hits = inStock.filter(r => words.some(w => String(r.customs_description || r.contents || '').toLowerCase().includes(w))); label = `"${q}"`; }
+  const codes = [...new Set(hits.sort(pickOrder).map(r => r.location.code))];
+  return { kind: 'stock', label: codes.length ? `${label}: ${codes.join(' · ')}` : `Nothing found for ${label}`, codes };
+}
+function showOnMap(text) {
+  const r = resolveMap(text);
+  if (r.kind === 'ship') { document.querySelector('.tabs button[data-tab="ship"]').click(); $('answer').textContent = '✓ ' + r.label; return; }
+  mapFocus = r.codes.length ? r : null;
+  document.querySelector('.tabs button[data-tab="warehouse"]').click();
+  $('answer').textContent = r.label;
+  if (r.codes.length) announce(r.codes.flatMap((c, i) => [...(i ? ['then'] : []), ...codeClips(c)]), r.label, { force: true });
+  else announce(['cancel'], r.label, { force: true });
+}
+if (import.meta.env.DEV) Object.assign(window.dockTest, { showOnMap, resolveMap });
