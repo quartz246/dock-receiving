@@ -143,10 +143,11 @@ final class Dock {
 
     /// The worker's own photo: its analysis starts now, and the next voice tool awaits it instead of loading a sample.
     func takeFromCamera(_ img: UIImage) {
-        cameraShot = step
+        cameraShot = step; cameraShotContents = contentsMode
         take(img)
     }
     @ObservationIgnored var cameraShot: Step?
+    @ObservationIgnored var cameraShotContents = false
 
     func take(_ img: UIImage) {
         guard let cg = img.uprightCG() else { return }
@@ -187,7 +188,10 @@ final class Dock {
                 speaker.announce(["suite"] + Speaker.code(read.suite) + [status] + extra,
                                  text: "Suite \(Speaker.spell(read.suite)). " + (why.isEmpty ? "Customer on file." : "Check: " + why.joined(separator: ", ") + "."))
                 if why.isEmpty || !Cloud.enabled || r.source == .cloud { step = .inspect }
-                if step == .inspect { prefetchShift() }
+                // Demo shift: the box photo is taken once this read has finished (busy cleared), like the next shutter press.
+                if step == .inspect, Self.demoPackage == "real" {
+                    Task { try? await Task.sleep(for: .milliseconds(400)); takeShiftBox() }
+                }
             } catch {
                 self.error = error.localizedDescription
                 speaker.announce(["unreadable"], text: "Label unreadable. Try again.")
@@ -215,7 +219,6 @@ final class Dock {
                 FirebaseEvents.shared.add("Gemini \(Cloud.modelName) · Firebase AI Logic · \(contents ? "contents" : "inspect") \(String(format: "%.1f s", Double(r.ms) / 1000))", icon: "cloud.fill")
                 announceInspection()
                 classifyLater(r.inspection)
-                prefetchShift()
             } catch {
                 // On the device only when the cloud failed (offline, quota, error or the 20 s budget), never as a second path.
                 let cloudErr = error.localizedDescription
@@ -482,7 +485,6 @@ final class Dock {
         if contentsCheck { doc["contents_photo"] = true; if let b = boxCheck { doc["box_condition"] = b.inspection.condition } }
         Cloud.saveReceipt(id: rid, doc)
         lastSavedRid = rid; savedGen = parcelGen
-        prefetchShift(nextLabel: true)
         if let photo = packagePhoto { Photos.shared.save(rid: rid, photo: photo, at: at) }
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
                                     goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription },
@@ -882,30 +884,16 @@ final class Dock {
         take(img)
     }
 
-    /// Demo shift: start the next photo's analysis as soon as the previous step is done, exactly as the worker's
-    /// shutter would (the same single cloud request is then awaited by the tool; the badge shows its real model time).
-    /// After a label read: that parcel's box (or contents) photo. After an inspection: its contents photo, if next.
-    /// After put-away: the next label (read on this phone).
-    func prefetchShift(nextLabel: Bool = false) {
-        guard Self.demoPackage == "real", let steps = Shift.steps(), !steps.isEmpty else { return }
-        let country = countryFull
-        var pick: Shift.Step?
-        if !nextLabel && (step == .inspect || step == .putAway) {
-            if shiftCursor < steps.count, steps[shiftCursor].kind != .label { pick = steps[shiftCursor] }
-        } else {
-            for k in 0..<steps.count {
-                let i = (shiftCursor + k) % steps.count
-                if steps[i].kind == .label { pick = steps[i]; break }
-            }
-        }
-        guard let pick else { return }
-        let kind = pick.kind, file = pick.file
-        log.notice("[Dock] prefetch \(kind.rawValue, privacy: .public) \(file, privacy: .public)")
-        Task.detached(priority: .userInitiated) {
-            guard let cg = Shift.image(file)?.uprightCG() else { return }
-            if kind == .label { _ = try? await Engine.readLabelCached(cg) }
-            else { _ = try? Engine.inspectEntry(cg, country: country, contents: kind == .contents) }
-        }
+    /// Demo shift: after the label read, the parcel's box photo is taken right away, exactly like a shutter press:
+    /// it is shown on screen and its one cloud request starts (badge clock ticking); the inspect_box tool then awaits
+    /// that request. Nothing is analysed before its photo is on screen. Contents photos (the box must be opened
+    /// first) and the next label (the done card stays until "next") are taken when the worker asks.
+    func takeShiftBox() {
+        guard Self.demoPackage == "real", step == .inspect, !contentsMode, inspection == nil, busy == nil,
+              let steps = Shift.steps(), shiftCursor < steps.count, steps[shiftCursor].kind == .box else { return }
+        log.notice("[Dock] shift: box photo taken after the label read (\(steps[self.shiftCursor].file, privacy: .public))")
+        useSample()
+        cameraShot = .inspect; cameraShotContents = false
     }
 
     /// Documents/demo/package.jpg, downscaled to at most 1600 px; nil if it is not there.
@@ -960,12 +948,15 @@ final class Dock {
             return ToolResult(response: ["ok": false, "error": notReady], chip: "Inspect: \(notReady)", ok: false)
         }
         // Never re-run a step that is done for this parcel (a misheard "put it away" must not re-inspect).
-        let already = inspection != nil && (!contents || contentsCheck)
-        if already {
-            log.notice("[Dock] \(contents ? "inspect_contents" : "inspect_box", privacy: .public): already done for this parcel, answer reused")
-        } else if cameraShot == .inspect {
-            await work?.value   // the worker's own photo, already being inspected
+        let shot = cameraShot == .inspect && cameraShotContents == contents
+        let already = !shot && inspection != nil && (!contents || contentsCheck)
+        if shot {
+            let t0 = Date()
+            await work?.value   // the photo already taken (shutter, or the shift's box photo): its request is in flight or done
             cameraShot = nil
+            log.notice("[Dock] tool \(contents ? "inspect_contents" : "inspect_box", privacy: .public) awaited the photo taken earlier: card ready \(Engine.ms(since: t0)) ms after the call")
+        } else if already {
+            log.notice("[Dock] \(contents ? "inspect_contents" : "inspect_box", privacy: .public): already done for this parcel, answer reused")
         } else {
             contentsMode = contents
             let t0 = Date()
@@ -1346,7 +1337,7 @@ extension ContentView {
         guard tab != nil || live || noIdle || pkg != nil else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
-        if pkg == "real" { Shift.check(); dock.prefetchShift(nextLabel: true) }
+        if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live {
