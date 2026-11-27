@@ -639,6 +639,7 @@ final class Live {
                 log.notice("[Dock] live connect ok in \(Engine.ms(since: self.t0)) ms model=\(Self.modelName, privacy: .public)")
                 connecting = false; active = true; firstAudio = true; firstMessage = true; lastActivity = Date()
                 // Listen before sending, so nothing the server says is missed.
+                if DemoRecorder.enabled { DemoRecorder.current?.close(); DemoRecorder.current = DemoRecorder() }
                 tasks.append(Task { await self.receive(s) })
                 try startAudio(s)
                 tasks.append(Task { await self.watchSilence() })
@@ -664,6 +665,7 @@ final class Live {
         checkPending?.cancel(); checkPending = nil; routePending = false; sessionActive = false
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }; sessionObservers = []
         mic?.finish(); mic = nil
+        DemoRecorder.current?.close(); DemoRecorder.current = nil
         dropEngine()
         session = nil
         active = false; connecting = false; speaking = false
@@ -758,6 +760,7 @@ final class Live {
         try Self.tapMic(input, to: sendFormat, mic)   // resets the resampler phase
         self.engine = engine; self.player = player
         let st = PCMStream(player: player, format: playFormat, label: "live")
+        st.record = DemoRecorder.enabled
         st.onSpeakingUntil = { Live.speakingUntil = $0 }
         st.onDrained = { [weak self] in Task { @MainActor in self?.speaking = false; self?.lastActivity = Date() } }
         self.stream = st
@@ -991,7 +994,9 @@ final class Live {
             }
             if pk > micPeak { micPeak = pk }
             micBytes += outS.count * 2
-            cont.yield(outS.withUnsafeBufferPointer { Data(buffer: $0) })
+            let chunk = outS.withUnsafeBufferPointer { Data(buffer: $0) }
+            DemoRecorder.current?.mic(chunk)
+            cont.yield(chunk)
         }
     }
 
@@ -1032,9 +1037,9 @@ final class Live {
                         log.notice("[Dock] live msg audio=\(audioBytes)B said=\(c.outputAudioTranscription?.text ?? "", privacy: .public) turnComplete=\(c.isTurnComplete) interrupted=\(c.wasInterrupted)")
                     }
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
-                    defer { if c.isTurnComplete { stream?.endTurn() } }
+                    defer { if c.isTurnComplete { stream?.endTurn(text: turnText); turnText = "" } }
                     if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date(); log.notice("[Dock] live heard: \(t, privacy: .public)") }
-                    if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t) }
+                    if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t); turnText += t }
                     for part in c.modelTurn?.parts ?? [] {
                         if let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio") { play(a.data, mimeType: a.mimeType); lastActivity = Date() }
                     }
@@ -2293,6 +2298,9 @@ final class PCMStream: @unchecked Sendable {
     private var outstanding = 0
     private var turn = 0, chunks = 0, underruns = 0, prebufferMs = 0.0, maxGapMs = 0.0
     private var firstChunk: CFAbsoluteTime = 0
+    private var turnStart: CFAbsoluteTime = 0
+    /// DOCK_DEMO_RECORD: the Live voice goes to Documents/demo/dock_voice.wav exactly as scheduled.
+    var record = false
     /// Echo gate: when the scheduled audio really ends (plus what is still queued).
     var onSpeakingUntil: (@Sendable (CFAbsoluteTime) -> Void)?
     /// Everything scheduled has played.
@@ -2320,11 +2328,13 @@ final class PCMStream: @unchecked Sendable {
     }
 
     /// The model finished its turn: flush whatever is left and log the turn.
-    func endTurn() {
+    func endTurn(text: String = "") {
         q.async { [self] in
             guard chunks > 0 || !pending.isEmpty else { return }
             pump(final: true)
             turn += 1
+            if record, turnStart > 0 { DemoRecorder.current?.turn(start: turnStart, end: scheduledEnd, underruns: underruns, text: text) }
+            turnStart = 0
             log.notice("[Dock] \(self.label, privacy: .public) play turn \(self.turn): chunks=\(self.chunks), prebuffer=\(Int(self.prebufferMs)) ms, underruns=\(self.underruns), max gap=\(Int(self.maxGapMs)) ms")
             started = false; chunks = 0; underruns = 0; prebufferMs = 0; maxGapMs = 0
         }
@@ -2366,8 +2376,11 @@ final class PCMStream: @unchecked Sendable {
         guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
         buf.frameLength = AVAudioFrameCount(n)
         pending.withUnsafeBufferPointer { src in buf.floatChannelData![0].update(from: src.baseAddress!, count: n) }
+        let at = max(scheduledEnd, now)
+        if turnStart == 0 { turnStart = at }
+        if record { DemoRecorder.current?.voice(pending, at: at) }
         pending.removeAll(keepingCapacity: true)
-        scheduledEnd = max(scheduledEnd, now) + Double(n) / rate
+        scheduledEnd = at + Double(n) / rate
         outstanding += 1
         player.scheduleBuffer(buf) { [weak self] in
             guard let self else { return }
@@ -2382,5 +2395,115 @@ final class PCMStream: @unchecked Sendable {
 
     private func report(_ now: CFAbsoluteTime) {
         onSpeakingUntil?(max(scheduledEnd, now) + pendingSeconds)
+    }
+}
+
+// MARK: - Demo recording (DOCK_DEMO_RECORD=1)
+
+/// iOS screen capture cannot record voice-processing output, so Dock records its own voice for the demo video:
+/// Documents/demo/dock_voice.wav (24 kHz mono 16-bit, what the speaker played, on a continuous timeline from the
+/// Live session start), dock_voice.json (session start + turns) and dock_mic.wav (16 kHz mic as sent, after the echo gate).
+/// Flushed every 10 s and on stop, so a crash still leaves usable files. Reachable through devicectl (app data container).
+final class DemoRecorder: @unchecked Sendable {
+    nonisolated(unsafe) static var current: DemoRecorder?
+    static var enabled: Bool { ProcessInfo.processInfo.environment["DOCK_DEMO_RECORD"] == "1" }
+
+    private struct Wav {
+        let handle: FileHandle
+        let rate: Int
+        var bytes = 0
+        init?(_ url: URL, rate: Int) {
+            FileManager.default.createFile(atPath: url.path, contents: Wav.header(rate: rate, bytes: 0))
+            guard let h = try? FileHandle(forWritingTo: url) else { return nil }
+            _ = try? h.seekToEnd()
+            handle = h; self.rate = rate
+        }
+        static func header(rate: Int, bytes: Int) -> Data {
+            var d = Data()
+            func u32(_ v: Int) { var x = UInt32(v).littleEndian; d.append(Data(bytes: &x, count: 4)) }
+            func u16(_ v: Int) { var x = UInt16(v).littleEndian; d.append(Data(bytes: &x, count: 2)) }
+            d.append(Data("RIFF".utf8)); u32(36 + bytes); d.append(Data("WAVEfmt ".utf8))
+            u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16)
+            d.append(Data("data".utf8)); u32(bytes)
+            return d
+        }
+        mutating func write(_ d: Data) { try? handle.write(contentsOf: d); bytes += d.count }
+        func patch() {
+            guard let end = try? handle.offset() else { return }
+            try? handle.seek(toOffset: 0); try? handle.write(contentsOf: Wav.header(rate: rate, bytes: bytes)); try? handle.seek(toOffset: end)
+            try? handle.synchronize()
+        }
+    }
+
+    private let q = DispatchQueue(label: "dock.record")
+    private let start = CFAbsoluteTimeGetCurrent()
+    private let startEpochMs = Date().timeIntervalSince1970 * 1000
+    private let dir: URL
+    private var voiceWav: Wav
+    private var micWav: Wav?
+    private var voiceFrames = 0
+    private var turns: [[String: Any]] = []
+    private var timer: DispatchSourceTimer?
+    private var closed = false
+
+    init?() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        dir = docs.appendingPathComponent("demo", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for f in ["dock_voice.wav", "dock_voice.json", "dock_mic.wav"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
+        guard let v = Wav(dir.appendingPathComponent("dock_voice.wav"), rate: 24_000) else { return nil }
+        voiceWav = v
+        micWav = Wav(dir.appendingPathComponent("dock_mic.wav"), rate: 16_000)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 10, repeating: 10)
+        t.setEventHandler { [weak self] in self?.flushNow() }
+        t.resume()
+        timer = t
+        log.notice("[Dock] demo record → \(self.dir.path, privacy: .public) (start)")
+    }
+
+    /// Played samples at the host time they were scheduled to start; gaps become silence.
+    func voice(_ samples: [Float], at host: CFAbsoluteTime) {
+        q.async { [self] in
+            guard !closed else { return }
+            let target = Int(((host - start) * 24_000).rounded())
+            if target > voiceFrames {
+                let gap = target - voiceFrames
+                voiceWav.write(Data(count: gap * 2)); voiceFrames += gap
+            }
+            var out = [Int16](repeating: 0, count: samples.count)
+            for k in 0..<samples.count { out[k] = Int16(max(-1, min(1, samples[k])) * 32767) }
+            voiceWav.write(out.withUnsafeBufferPointer { Data(buffer: $0) })
+            voiceFrames += samples.count
+        }
+    }
+
+    func mic(_ d: Data) { q.async { [self] in if !closed { micWav?.write(d) } } }
+
+    func turn(start s: CFAbsoluteTime, end e: CFAbsoluteTime, underruns: Int, text: String) {
+        q.async { [self] in
+            turns.append(["start_s": ((s - start) * 1000).rounded() / 1000, "end_s": ((e - start) * 1000).rounded() / 1000,
+                          "text": text.trimmingCharacters(in: .whitespaces), "underruns": underruns])
+        }
+    }
+
+    private func flushNow() {
+        guard !closed else { return }
+        voiceWav.patch(); micWav?.patch()
+        let j: [String: Any] = ["session_start_epoch": Int(startEpochMs), "sample_rate": 24_000, "seconds": Double(voiceFrames) / 24_000, "turns": turns]
+        if let d = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) {
+            try? d.write(to: dir.appendingPathComponent("dock_voice.json"), options: .atomic)
+        }
+    }
+
+    func close() {
+        q.sync {
+            guard !closed else { return }
+            flushNow()
+            closed = true
+            timer?.cancel(); timer = nil
+            try? voiceWav.handle.close(); try? micWav?.handle.close()
+            log.notice("[Dock] demo record → \(self.dir.path, privacy: .public)/dock_voice.wav, \(Int(Double(self.voiceFrames) / 24_000)) s, \(self.turns.count) turns")
+        }
     }
 }
