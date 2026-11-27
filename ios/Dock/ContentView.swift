@@ -290,6 +290,7 @@ final class Dock {
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
         if let n = p?.damageNotes, !n.isEmpty { doc["damage_notes"] = n }
+        if let plan = packPlan { doc["pack_summary"] = plan.summary; doc["box_type"] = plan.boxType; doc["battery_handling"] = plan.battery }
         // Same as the web: `at` = new Date().toISOString(), `day` = its first 10 chars (UTC); the Today list queries `day`.
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
         let at = iso.string(from: Date())
@@ -573,6 +574,30 @@ final class Dock {
         return (cell, cell, nil)
     }
 
+    // MARK: Contents, HS and packing
+
+    var packPlan: Packing.Plan? {
+        guard let i = inspection?.inspection else { return nil }
+        return Packing.plan(i, condition: condition, weightLb: Rules.pounds(label?.read.weight ?? ""), fragileLabel: label?.read.fragile ?? false)
+    }
+    var contentsLine: String {
+        guard let i = inspection?.inspection else { return "" }
+        let g = i.customsDescription.isEmpty ? i.contents : i.customsDescription
+        return i.quantity > 1 ? "\(g) × \(i.quantity)" : g
+    }
+    /// HS-6 as "8517.62", from the HTS pick when the classifier answered, else Gemini's code.
+    var hs6Dotted: String? {
+        let d = String((htsPick?.digits ?? inspection?.inspection.hs6 ?? "").filter(\.isNumber).prefix(6))
+        guard d.count == 6 else { return nil }
+        return String(d.prefix(4)) + "." + String(d.suffix(2))
+    }
+    /// HTS-10 when picked, else HS-6.
+    var hsCode: String? { htsPick?.hts_code ?? hs6Dotted }
+    /// "8517.62.00.90" -> "8 5 1 7 point 6 2 point 0 0 point 9 0" (read digit by digit).
+    static func spokenHS(_ code: String) -> String {
+        "H S " + code.split(separator: ".").map { $0.map(String.init).joined(separator: " ") }.joined(separator: " point ")
+    }
+
     // MARK: Samples (Sample button, voice, Live tools)
 
     /// The label read or inspection in flight, so a voice tool can wait for its result.
@@ -581,12 +606,19 @@ final class Dock {
     @ObservationIgnored private var samplePackage = 0
 
     /// Same as tapping Sample: the bundled label photo in Scan, the bundled parcel photo in Inspect.
+    /// DOCK_DEMO_PACKAGE=pkg1|pkg2|pkg3: the first package photo (the reshoot uses pkg3, a Flipper Zero with a lithium battery).
+    static var demoPackage: String?
+
     func useSample() {
         let label = step == .scan
-        let names = label ? ["L03", "L05"] : ["pkg1", "pkg2"]
-        let n = label ? names[sampleLabel % 2] : names[samplePackage % 2]
+        let packages = ["pkg1", "pkg2", "pkg3"]
+        var n = label ? ["L03", "L05"][sampleLabel % 2] : packages[samplePackage % packages.count]
+        if !label, samplePackage == 0, let d = Self.demoPackage, packages.contains(d) { n = d }
         if label { sampleLabel += 1 } else { samplePackage += 1 }
-        guard let url = Bundle.main.url(forResource: n, withExtension: "jpg"), let img = UIImage(contentsOfFile: url.path) else { return }
+        let img: UIImage?
+        if n == "pkg3" { img = UIImage(data: DemoPhotos.pkg3) }
+        else { img = Bundle.main.url(forResource: n, withExtension: "jpg").flatMap { UIImage(contentsOfFile: $0.path) } }
+        guard let img else { return }
         log.notice("[Dock] sample \(n, privacy: .public)")
         take(img)
     }
@@ -632,8 +664,11 @@ final class Dock {
                                 "labels_to_apply": shipLabels.map(\.title), "checked_in": inspection?.source == .cloud ? "cloud" : "this phone",
                                 "seconds": Double(inspection?.ms ?? 0) / 1000]
         if let h = htsPick { r["hts10"] = h.hts_code }
-        if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why }
-        return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (location.map { " → \($0.code)" } ?? ""))
+        r["contents"] = contentsLine
+        if let hs = hsCode { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
+        if let p = packPlan { r["pack"] = p.summary }
+        if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why; r["goes_to"] = "\(loc.zone.name), \(loc.code)" }
+        return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (hsCode.map { " · HS \($0)" } ?? "") + (location.map { " → \($0.code)" } ?? ""))
     }
 
     /// Live tools that have to wait for real work; everything else is immediate.
@@ -644,7 +679,7 @@ final class Dock {
         case "confirm_put_away":
             if step == .inspect && busy != nil { await waitForWork(20) }   // inspection still running: wait for it
             return runTool(name, args)
-        case "current_parcel":
+        case "current_parcel", "packing_plan":
             if busy != nil { await waitForWork(20) }
             return runTool(name, args)
         default: return runTool(name, args)
@@ -756,6 +791,13 @@ final class Dock {
             }
             return ToolResult(response: ["ok": true, "suite": x.suite, "parcels": x.parcels.count, "status": "shipped"],
                               chip: "Picked \(x.suite) · \(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")")
+        case "packing_plan":
+            guard let p = packPlan else {
+                return ToolResult(response: ["ok": false, "error": "Inspect the box first."], chip: "Packing: inspect the box first", ok: false)
+            }
+            return ToolResult(response: ["ok": true, "summary": p.summary, "box": p.boxName, "void_fill": p.voidFill, "fragile": p.fragile,
+                                         "battery": p.battery, "carrier_notes": p.carrierNotes, "extras": p.extras, "do_not_ship": p.doNotShip],
+                              chip: "Pack: " + p.boxName + (p.battery.isEmpty ? "" : " · lithium"), ok: !p.doNotShip)
         case "show_on_map":
             let r = showOnMap(args["query"] ?? "")
             return ToolResult(response: r.response, chip: r.chip, ok: r.shown > 0)
@@ -803,6 +845,11 @@ final class Dock {
         if t.range(of: "\\bwhere (does|do|should) (this|the|it)( box| parcel| package| one)? go\\b|\\bwhere does it go\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command where does it go"); voiceAnswer = "Where it goes"
             if location != nil { announceLocation() } else { speaker.announce(["show_parcel"], text: "Show me the parcel.") }
+            return
+        }
+        if t.range(of: "\\bhow (should|do|would|can) (i|we) pack\\b|\\bpacking\\b|\\bhow to pack\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command packing"); voiceAnswer = "Packing plan"
+            if let p = packPlan { voiceAnswer = p.summary; speaker.say(p.summary) } else { speaker.announce(["show_parcel"], text: "Show me the parcel.") }
             return
         }
         // Map: "show me …", "where do I pick", "show on the map …", "where is …" (deterministic, before any model).
@@ -935,8 +982,10 @@ extension ContentView {
     static func demoFlags(_ dock: Dock) async {
         let env = ProcessInfo.processInfo.environment
         let tab = env["DOCK_DEMO_TAB"]?.lowercased(), live = env["DOCK_DEMO_LIVE"] == "1", noIdle = env["DOCK_DEMO_NOIDLE"] == "1"
-        guard tab != nil || live || noIdle else { return }
-        log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle)")
+        let pkg = env["DOCK_DEMO_PACKAGE"]?.lowercased()
+        guard tab != nil || live || noIdle || pkg != nil else { return }
+        log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
+        Dock.demoPackage = pkg
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live {
@@ -1325,6 +1374,8 @@ struct ReceiveView: View {
         // Lead with the result: condition, where it goes, then the next action; customs and labels below.
         if let p = dock.inspection {
             packageCard(p)
+            contentsCard(p.inspection)
+            if let plan = dock.packPlan { packCard(plan) }
             if let loc = dock.location { goesTo(loc) }
         }
         if dock.inspection != nil || dock.inspectFailed {
@@ -1409,6 +1460,49 @@ struct ReceiveView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+    }
+
+    /// What is inside and its tariff code, at a glance.
+    func contentsCard(_ i: Inspection) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            CardHeader(title: "CONTENTS")
+            Text(i.customsDescription.isEmpty ? i.contents : i.customsDescription).font(.title3.weight(.semibold))
+            if i.quantity > 0 { Text("Qty \(i.quantity)").font(.subheadline).foregroundStyle(.secondary) }
+            let hs = dock.hs6Dotted.map { "HS \($0)" } ?? "HS —"
+            Text(hs + (dock.htsPick.map { " · HTS \($0.hts_code)" } ?? "")).font(.title3.monospaced().bold()).minimumScaleFactor(0.6).lineLimit(1)
+            if dock.htsPick != nil {
+                Label(dock.htsAgrees ? "CBP rulings classifier agrees with Gemini" : "Classifier and Gemini disagree: check the code",
+                      systemImage: dock.htsAgrees ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption.bold()).foregroundStyle(dock.htsAgrees ? .green : .orange)
+            } else if dock.htsTried {
+                Label("HTS service unreachable: Gemini HS-6", systemImage: "exclamationmark.triangle.fill").font(.caption.bold()).foregroundStyle(.orange)
+            } else if dock.busy != nil {
+                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Looking up HTS…").font(.caption) }
+            }
+        }
+        .card()
+        .accessibilityElement(children: .combine)
+    }
+
+    /// How to pack it for the international leg (Gemini's proposal after the deterministic rules).
+    func packCard(_ p: Packing.Plan) -> some View {
+        var chips: [(String, Color)] = [(p.boxName.uppercased(), Color(hex: 0x5aa9ff))]
+        if p.voidFill { chips.append(("VOID FILL", .gray)) }
+        if p.fragile { chips.append(("FRAGILE", .yellow)) }
+        chips += p.extras.map { ($0.uppercased(), Color.yellow) }
+        return VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "PACK AS")
+            if p.doNotShip {
+                Label(p.summary, systemImage: "xmark.octagon.fill").font(.headline).foregroundStyle(.red)
+            } else {
+                FlowChips(items: chips)
+                Text(p.summary).font(.subheadline.weight(.semibold))
+                if !p.battery.isEmpty { Label(p.battery, systemImage: "bolt.trianglebadge.exclamationmark.fill").font(.subheadline.bold()).foregroundStyle(.red) }
+            }
+            if !p.carrierNotes.isEmpty { Text(p.carrierNotes).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .card()
         .accessibilityElement(children: .combine)
     }
 

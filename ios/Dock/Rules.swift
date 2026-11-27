@@ -350,3 +350,72 @@ enum Shipping {
         return stops
     }
 }
+
+// MARK: - Packing plan: Gemini proposes, these rules override or add (deterministic, same for every worker)
+
+enum Packing {
+    struct Plan: Hashable, Sendable {
+        var boxType: String
+        var voidFill: Bool
+        var fragile: Bool
+        var battery: String          // red line on the card; "" if none
+        var carrierNotes: String
+        var extras: [String]         // "sealed bag", "this side up"
+        var doNotShip: Bool
+        var summary: String
+        var boxName: String { Packing.boxName(boxType) }
+    }
+
+    static func boxName(_ t: String) -> String {
+        switch t {
+        case "single_wall": "Single-wall box"
+        case "double_wall": "Double-wall box"
+        case "crate": "Wooden crate"
+        case "original_box_ok": "Original box"
+        default: "Box"
+        }
+    }
+
+    static let fragileWords = ["glass", "ceramic", "porcelain", "crystal", "mirror", "china", "vase", "wine"]
+
+    static func plan(_ i: Inspection, condition: String, weightLb: Double?, fragileLabel: Bool) -> Plan {
+        var p = Plan(boxType: i.boxType.isEmpty ? "single_wall" : i.boxType, voidFill: i.voidFill, fragile: i.fragileHandling,
+                     battery: i.batteryHandling, carrierNotes: i.carrierNotes, extras: [], doNotShip: false, summary: "")
+        var ruled = false
+        let goods = (i.customsDescription + " " + i.contents).lowercased()
+        let lithium = i.lithium != "none" && !i.lithium.isEmpty || i.handling.contains("lithium_battery")
+        switch i.lithium {
+        case "in_equipment", "with_equipment":
+            p.battery = "UN3481 lithium mark; terminals protected, device switched off"; ruled = true
+        case "battery_only":
+            p.battery = "UN3480 lithium mark; cargo aircraft only; ≤30% state of charge"; ruled = true
+        default:
+            if i.handling.contains("lithium_battery") && p.battery.isEmpty { p.battery = "Lithium battery: check type before labelling"; ruled = true }
+        }
+        if lithium && condition == "major_damage" {
+            p.doNotShip = true; p.battery = "Do not ship: damaged lithium battery. Hold."; ruled = true
+        }
+        if fragileLabel || i.handling.contains("fragile") || p.fragile || fragileWords.contains(where: goods.contains) {
+            if p.boxType != "crate" { p.boxType = "double_wall" }
+            p.voidFill = true; p.fragile = true; ruled = true
+        }
+        if let w = weightLb, w >= 50 {
+            if p.boxType != "crate" { p.boxType = w >= 100 ? "crate" : "double_wall" }
+            ruled = true
+        }
+        if i.handling.contains("liquid") { p.extras += ["sealed bag", "this side up"]; ruled = true }
+
+        if p.doNotShip {
+            p.summary = "Do not ship: damaged lithium battery. Hold."
+        } else if !ruled && !i.packSummary.isEmpty {
+            p.summary = i.packSummary
+        } else {
+            var parts = [p.boxName + (p.voidFill ? " with void fill" : "")]
+            if p.fragile { parts.append("fragile, handle with care") }
+            if !p.extras.isEmpty { parts.append("liquid in a sealed bag, this side up") }
+            if !p.battery.isEmpty { parts.append(p.battery.hasPrefix("UN") ? "apply the " + p.battery : p.battery) }
+            p.summary = parts.joined(separator: "; ") + "."
+        }
+        return p
+    }
+}

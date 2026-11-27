@@ -57,6 +57,18 @@ struct Inspection {
     var destinationNote: String
     @Guide(description: "Box size judged against the photo: small fits in one hand, medium shoebox to carry-on, large bigger than carry-on, oversize needs two people or a pallet", .anyOf(["small", "medium", "large", "oversize"]))
     var sizeClass: String
+    @Guide(description: "Outer packing for the international leg: single_wall box, double_wall box, wooden crate, or original_box_ok if the retail box can travel as is", .anyOf(["single_wall", "double_wall", "crate", "original_box_ok"]))
+    var boxType: String
+    @Guide(description: "True if the box needs void fill (bubble wrap, air pillows) so the goods cannot move")
+    var voidFill: Bool
+    @Guide(description: "True if the goods need fragile handling")
+    var fragileHandling: Bool
+    @Guide(description: "Battery handling instruction for the carrier, or empty if there is no battery")
+    var batteryHandling: String
+    @Guide(description: "Short carrier notes for this parcel, or empty")
+    var carrierNotes: String
+    @Guide(description: "One short sentence: how to pack it, like 'Double-wall box with bubble wrap; apply the UN3481 lithium label.'")
+    var packSummary: String
 }
 
 /// One candidate from the Viabox HTS classifier (CBP rulings + US HTS schedule), hts.viaboxwarehouse.com.
