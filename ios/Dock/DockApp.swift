@@ -1115,8 +1115,10 @@ final class Live {
     When asked for the next shipment, call next_shipment and say the suite letter by letter, where it is going (destination_name), the number of parcels, then every pick stop in order, for example: "Next shipment is for suite V B X 7 0 1 1 4, going to the United Kingdom, two parcels. Pick A 0 3 2, then F L 0 7."
     When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
     When the worker asks to scan or read the label (the box label, the parcel label), call scan_label, then say what it found.
-    When the worker asks to inspect or check the box, parcel or package, call inspect_box. Then say, in at most two sentences and in this order:
-    the condition, the contents and the 6-digit HS code exactly as hs_spoken gives it (for example "H S sixty-nine eleven, ten"), and where it goes.
+    When the worker asks to inspect or check the box, parcel or package, call inspect_box and speak its `say` field as given.
+    Never contradict the condition it reports: if ok is false (for example no box in the photo), say only the `say` sentence and do not put anything away.
+    Tool results that carry a `say` field: speak that sentence.
+    Do not offer to print labels; print only when the worker asks.
     Never read out the 10-digit HTS code; it stays on the screen. Say countries by their full name ("India", "United Kingdom"), never as a code.
     When the worker asks how to pack it, call packing_plan and say the summary in one sentence.
     Never say the word "sample"; it is just the label and the box in front of the worker.

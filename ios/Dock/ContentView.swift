@@ -197,6 +197,11 @@ final class Dock {
     /// condition, marks, then where it goes (same line as the web): "Intact. Heavy. Large box floor, F L, 0 7."
     func announceInspection(offline: Bool = false) {
         guard inspection != nil, label != nil else { return }
+        if noParcel {
+            location = nil; receivingImage = nil
+            speaker.announce(["no_parcel"], text: "No parcel in the photo. Retake the box photo.")
+            return
+        }
         place()   // preview of the put-away location over the live inventory
         let t = shipLabels.map(\.title)
         var marks: [String] = []
@@ -235,12 +240,14 @@ final class Dock {
         htsPick = r?.lines.first
     }
 
-    var canPutAway: Bool { step == .inspect && busy == nil && (inspection != nil || inspectFailed) }
+    /// The photo shows no box: a stop. No location, no contents, no put-away until the photo is retaken.
+    var noParcel: Bool { inspection?.inspection.condition == "no_parcel" && !markedDamaged }
+    var canPutAway: Bool { step == .inspect && busy == nil && ((inspection != nil && !noParcel) || (inspection == nil && inspectFailed)) }
 
     // MARK: Step 3 · put away
 
     func goPutAway() {
-        guard label != nil else { return }
+        guard label != nil, !noParcel else { return }
         if rid.isEmpty { rid = Warehouse.receiptId() }
         place()
         step = .putAway
@@ -577,7 +584,7 @@ final class Dock {
     // MARK: Contents, HS and packing
 
     var packPlan: Packing.Plan? {
-        guard let i = inspection?.inspection else { return nil }
+        guard let i = inspection?.inspection, !noParcel else { return nil }
         return Packing.plan(i, condition: condition, weightLb: Rules.pounds(label?.read.weight ?? ""), fragileLabel: label?.read.fragile ?? false)
     }
     var contentsLine: String {
@@ -672,7 +679,12 @@ final class Dock {
         useSample()
         await work?.value
         guard let i = inspection?.inspection else {
-            return ToolResult(response: ["ok": false, "error": error ?? "Inspection failed."], chip: "Inspect: failed", ok: false)
+            return ToolResult(response: ["ok": false, "error": error ?? "Inspection failed.", "say": "I could not inspect the box. Please retake the photo."],
+                              chip: "Inspect: failed", ok: false)
+        }
+        if noParcel {
+            return ToolResult(response: ["ok": false, "condition": "no_parcel", "say": "I can't see a box in that photo. Please retake it."],
+                              chip: "Inspect: no box in the photo", ok: false)
         }
         var r: [String: Any] = ["ok": true, "condition": condition, "goods": i.customsDescription.isEmpty ? i.contents : i.customsDescription,
                                 "size": i.sizeClass, "lithium": i.lithium, "destination": countryFull, "destination_verdict": i.destinationVerdict,
@@ -683,6 +695,13 @@ final class Dock {
         if let hs = hs6Dotted { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
         if let p = packPlan { r["pack"] = p.summary }
         if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why; r["goes_to"] = "\(loc.zone.name), \(loc.code)" }
+        // The sentence Dock speaks, built from the same fields as the card, so voice and screen never disagree.
+        let word = ["intact": "intact", "minor_damage": "minor damage", "major_damage": "major damage"][condition] ?? condition.replacingOccurrences(of: "_", with: " ")
+        var say = (condition == "intact" ? "The box is intact" : "The box has \(word)") + "; it holds \(contentsLine)"
+        if let hs = hs6Dotted { say += ", \(Self.spokenHS(hs))" }
+        say += "."
+        if let loc = location { say += " It goes to \(loc.zone.name), \(Speaker.spell(loc.code))." }
+        r["say"] = say
         return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (hsCode.map { " · HS \($0)" } ?? "") + (location.map { " → \($0.code)" } ?? ""))
     }
 
@@ -715,6 +734,9 @@ final class Dock {
     func runTool(_ name: String, _ args: [String: String]) -> ToolResult {
         switch name {
         case "confirm_put_away":
+            if step == .inspect && (inspection == nil || noParcel) {
+                return ToolResult(response: ["ok": false, "say": "There's no inspected box to put away yet."], chip: "Put away: no inspected box", ok: false)
+            }
             if step == .inspect && canPutAway { goPutAway() }
             guard step == .putAway, let loc = location else {
                 return ToolResult(response: ["ok": false, "error": notReady], chip: "Put away: \(notReady)", ok: false)
@@ -1390,9 +1412,18 @@ struct ReceiveView: View {
         // Lead with the result: condition, where it goes, then the next action; customs and labels below.
         if let p = dock.inspection {
             packageCard(p)
-            contentsCard(p.inspection)
-            if let plan = dock.packPlan { packCard(plan) }
-            if let loc = dock.location { goesTo(loc) }
+            if dock.noParcel {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("No box in that photo. Retake the box photo.", systemImage: "camera.badge.ellipsis")
+                        .font(.headline).foregroundStyle(.orange)
+                    Button { showCamera = true } label: { Label("Retake the box photo", systemImage: "camera") }
+                        .buttonStyle(BigButton(color: .orange))
+                }.card()
+            } else {
+                contentsCard(p.inspection)
+                if let plan = dock.packPlan { packCard(plan) }
+                if let loc = dock.location { goesTo(loc) }
+            }
         }
         if dock.inspection != nil || dock.inspectFailed {
             Button { dock.goPutAway() } label: {
@@ -1401,7 +1432,7 @@ struct ReceiveView: View {
             .buttonStyle(BigButton())
             .disabled(!dock.canPutAway)
         }
-        if let p = dock.inspection {
+        if let p = dock.inspection, !dock.noParcel {
             customsCard(p.inspection)
             labelsCard
         }
