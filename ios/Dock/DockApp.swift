@@ -1552,7 +1552,11 @@ final class PCMStream: @unchecked Sendable {
     /// Everything scheduled has played.
     var onDrained: (@Sendable () -> Void)?
 
-    static let prebuffer = 0.30, lowWater = 0.04, rebuffer = 0.15, minChunk = 0.10
+    /// Adaptive prebuffer: 600 ms to start; +250 ms after a turn with an underrun (max 1.5 s); -100 ms after 3 clean turns (min 600 ms).
+    static let prebufferMin = 0.60, prebufferMax = 1.50, prebufferUp = 0.25, prebufferDown = 0.10
+    static let lowWater = 0.04, rebuffer = 0.40, minChunk = 0.10
+    private var target = PCMStream.prebufferMin
+    private var cleanTurns = 0
 
     init(player: AVAudioPlayerNode, format: AVAudioFormat, label: String) {
         self.player = player; self.format = format; self.rate = format.sampleRate; self.label = label
@@ -1581,7 +1585,10 @@ final class PCMStream: @unchecked Sendable {
             turn += 1
             if record, turnStart > 0 { DemoRecorder.current?.turn(start: turnStart, end: scheduledEnd, underruns: underruns, text: text) }
             turnStart = 0
-            log.notice("[Dock] \(self.label, privacy: .public) play turn \(self.turn): chunks=\(self.chunks), prebuffer=\(Int(self.prebufferMs)) ms, underruns=\(self.underruns), max gap=\(Int(self.maxGapMs)) ms")
+            let used = target
+            if underruns > 0 { target = min(Self.prebufferMax, target + Self.prebufferUp); cleanTurns = 0 }
+            else { cleanTurns += 1; if cleanTurns >= 3 { target = max(Self.prebufferMin, target - Self.prebufferDown); cleanTurns = 0 } }
+            log.notice("[Dock] \(self.label, privacy: .public) play turn \(self.turn): chunks=\(self.chunks), prebuffer=\(Int(self.prebufferMs)) ms (target \(Int(used * 1000)) ms), underruns=\(self.underruns), max gap=\(Int(self.maxGapMs)) ms; next target \(Int(self.target * 1000)) ms")
             started = false; chunks = 0; underruns = 0; prebufferMs = 0; maxGapMs = 0
         }
     }
@@ -1602,7 +1609,7 @@ final class PCMStream: @unchecked Sendable {
         let now = CFAbsoluteTimeGetCurrent()
         let ahead = scheduledEnd - now
         if !started {
-            guard pendingSeconds >= Self.prebuffer || final else { report(now); return }
+            guard pendingSeconds >= target || final else { report(now); return }
             started = true
             prebufferMs = pendingSeconds * 1000
         } else if !final {
