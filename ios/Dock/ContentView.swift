@@ -304,6 +304,8 @@ final class Dock {
         nRecv += 1; persist()
         saved = Saved(rid: rid, code: loc.code, zone: loc.zone)
         savedCount += 1
+        // A saved receipt is final: anything inspected after this is a new parcel with a new id (never overwrite).
+        rid = ""
         step = .done
         speaker.announce(["stored"] + Speaker.code(loc.code), text: "Stored. \(Speaker.spell(loc.code)).")
         let token = savedCount

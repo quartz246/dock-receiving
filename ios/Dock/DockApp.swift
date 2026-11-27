@@ -781,7 +781,8 @@ final class Live {
 
     /// Model audio arrives as 24 kHz Int16 PCM; the player wants Float32.
     private func play(_ data: Data, mimeType: String) {
-        guard let player, let playFormat else { return }
+        guard let player, let playFormat else { log.error("[Dock] live play skipped: no player"); return }
+        if !(engine?.isRunning ?? false) { log.error("[Dock] live play while engine stopped") }
         let n = data.count / 2
         guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(n)) else { return }
         buf.frameLength = AVAudioFrameCount(n)
@@ -828,6 +829,10 @@ final class Live {
                 }
                 switch msg.payload {
                 case .content(let c):
+                    let audioBytes = (c.modelTurn?.parts ?? []).compactMap { ($0 as? InlineDataPart)?.data.count }.reduce(0, +)
+                    if audioBytes > 0 || c.isTurnComplete || c.wasInterrupted || c.outputAudioTranscription?.text != nil {
+                        log.notice("[Dock] live msg audio=\(audioBytes)B said=\(c.outputAudioTranscription?.text ?? "", privacy: .public) turnComplete=\(c.isTurnComplete) interrupted=\(c.wasInterrupted)")
+                    }
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
                     if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date(); log.notice("[Dock] live heard: \(t, privacy: .public)") }
                     if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t) }
@@ -846,7 +851,7 @@ final class Live {
                         lines.append(LiveLine(role: r.ok ? .action : .failed, text: r.chip))
                         out.append(FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId))
                     }
-                    if !out.isEmpty { await s.sendFunctionResponses(out) }
+                    if !out.isEmpty { await s.sendFunctionResponses(out); log.notice("[Dock] live tool responses sent n=\(out.count)") }
                 case .goingAwayNotice:
                     log.notice("[Dock] live server going away")
                 default:
