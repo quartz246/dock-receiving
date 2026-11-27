@@ -604,7 +604,7 @@ final class Dock {
         useSample()
         await work?.value
         guard let l = label?.read else {
-            return ToolResult(response: ["ok": false, "error": error ?? "Label unreadable."], chip: "Sample label: unreadable", ok: false)
+            return ToolResult(response: ["ok": false, "error": error ?? "Label unreadable."], chip: "Label: unreadable", ok: false)
         }
         let status: String
         switch match { case .match: status = "customer on file"; case .corrected: status = "suite corrected, customer on file"; case .nameMismatch: status = "name does not match suite"; case .unknown: status = "suite not on file" }
@@ -620,7 +620,7 @@ final class Dock {
         await waitForWork(20)
         if step == .scan && label != nil { step = .inspect }   // escalations: keep the read and continue, as "Keep, continue"
         guard step == .inspect else {
-            return ToolResult(response: ["ok": false, "error": notReady], chip: "Sample package: \(notReady)", ok: false)
+            return ToolResult(response: ["ok": false, "error": notReady], chip: "Inspect: \(notReady)", ok: false)
         }
         useSample()
         await work?.value
@@ -639,8 +639,8 @@ final class Dock {
     /// Live tools that have to wait for real work; everything else is immediate.
     func runToolAsync(_ name: String, _ args: [String: String]) async -> ToolResult {
         switch name {
-        case "use_sample_label": return await sampleLabelTool()
-        case "use_sample_package": return await samplePackageTool()
+        case "scan_label", "use_sample_label": return await sampleLabelTool()
+        case "inspect_box", "use_sample_package": return await samplePackageTool()
         case "confirm_put_away":
             if step == .inspect && busy != nil { await waitForWork(20) }   // inspection still running: wait for it
             return runTool(name, args)
@@ -792,12 +792,12 @@ final class Dock {
             log.notice("[Dock] voice command picked"); voiceAnswer = "Picked · ready to pack"; markShipmentPicked(); return
         }
         // Demo samples and "where does this box go" (deterministic).
-        if t.range(of: "\\b(scan|read|use)( the)? sample( label)?\\b|\\bsample label\\b", options: .regularExpression) != nil {
-            log.notice("[Dock] voice command sample label"); voiceAnswer = "Sample label"
+        if t.range(of: "\\b(scan|read)( the| this| that)?( box| parcel| package| shipping)? label\\b|\\b(scan|read|use)( the)? sample( label)?\\b|\\bsample label\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command scan label"); voiceAnswer = "Scan label"
             Task { _ = await sampleLabelTool() }; return
         }
-        if t.range(of: "\\b(inspect|check|use)( the)? sample( package| parcel| box)?\\b|\\bsample (package|parcel|box)\\b", options: .regularExpression) != nil {
-            log.notice("[Dock] voice command sample package"); voiceAnswer = "Sample package"
+        if t.range(of: "\\b(inspect|check)( the| this| that)? (box|parcel|package)\\b|\\binspect (it|this)\\b|\\b(inspect|check|use)( the)? sample( package| parcel| box)?\\b|\\bsample (package|parcel|box)\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command inspect box"); voiceAnswer = "Inspect box"
             Task { _ = await samplePackageTool() }; return
         }
         if t.range(of: "\\bwhere (does|do|should) (this|the|it)( box| parcel| package| one)? go\\b|\\bwhere does it go\\b", options: .regularExpression) != nil {
