@@ -583,8 +583,13 @@ final class Live {
                 let model = Cloud.ai.liveModel(
                     modelName: Self.modelName,
                     generationConfig: LiveGenerationConfig(responseModalities: [.audio],
+                                                           speech: SpeechConfig(voiceName: "Charon"),   // same voice as the phrase bank
                                                            inputAudioTranscription: AudioTranscriptionConfig(),
-                                                           outputAudioTranscription: AudioTranscriptionConfig()),
+                                                           outputAudioTranscription: AudioTranscriptionConfig(),
+                                                           // Loudspeaker echo kept triggering barge-in (device log: Dock's own "V B X" heard as the worker).
+                                                           realtimeInputConfig: RealtimeInputConfig(
+                                                               automaticActivityDetection: ActivityDetectionConfig(startSensitivity: .low, endSensitivity: .high,
+                                                                                                                   prefixPadding: 0.2, silenceDuration: 0.7))),
                     tools: [.functionDeclarations(Self.declarations)],
                     systemInstruction: ModelContent(role: "system", parts: Self.instructions)
                 )
@@ -702,10 +707,10 @@ final class Live {
         tasks.append(Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
-                let b = Self.micBytes, pk = Self.micPeak, t = Self.micTaps
+                let b = Self.micBytes, pk = Self.micPeak, t = Self.micTaps, gated = Self.gatedChunks; Self.gatedChunks = 0
                 Self.micBytes = 0; Self.micPeak = 0; Self.micTaps = 0
                 let running = self?.engine?.isRunning ?? false
-                log.notice("[Dock] live mic 2s: running=\(running) taps=\(t) sent=\(b / 1024) KB peak=\(pk)")
+                log.notice("[Dock] live mic 2s: running=\(running) taps=\(t) sent=\(b / 1024) KB peak=\(pk) gated=\(gated)")
             }
         })
     }
@@ -740,6 +745,11 @@ final class Live {
     nonisolated(unsafe) static var micPeak: Int16 = 0
     nonisolated(unsafe) static var micTaps = 0
 
+    /// Half-duplex echo gate: until this time (CFAbsoluteTime) Dock is speaking through the loudspeaker, so the mic sends
+    /// silence instead of Dock's own voice. Set by play(), cleared when playback stops or the server reports an interruption.
+    nonisolated(unsafe) static var speakingUntil: CFAbsoluteTime = 0
+    nonisolated(unsafe) static var gatedChunks = 0
+
     /// Resampler phase carried across tap buffers (audio thread only).
     nonisolated(unsafe) static var micPhase = 0.0
 
@@ -773,6 +783,10 @@ final class Live {
             }
             micPhase = pos - Double(n - 1)
             guard !outS.isEmpty else { return }
+            if CFAbsoluteTimeGetCurrent() < speakingUntil + 0.4 {   // Dock is talking (+ room tail): send silence, keep timing
+                for k in outS.indices { outS[k] = 0 }
+                pk = 0; gatedChunks += 1
+            }
             if pk > micPeak { micPeak = pk }
             micBytes += outS.count * 2
             cont.yield(outS.withUnsafeBufferPointer { Data(buffer: $0) })
@@ -791,6 +805,8 @@ final class Live {
             let src = raw.bindMemory(to: Int16.self)
             for i in 0..<n { dst[i] = Float(Int16(littleEndian: src[i])) / 32768 }
         }
+        let now = CFAbsoluteTimeGetCurrent()
+        Self.speakingUntil = max(Self.speakingUntil, now) + Double(n) / playFormat.sampleRate
         if firstAudio {
             firstAudio = false
             log.notice("[Dock] live first audio in \(Engine.ms(since: self.t0)) ms mime=\(mimeType, privacy: .public)")
@@ -813,6 +829,7 @@ final class Live {
 
     private func stopPlayback() {
         player?.stop(); pendingBuffers = 0; speaking = false
+        Self.speakingUntil = 0
         player?.play()
     }
 
