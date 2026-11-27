@@ -131,7 +131,7 @@ final class Dock {
     }
     nonisolated static func modelStatus() -> String {
         switch SystemLanguageModel.default.availability {
-        case .available: "Apple on-device model ready"
+        case .available: "on-device model ready (Firebase AI Logic)"
         case .unavailable(.appleIntelligenceNotEnabled): "Turn on Apple Intelligence"
         case .unavailable(.modelNotReady): "On-device model downloading"
         case .unavailable(.deviceNotEligible): Cloud.enabled ? "No on-device model · cloud" : "No on-device model"
@@ -337,7 +337,7 @@ final class Dock {
         let cite = t.cited.isEmpty ? " (no CBP ruling on file for this line)" : " citing ruling " + t.cited.prefix(2).joined(separator: ", ")
         switch t.source {
         case .cloud?: out.append("Gemini · Firebase AI Logic picked HTS \(t.pick)\(cite)")
-        case .onDevice?: out.append("On-device model picked HTS \(t.pick)\(cite)")
+        case .onDevice?: out.append("On device · Firebase AI Logic picked HTS \(t.pick)\(cite)")
         case nil: out.append(t.rejected ? "Model's code was not in the passages: rulings classifier top pick \(t.pick)" : "No model: rulings classifier top pick \(t.pick)")
         }
         return out
@@ -1408,7 +1408,7 @@ struct SourceBadge: View {
     var text: String? = nil
     var body: some View {
         let c: Color = source == .onDevice ? .green : Color(hex: 0x5aa9ff)
-        Label(text ?? (source == .onDevice ? source.rawValue : "Gemini · Firebase AI Logic"), systemImage: source == .onDevice ? "iphone" : "cloud")
+        Label(text ?? (source == .onDevice ? "On device · Firebase AI Logic" : "Gemini · Firebase AI Logic"), systemImage: source == .onDevice ? "iphone" : "cloud")
             .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 4)
             .background(c.opacity(0.18), in: Capsule()).foregroundStyle(c)
             .accessibilityLabel(source == .onDevice ? "Read on this phone" : "Checked in the cloud")
