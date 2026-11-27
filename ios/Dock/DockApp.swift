@@ -579,8 +579,13 @@ final class Live {
     @ObservationIgnored private var restarts = 0
     @ObservationIgnored private var deadTicks = 0
     @ObservationIgnored private var watchdogTried = false
-    @ObservationIgnored private var lastRebuild = Date.distantPast
-    @ObservationIgnored private var rebuildPending: Task<Void, Never>?
+    @ObservationIgnored private var configuring = false
+    @ObservationIgnored private var quietUntil = Date.distantPast
+    @ObservationIgnored private var startedAt = Date.distantPast
+    @ObservationIgnored private var inputUID: String?
+    @ObservationIgnored private var sessionActive = false
+    @ObservationIgnored private var routePending = false
+    @ObservationIgnored private var checkPending: Task<Void, Never>?
     @ObservationIgnored private var sessionObservers: [NSObjectProtocol] = []
     static let maxRestarts = 5
 
@@ -652,7 +657,7 @@ final class Live {
 
     private func teardown() {
         tasks.forEach { $0.cancel() }; tasks = []
-        rebuildPending?.cancel(); rebuildPending = nil
+        checkPending?.cancel(); checkPending = nil; routePending = false; sessionActive = false
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }; sessionObservers = []
         mic?.finish(); mic = nil
         dropEngine()
@@ -727,32 +732,38 @@ final class Live {
         })
     }
 
-    /// Voice-processing engine: player for Dock's voice, tap for the mic. Used at start and for every rebuild.
+    /// Voice-processing engine: player for Dock's voice, tap for the mic. Used at start and for a full rebuild.
     private func buildEngine() throws {
         guard let playFormat, let sendFormat, let mic else { throw DockError.noModel }
+        configuring = true
+        defer { configuring = false; quietUntil = Date().addingTimeInterval(1.0) }
         let a = AVAudioSession.sharedInstance()
         // voiceChat + voice processing = Apple's echo cancellation, so Dock's voice does not loop back into the mic.
-        try a.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+        // Only touch the session when it differs: every setCategory / setActive posts route notifications.
+        if !(a.category == .playAndRecord && a.mode == .voiceChat && a.categoryOptions.contains(.defaultToSpeaker)) {
+            try a.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+        }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         // Voice processing reconfigures the IO unit: switch it on before the session goes active and before reading formats.
         try input.setVoiceProcessingEnabled(true)
-        try a.setActive(true, options: .notifyOthersOnDeactivation)
+        if !sessionActive { try a.setActive(true, options: .notifyOthersOnDeactivation); sessionActive = true }
         let player = AVAudioPlayerNode()
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
         try Self.tapMic(input, to: sendFormat, mic)   // resets the resampler phase
         self.engine = engine; self.player = player
-        // The IO unit can reconfigure after start (seen on iPhone 16 Pro Max: output went to 2 ch 44.1 kHz);
-        // AVAudioEngine then stops itself and posts this notification.
+        // The IO unit reconfigures right after start (iPhone 16 Pro Max: output went to 2 ch 44.1 kHz) and AVAudioEngine
+        // stops itself; this notification then brings it back (see check()).
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.scheduleRebuild("engine config change") }
+            MainActor.assumeIsolated { self?.scheduleCheck("engine config change", route: false) }
         }
         engine.prepare()
         try engine.start()
         player.play()
-        lastRebuild = Date()
+        startedAt = Date()
+        inputUID = a.currentRoute.inputs.first?.uid
         log.notice("[Dock] live audio engine running=\(engine.isRunning) vp=\(input.isVoiceProcessingEnabled) session=\(a.category.rawValue, privacy: .public)/\(a.mode.rawValue, privacy: .public) inputAvailable=\(a.isInputAvailable) input=\(a.currentRoute.inputs.first?.portName ?? "none", privacy: .public) output=\(a.currentRoute.outputs.first?.portName ?? "none", privacy: .public)")
     }
 
@@ -766,14 +777,64 @@ final class Live {
         engine = nil; player = nil; speaking = false; pendingBuffers = 0
     }
 
-    /// Coalesce bursts (a route change often arrives with a config change and a category change).
-    private func scheduleRebuild(_ why: String) {
-        guard active, rebuildPending == nil else { return }
-        rebuildPending = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard let self, !Task.isCancelled else { return }
-            self.rebuildPending = nil
-            self.rebuild(why)
+    /// While a start / restart / rebuild is in flight and 1 s after it, our own notifications are noise.
+    private var quiet: Bool { configuring || Date() < quietUntil }
+
+    /// Debounced (400 ms, and past the quiet window); check() then acts only on a real problem.
+    private func scheduleCheck(_ why: String, route: Bool) {
+        guard active else { return }
+        if route { routePending = true }
+        guard checkPending == nil else { return }
+        checkPending = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: .milliseconds(400))
+            while self.quiet && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
+            guard !Task.isCancelled else { return }
+            self.checkPending = nil
+            let route = self.routePending; self.routePending = false
+            self.check(why, route: route)
+        }
+    }
+
+    /// Never act because a notification arrived: only a stopped engine or a different input device gets fixed.
+    private func check(_ why: String, route: Bool) {
+        guard active else { return }
+        let uid = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+        let inputChanged = route && uid != inputUID
+        let running = engine?.isRunning ?? false
+        if running && !inputChanged {
+            log.notice("[Dock] live check after \(why, privacy: .public): engine running, input unchanged: nothing to do")
+            return
+        }
+        if inputChanged { rebuild("input changed after \(why)") }
+        else if !restartInPlace(why) { rebuild("restart failed after \(why)") }
+    }
+
+    /// Same engine, new tap + player connection with the formats the IO unit has now (the e9ca905 path).
+    private func restartInPlace(_ why: String) -> Bool {
+        guard active, let engine, let player, let playFormat, let sendFormat, let mic else { return false }
+        guard restarts < Self.maxRestarts else {
+            log.error("[Dock] live mic restart budget used (\(self.restarts)) after \(why, privacy: .public)")
+            micDied()
+            return true
+        }
+        restarts += 1
+        configuring = true
+        defer { configuring = false; quietUntil = Date().addingTimeInterval(1.0) }
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        do {
+            try Self.tapMic(input, to: sendFormat, mic)
+            engine.disconnectNodeOutput(player)
+            engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+            engine.prepare()
+            try engine.start()
+            player.play()
+            log.notice("[Dock] live engine restarted (\(self.restarts)) after \(why, privacy: .public) running=\(engine.isRunning) out=\(engine.outputNode.outputFormat(forBus: 0).sampleRate, privacy: .public) Hz")
+            return engine.isRunning
+        } catch {
+            log.error("[Dock] live engine restart failed after \(why, privacy: .public): \(String(reflecting: error), privacy: .public)")
+            return false
         }
     }
 
@@ -796,17 +857,20 @@ final class Live {
         }
     }
 
+    /// The main dead-mic detector: 2 ticks (4 s) not running or without a tap -> fix once; still dead -> end the session.
     private func watchdog(running: Bool, taps: Int) {
         guard active else { return }
         if running && taps > 0 { deadTicks = 0; watchdogTried = false; restarts = 0; return }
+        guard Date().timeIntervalSince(startedAt) > 1.5, !quiet else { return }   // VPIO reconfigures right after start
         deadTicks += 1
-        guard !running || deadTicks >= 2 else { return }
+        guard deadTicks >= 2 else { return }
         if watchdogTried {
-            log.error("[Dock] live mic still dead after a rebuild (running=\(running) taps=\(taps))")
+            log.error("[Dock] live mic still dead after a fix (running=\(running) taps=\(taps))")
             micDied()
         } else {
             watchdogTried = true; deadTicks = 0
-            rebuild(running ? "no mic taps for 4 s" : "engine stopped")
+            let why = running ? "no mic taps for 4 s" : "engine stopped for 4 s"
+            if running || !restartInPlace(why) { rebuild(why) }
         }
     }
 
@@ -832,7 +896,8 @@ final class Live {
                 MainActor.assumeIsolated {
                     log.error("[Dock] live media services were reset")
                     self?.restarts = 0
-                    self?.scheduleRebuild("media services reset")
+                    self?.sessionActive = false
+                    self?.scheduleCheck("media services reset", route: true)
                 }
             },
             nc.addObserver(forName: AVAudioSession.interruptionNotification, object: a, queue: .main) { [weak self] note in
@@ -840,7 +905,7 @@ final class Live {
                 MainActor.assumeIsolated {
                     let ended = AVAudioSession.InterruptionType(rawValue: raw) == .ended
                     log.notice("[Dock] live audio interruption \(ended ? "ended" : "began", privacy: .public)")
-                    if ended { self?.scheduleRebuild("interruption ended") }
+                    if ended { self?.scheduleCheck("interruption ended", route: false) }
                 }
             },
         ]
@@ -862,11 +927,10 @@ final class Live {
         }
         log.notice("[Dock] live route change reason=\(name, privacy: .public) input=\(a.currentRoute.inputs.first?.portName ?? "none", privacy: .public) output=\(a.currentRoute.outputs.first?.portName ?? "none", privacy: .public) running=\(self.engine?.isRunning ?? false)")
         guard active else { return }
-        let relevant: [AVAudioSession.RouteChangeReason] = [.newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange, .categoryChange]
-        guard relevant.contains(reason) else { return }
-        // Our own setCategory/setActive during a rebuild posts categoryChange: ignore it while the engine is healthy.
-        if reason == .categoryChange, Date().timeIntervalSince(lastRebuild) < 1.5, engine?.isRunning == true { return }
-        scheduleRebuild("route \(name)")
+        // categoryChange / routeConfigurationChange come from our own setCategory, setActive and voice processing: ignore.
+        let relevant: [AVAudioSession.RouteChangeReason] = [.oldDeviceUnavailable, .newDeviceAvailable, .override, .wakeFromSleep, .noSuitableRouteForCategory]
+        guard relevant.contains(reason), !quiet else { return }
+        scheduleCheck("route \(name)", route: true)
     }
 
     /// Mic diagnostics (audio thread writes, a logger task reads; approximate counters are fine for logs).
