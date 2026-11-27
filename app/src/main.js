@@ -2,7 +2,7 @@
 import { readBarcodes } from 'zxing-wasm/full';
 import { collection, doc, setDoc, getDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
-import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
+import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock, quotaPaused, cloudQuota } from './ai.js';
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds, packingPlan } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
 import { readyShipments, pickStops, pickOrder } from './shipping.js';
@@ -134,7 +134,7 @@ async function doParcel(b64) {
     else { // cloud down after a retry: quick on-device look, preliminary only, re-checked in the cloud later
       setBusy(true, 'Cloud busy: quick look on this device…');
       r = await inspectDraftOnDevice(b64).catch(() => null);
-      if (r) { count(r.source, 0, false); r = { ...r, source: 'queued', data: { ...r.data, preliminary: true } }; queue.push({ b64, ridRef: () => S.rec?.rid }); setTimeout(drainQueue, 30000); }
+      if (r) { count(r.source, 0, false); r = { ...r, source: 'queued', data: { ...r.data, preliminary: true } }; queue.push({ b64, ridRef: () => S.rec?.rid }); clearTimeout(drainTimer); drainTimer = setTimeout(drainQueue, quotaPaused() ? cloudQuota.until - Date.now() + 5000 : 30000); }
     }
   }
   setBusy(false);
@@ -348,13 +348,26 @@ function loadLocal() {
   $('sync').textContent = 'Local only'; $('sync').className = 'chip';
   renderWarehouse(); renderToday();
 }
+// One drain at a time for the whole queue. After a quota error it waits on the shared pause (ai.js cloudQuota) and
+// sends nothing; each parcel gets at most 5 cloud attempts, then stays preliminary.
+let draining = false, drainTimer = 0;
 async function drainQueue() {
-  while (navigator.onLine && cloudEnabled && queue.length) {
-    const q = queue.shift();
-    const r = await inspectInCloud(q.b64).catch(() => null); if (!r) { queue.unshift(q); break; }
+  if (draining) return; draining = true;
+  try {
+    while (navigator.onLine && cloudEnabled && queue.length) {
+      if (quotaPaused()) { clearTimeout(drainTimer); drainTimer = setTimeout(drainQueue, cloudQuota.until - Date.now() + 5000 + Math.random() * 30000); break; }
+      const q = queue.shift(); q.tries = (q.tries || 0) + 1;
+      const r = await inspectInCloud(q.b64).catch(() => null);
+      if (!r) {
+        if (q.tries < 5) queue.unshift(q); else console.warn('[Dock] cloud re-check gave up after 5 attempts');
+        if (quotaPaused()) continue; // schedules the one wake-up at the end of the pause
+        clearTimeout(drainTimer); drainTimer = setTimeout(drainQueue, 60000); break;
+      }
+      count(r.source, 0, false);
     count(r.source, 0, false);
-    const rid = q.ridRef(); if (rid) setDoc(doc(db, 'receipts', rid), { condition: r.data.condition, contents: r.data.contents, customs_description: r.data.customs_description, hs6: r.data.hs6, package_source: 'in_cloud' }, { merge: true });
-  }
+      const rid = q.ridRef(); if (rid) setDoc(doc(db, 'receipts', rid), { condition: r.data.condition, contents: r.data.contents, customs_description: r.data.customs_description, hs6: r.data.hs6, package_source: 'in_cloud' }, { merge: true });
+    }
+  } finally { draining = false; }
 }
 
 // ---------- voice ----------

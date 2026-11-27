@@ -131,14 +131,60 @@ enum Source: String {
 }
 
 enum DockError: LocalizedError {
-    case noModel, offline, timeout(Int)
+    case noModel, offline, timeout(Int), quotaPaused(Date)
     var errorDescription: String? {
         switch self {
         case .noModel: "No on-device model and no Firebase project configured."
         case .offline: "Offline: package check queued for the cloud."
         case .timeout(let s): "Cloud did not answer in \(s) s (check model name, App Check, AI Logic setup)."
+        case .quotaPaused(let d): "Gemini quota exhausted: cloud checks paused until \(d.formatted(date: .omitted, time: .shortened))."
         }
     }
+}
+
+/// One shared pause for every cloud call after a quota error (HTTP 429 / RESOURCE_EXHAUSTED / "exceeded your current
+/// quota"). The free tier's limit for gemini-3.5-flash-lite is per day per project (500 requests), so retrying only burns it:
+/// while paused, calls fail at once without touching the network, and all queued re-checks wait on the same clock.
+enum CloudQuota {
+    static let pause: TimeInterval = 600
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var until: Date?
+
+    static var pausedUntil: Date? {
+        lock.lock(); defer { lock.unlock() }
+        if let u = until, u > Date() { return u }
+        return nil
+    }
+    static func isQuota(_ e: Error) -> Bool {
+        let d = String(reflecting: e)
+        return d.contains("429") || d.contains("RESOURCE_EXHAUSTED") || d.localizedCaseInsensitiveContains("exceeded your current quota")
+    }
+    /// Seconds from the error's RetryInfo ("retryDelay": "38826s") or its message ("Please retry in 38826.2s"), capped at 24 h.
+    static func retryDelay(_ e: Error) -> TimeInterval? {
+        let d = String(reflecting: e)
+        for pattern in [#"retryDelay\W{0,4}([0-9]+(?:\.[0-9]+)?)s"#, #"retry in ([0-9]+(?:\.[0-9]+)?)\s?s"#] {
+            if let r = d.range(of: pattern, options: [.regularExpression, .caseInsensitive]) {
+                let digits = d[r].filter { c in c.isNumber || c == "." }
+                if let v = Double(digits.hasSuffix(".") ? String(digits.dropLast()) : String(digits)), v > 0 { return min(v, 86_400) }
+            }
+        }
+        return nil
+    }
+    /// Starts (or keeps) the shared pause: the server's retry delay when the error carries one, else 10 min. Logs once per pause.
+    static func trip(_ e: Error? = nil) {
+        let wait = e.flatMap { x in retryDelay(x) } ?? pause
+        lock.lock()
+        let now = Date(), fresh = until.map { u in u <= now } ?? true
+        if fresh { until = now.addingTimeInterval(wait) }
+        let u = until ?? now
+        lock.unlock()
+        if fresh {
+            let t = u.formatted(date: .omitted, time: .standard)
+            log.error("[Dock] cloud quota exhausted, re-checks paused until \(t, privacy: .public)")
+        }
+    }
+    /// Throws at once while paused, so no request is sent.
+    static func gate() throws { if let u = pausedUntil { throw DockError.quotaPaused(u) } }
 }
 
 struct LabelResult { let read: LabelRead; let ms: Int; let source: Source; let ocr: String; let barcodes: [String] }
@@ -233,9 +279,11 @@ enum Engine {
     /// attempt 1 gets up to 9 s, the retry (after 1 s) gets what is left (at least 4 s).
     static func cloudRetry<T: Sendable>(_ what: String, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
         let t0 = Date()
+        try CloudQuota.gate()
         do {
             return try await withTimeout(9, op)
         } catch {
+            if CloudQuota.isQuota(error) { CloudQuota.trip(error); throw error }  // never retry a quota error
             let reason = retryReason(error)
             let left = Double(cloudTimeout) - Date().timeIntervalSince(t0) - 1
             guard let reason, left >= 4 else { throw error }
@@ -250,7 +298,7 @@ enum Engine {
         if case DockError.timeout = e { return "timeout" }
         if (e as NSError).domain == NSURLErrorDomain { return "transport error" }
         let d = String(reflecting: e)
-        for (k, name) in [("503", "HTTP 503"), ("UNAVAILABLE", "UNAVAILABLE"), ("429", "HTTP 429"), ("RESOURCE_EXHAUSTED", "RESOURCE_EXHAUSTED"),
+        for (k, name) in [("503", "HTTP 503"), ("UNAVAILABLE", "UNAVAILABLE"),
                           ("500", "HTTP 500"), ("INTERNAL", "INTERNAL"), ("high demand", "high demand"), ("overloaded", "overloaded")]
             where d.contains(k) { return name }
         return nil

@@ -298,21 +298,31 @@ final class Dock {
     // MARK: Cloud re-check after an on-device fallback
 
     /// Keep trying the cloud for this photo (5 s, 20 s, 1 min, 2 min, 5 min). The location stays until a person moves it.
+    /// After a quota error every queued re-check waits on the one shared pause (CloudQuota: the server's retry delay, else 10 min) without sending
+    /// anything; at most 5 real attempts per receipt and 6 pauses, then it gives up and the receipt stays preliminary.
     func startRecheck(_ cg: CGImage, rid: String, contents: Bool = false) {
         let country = countryFull
         log.notice("[Dock] cloud re-check \(rid, privacy: .public) queued")
         Task {
-            for (n, wait) in [5.0, 20, 60, 120, 300].enumerated() {
+            var attempts = 0, pauses = 0
+            for wait in [5.0, 20, 60, 120, 300] {
                 try? await Task.sleep(for: .seconds(wait))
+                while let until = CloudQuota.pausedUntil {
+                    pauses += 1
+                    if pauses > 6 { log.error("[Dock] cloud re-check \(rid, privacy: .public) gave up: quota still exhausted"); return }
+                    // Spread the queued re-checks after the pause so they do not all fire in the same second.
+                    try? await Task.sleep(for: .seconds(until.timeIntervalSinceNow + Double.random(in: 5...60)))
+                }
+                attempts += 1
                 do {
                     let r = try await Engine.inspect(cg, country: country, contents: contents)
                     await recheckDone(rid: rid, contents ? mergeContents(r) : r)
                     return
                 } catch {
-                    log.notice("[Dock] cloud re-check \(rid, privacy: .public) attempt \(n + 1) failed: \(error.localizedDescription, privacy: .public)")
+                    log.notice("[Dock] cloud re-check \(rid, privacy: .public) attempt \(attempts) failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
-            log.error("[Dock] cloud re-check \(rid, privacy: .public) gave up after 5 attempts")
+            log.error("[Dock] cloud re-check \(rid, privacy: .public) gave up after \(attempts) attempts")
         }
     }
 

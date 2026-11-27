@@ -142,11 +142,30 @@ async function run(model, prompt, b64) {
 
 export const readLabel = b64 => run(labelModel, LABEL_PROMPT, b64);
 export const rereadLabelInCloud = b64 => run(cloudLabelModel, LABEL_PROMPT, b64);
-// One retry on transient cloud errors (Gemini "high demand" 500/503, 429) before the caller falls back to the device.
+// Quota errors (429 / RESOURCE_EXHAUSTED / "exceeded your current quota": the free tier for gemini-3.5-flash-lite is
+// 500 requests per day per project) start ONE shared pause (the error's retryDelay, else 10 min): no retry, every cloud call fails at once,
+// without a request, until it ends. Same rule as iOS CloudQuota.
+export const cloudQuota = { until: 0, pauseMs: 600_000 };
+export const isQuotaError = e => /\b429\b|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(String(e?.message || e));
+export const quotaPaused = () => Date.now() < cloudQuota.until;
+// Seconds from the error's RetryInfo ("retryDelay": "38826s") or message ("Please retry in 38826.2s"), capped at 24 h.
+export function retryDelayMs(e) {
+  const t = String(e?.message || e) + ' ' + (() => { try { return JSON.stringify(e?.customErrorData || e?.details || ''); } catch { return ''; } })();
+  const m = t.match(/retryDelay\W{0,4}(\d+(?:\.\d+)?)s/i) || t.match(/retry in (\d+(?:\.\d+)?)\s?s/i);
+  return m ? Math.min(+m[1] * 1000, 86_400_000) : null;
+}
+export function tripQuota(e) {
+  if (quotaPaused()) return;
+  cloudQuota.until = Date.now() + (retryDelayMs(e) ?? cloudQuota.pauseMs);
+  console.warn(`[Dock] cloud quota exhausted, re-checks paused until ${new Date(cloudQuota.until).toLocaleTimeString()}`);
+}
+// One retry on transient cloud errors (Gemini "high demand" 500/503) before the caller falls back to the device.
 export const inspectInCloud = async (b64, country = 'unknown') => {
+  if (quotaPaused()) throw new Error(`Gemini quota exhausted: cloud paused until ${new Date(cloudQuota.until).toLocaleTimeString()}`);
   try { return await run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64); }
   catch (e) {
-    if (!/\b(500|503|429)\b|INTERNAL|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|fetch/i.test(String(e?.message || e))) throw e;
+    if (isQuotaError(e)) { tripQuota(e); throw e; }
+    if (!/\b(500|503)\b|INTERNAL|UNAVAILABLE|high demand|fetch/i.test(String(e?.message || e))) throw e;
     console.warn('cloud retry 1 after', String(e?.message || e).slice(0, 80));
     await new Promise(r => setTimeout(r, 1000));
     return run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64);
