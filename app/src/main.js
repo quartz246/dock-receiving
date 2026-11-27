@@ -135,6 +135,11 @@ async function doParcel(b64) {
   setBusy(false);
   if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
   S.pkg = r.data; S.pkgSource = r.source; S.pkgMs = r.ms;
+  if (S.pkg.condition === 'no_parcel') {
+    // No box in the photo: never put anything away. Stay on Inspect and ask for a retake.
+    renderParcel(); hint('No box in that photo: retake it'); announce(['no_parcel'], 'No parcel in the photo.');
+    toast('No box in that photo. Retake it.'); return;
+  }
   renderParcel(); renderContents(); renderPack();
   computePutaway();
   setStep('putaway');
@@ -214,7 +219,7 @@ async function refreshPreview() {
 }
 
 async function confirmPutaway() {
-  if (!S.rec) return;
+  if (!S.rec || !S.pkg || S.pkg.condition === 'no_parcel') return announce(['nothing_to_put'], 'Nothing to put away yet.');
   const rec = { ...buildReceipt(S.rec.rid) };
   const { customer_name, ...stored } = rec; // never store the recipient's name; the suite identifies the customer
   if (cloudEnabled) {
