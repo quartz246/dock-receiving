@@ -52,9 +52,35 @@ enum Cloud {
         doc["createdAt"] = FieldValue.serverTimestamp()
         let t0 = Date()
         Firestore.firestore().collection("receipts").document(id).setData(doc) { err in
+            let ms = Engine.ms(since: t0)
             if let err { log.error("[Dock] receipt \(id, privacy: .public) write failed: \(String(reflecting: err), privacy: .public)") }
-            else { log.notice("[Dock] receipt \(id, privacy: .public) written in \(Engine.ms(since: t0)) ms") }
+            else { log.notice("[Dock] receipt \(id, privacy: .public) written in \(ms) ms") }
+            let ok = err == nil
+            // Shown only when the server acknowledged the write (offline writes confirm when the dock has signal).
+            Task { @MainActor in
+                FirebaseEvents.shared.add(ok ? "Firestore · receipts/\(id) saved · \(ms) ms" : "Firestore · receipt \(id) not saved yet", icon: "flame.fill", ok: ok)
+            }
         }
+    }
+}
+
+// MARK: - Firebase activity feed (what the cloud just did, on screen for a few seconds)
+
+@MainActor
+@Observable
+final class FirebaseEvents {
+    static let shared = FirebaseEvents()
+    struct Event: Identifiable, Hashable {
+        let id = UUID()
+        let text: String
+        let icon: String
+        let ok: Bool
+        let at: Date
+    }
+    private(set) var recent: [Event] = []
+    func add(_ text: String, icon: String, ok: Bool = true) {
+        recent.append(Event(text: text, icon: icon, ok: ok, at: Date()))
+        if recent.count > 4 { recent.removeFirst(recent.count - 4) }
     }
 }
 
@@ -203,8 +229,13 @@ final class Photos {
             if let d = Data(base64Encoded: b64), let img = UIImage(data: d) { cache[rid] = Entry(image: img, demo: false, credit: nil) }
             guard Cloud.enabled else { return }
             Firestore.firestore().collection("photos").document(rid).setData(["rid": rid, "jpg": b64, "at": at]) { err in
+                let ms = Engine.ms(since: t0), kb = b64.count / 1024
                 if let err { log.error("[Dock] photo \(rid, privacy: .public) write failed: \(String(reflecting: err), privacy: .public)") }
-                else { log.notice("[Dock] photo \(rid, privacy: .public) saved \(b64.count / 1024) KB in \(Engine.ms(since: t0)) ms") }
+                else { log.notice("[Dock] photo \(rid, privacy: .public) saved \(kb) KB in \(ms) ms") }
+                let ok = err == nil
+                Task { @MainActor in
+                    FirebaseEvents.shared.add(ok ? "Firestore · photos/\(rid) \(kb) KB saved · \(ms) ms" : "Firestore · photo \(rid) not saved yet", icon: "photo.fill", ok: ok)
+                }
             }
         }
     }

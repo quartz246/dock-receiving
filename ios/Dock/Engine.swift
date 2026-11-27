@@ -158,6 +158,21 @@ enum Engine {
     Judge the destination by that country's customs prohibitions and air-courier dangerous-goods rules
     (lithium batteries shipped alone are cargo-aircraft only; aerosols, perfume and flammables are usually restricted).
     """
+    /// The worker opened a parcel whose contents could not be told from the outside and photographed the goods.
+    /// The box's own damage grade and size come from the box photo (merged in Dock.mergeContents), not from this one.
+    static let contentsInstructions = """
+    You are the senior receiving inspector at a package forwarding warehouse that re-ships US purchases abroad.
+    The worker opened a parcel and photographed the goods that were inside it, taken out of the shipping box.
+    Describe these goods: contents, customsDescription, quantity, hs6, handling, lithium and the destination verdict.
+    condition is the condition of the goods themselves: intact unless they are broken, torn, wet or spilling.
+    Goods shown without a shipping box are expected here: use no_parcel only if the photo shows no goods at all.
+    sizeClass is the size of the goods as shown.
+    Judge the destination by that country's customs prohibitions and air-courier dangerous-goods rules
+    (lithium batteries shipped alone are cargo-aircraft only; aerosols, perfume and flammables are usually restricted).
+    """
+    static func inspectPrompt(country: String, contents: Bool) -> String {
+        contents ? "These goods came out of the parcel. Destination country: \(country)." : "Inspect this incoming parcel. Destination country: \(country)."
+    }
 
     /// On-device text + barcode reading with Apple Vision. Nothing leaves the phone.
     static func ocr(_ image: CGImage) async throws -> (String, [String]) {
@@ -195,14 +210,17 @@ enum Engine {
 
     /// Package judgment in the cloud: damage grade, contents, HS code, restrictions, packing.
     /// Our bench showed on-device models under-rate damage and invent HS codes, so this never runs locally.
-    static func inspect(_ image: CGImage, country: String) async throws -> InspectResult {
+    /// `contents`: the photo shows the goods out of an opened box (contentsInstructions), not the parcel itself.
+    static func inspect(_ image: CGImage, country: String, contents: Bool = false) async throws -> InspectResult {
         guard Cloud.enabled else { throw DockError.noModel }
         let t0 = Date()
-        let r = try await cloudRetry("inspect") {
-            let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
+        let instructions = contents ? contentsInstructions : inspectInstructions
+        let prompt = inspectPrompt(country: country, contents: contents)
+        let r = try await cloudRetry(contents ? "inspect contents" : "inspect") {
+            let session = LanguageModelSession(model: Cloud.gemini, instructions: instructions)
             // Temperature 0: the same photo gets the same verdict (web: 5/5 identical at 0).
             return try await session.respond(generating: Inspection.self, options: GenerationOptions(temperature: 0)) {
-                "Inspect this incoming parcel. Destination country: \(country)."
+                prompt
                 Attachment(image)
             }
         }
@@ -262,14 +280,16 @@ enum Engine {
 
     /// Offline / cloud-failed fallback: Apple's on-device model looks at the parcel photo.
     /// Shown as preliminary; the cloud check is re-run when signal is back.
-    static func inspectOnDevice(_ image: CGImage, country: String) async throws -> InspectResult {
+    static func inspectOnDevice(_ image: CGImage, country: String, contents: Bool = false) async throws -> InspectResult {
         guard SystemLanguageModel.default.isAvailable else { throw DockError.noModel }
         let t0 = Date()
         log.notice("[Dock] on-device inspect start")
+        let instructions = contents ? contentsInstructions : inspectInstructions
+        let prompt = inspectPrompt(country: country, contents: contents)
         do {
-            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: inspectInstructions)
+            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
             let r = try await session.respond(generating: Inspection.self) {
-                "Inspect this incoming parcel. Destination country: \(country)."
+                prompt
                 Attachment(image)
             }
             log.notice("[Dock] on-device inspect ok in \(ms(since: t0)) ms condition=\(r.content.condition, privacy: .public)")

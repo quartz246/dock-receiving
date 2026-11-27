@@ -653,6 +653,7 @@ final class Live {
                 guard connecting else { await s.close(); return }   // worker tapped stop while connecting
                 session = s
                 log.notice("[Dock] live connect ok in \(Engine.ms(since: self.t0)) ms model=\(Self.modelName, privacy: .public)")
+                FirebaseEvents.shared.add("Gemini Live · Firebase AI Logic · connected \(Engine.ms(since: self.t0)) ms", icon: "waveform")
                 connecting = false; active = true; firstAudio = true; firstMessage = true; lastActivity = Date()
                 // Listen before sending, so nothing the server says is missed.
                 if DemoRecorder.enabled { DemoRecorder.current?.close(); DemoRecorder.current = DemoRecorder() }
@@ -1151,6 +1152,7 @@ final class Live {
     When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
     When the worker asks to scan or read the label (the box label, the parcel label), call scan_label, then say what it found.
     When the worker asks to inspect or check the box, parcel or package, call inspect_box and speak its `say` field as given.
+    When the worker says they opened the box, or asks what is inside or to check the contents, call inspect_contents and speak its `say` field as given.
     Never contradict the condition it reports: if ok is false (for example no box in the photo), say only the `say` sentence and do not put anything away.
     Tool results that carry a `say` field: speak that sentence.
     Do not offer to print labels; print only when the worker asks.
@@ -1165,6 +1167,7 @@ final class Live {
     static let declarations: [FunctionDeclaration] = [
         FunctionDeclaration(name: "scan_label", description: "Scan the shipping label on the box in front of the worker: reads it on the phone and matches the customer suite.", parameters: [:]),
         FunctionDeclaration(name: "inspect_box", description: "Inspect the box in front of the worker from its photo: condition, goods, customs and where it goes.", parameters: [:]),
+        FunctionDeclaration(name: "inspect_contents", description: "The worker opened the box: inspect the goods that were inside it from their photo (goods, customs, where it goes). The box's damage grade is kept.", parameters: [:]),
         FunctionDeclaration(name: "confirm_put_away", description: "Confirm the current parcel is put away at its assigned location and save the receipt.", parameters: [:]),
         FunctionDeclaration(name: "mark_damaged", description: "Mark the current parcel as major damage; it then goes to the damage cage unless it is on compliance hold.",
                             parameters: ["note": .string(description: "What the damage looks like, in the worker's words")], optionalParameters: ["note"]),
@@ -1557,6 +1560,90 @@ NC+uVbx2iEiMfJGKsT9z5bdv1yPdV+Z9dd5J90Pz67rKngTW7vQ6aWKl0tyGVqO3axyYeLbYebWTIPgN
 A2eLir283K2eLirzPN6VwrkYYAmur6bWJRxZftfTawr8z6IIm43BlhXtZiwybXpBEYYOr0imDo7ObZWb0rFVjAB7C7Tl4l1sLZGXpd2GwAvy2fYCwfLZ/khx
 7B7BXCuf/9k=
 """, options: .ignoreUnknownCharacters) ?? Data()
+}
+
+// MARK: - Real shift (DOCK_DEMO_PACKAGE=real)
+
+/// A receiving shift recorded from real warehouse photos. The photos are copied to the app's Documents/demo/ folder
+/// (devicectl) and are never in the repo. Documents/demo/shift.txt, if present, replaces the default order: one step per
+/// line, "label FILE", "box FILE" or "contents FILE" ("#" starts a comment). FILE is looked up in Documents/demo/ first,
+/// then in the app bundle (the synthetic labels L03.jpg ... L07.jpg). Sample in Scan takes the next label; Sample in
+/// Inspect takes the next box or contents photo of that parcel. A contents photo is inspected as goods out of an opened box.
+@MainActor
+enum Shift {
+    enum Kind: String, Sendable { case label, box, contents }
+    struct Step: Sendable { let kind: Kind; let file: String }
+
+    /// Which box holds which goods is staged for the video; edit shift.txt on the phone to change it, no rebuild needed.
+    static let defaultPlan = """
+    # 1 sealed box -> contents unknown -> opened: apparel -> customer shelf
+    label L03.jpg
+    box IMG_7568.jpeg
+    contents IMG_7566.jpeg
+    # 2 chest freezer -> large box floor
+    label L05.jpg
+    box IMG_7538.jpeg
+    # 3 "Please point arrow UP" box -> keep upright -> opened: oil cooler
+    label L07.jpg
+    box IMG_7571.jpeg
+    contents IMG_7564.jpeg
+    # 4 crushed box -> major damage -> damage cage
+    label L04.jpg
+    box IMG_7570.jpeg
+    # 5 real USPS label (recipient blurred) -> read on the phone -> suite not readable -> compliance hold
+    label IMG_7532_label_blurred.jpeg
+    box IMG_7532_label_blurred.jpeg
+    # 6 padded mailer -> opened: coins
+    label L06.jpg
+    box IMG_7569.jpeg
+    contents IMG_7540.jpeg
+    """
+
+    static var folder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("demo", isDirectory: true)
+    }
+
+    static func parse(_ text: String) -> [Step] {
+        var out: [Step] = []
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.split(separator: " ", maxSplits: 1).map { String($0).trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, let kind = Kind(rawValue: parts[0].lowercased()) else { continue }
+            out.append(Step(kind: kind, file: parts[1]))
+        }
+        return out
+    }
+
+    private static var cached: [Step]?
+    static func steps() -> [Step]? {
+        if let cached { return cached }
+        let custom = try? String(contentsOf: folder.appendingPathComponent("shift.txt"), encoding: .utf8)
+        let s = parse(custom ?? defaultPlan)
+        log.notice("[Dock] shift plan \(custom == nil ? "default" : "Documents/demo/shift.txt", privacy: .public): \(s.count) steps")
+        cached = s
+        return s
+    }
+
+    /// Documents/demo/FILE, else the bundled image of that name; upright and at most 1600 px.
+    static func image(_ file: String) -> UIImage? {
+        var raw = UIImage(contentsOfFile: folder.appendingPathComponent(file).path)
+        if raw == nil {
+            let ns = file as NSString
+            let ext = ns.pathExtension.isEmpty ? "jpg" : ns.pathExtension
+            if let url = Bundle.main.url(forResource: ns.deletingPathExtension, withExtension: ext) { raw = UIImage(contentsOfFile: url.path) }
+        }
+        guard let raw, let cg = raw.uprightCG(maxSide: 1600) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    /// Launch check for the recording: every photo of the plan is on the phone.
+    static func check() {
+        guard let s = steps() else { return }
+        let missing = s.filter { step in image(step.file) == nil }.map(\.file)
+        if missing.isEmpty { log.notice("[Dock] shift photos ok (\(s.count) steps)") }
+        else { log.error("[Dock] shift photos missing: \(Array(Set(missing)).sorted().joined(separator: ", "), privacy: .public)") }
+    }
 }
 
 // MARK: - Jitter-buffered streaming playback

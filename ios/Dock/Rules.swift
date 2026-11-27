@@ -220,7 +220,13 @@ enum Warehouse {
         if !known { why.append("suite not on file") }
         if pkg?.destinationVerdict == "prohibited" { why.append("prohibited at destination") }
         let desc = (pkg?.customsDescription.isEmpty == false ? pkg?.customsDescription : pkg?.contents) ?? ""
-        if desc.lowercased() == "unknown" { why.append("contents unknown") }
+        let unknownContents = desc.lowercased() == "unknown"
+        // A crushed sealed box goes to the damage cage even if its contents are unknown: it is opened there for the
+        // customer's damage photos, which also answers what is inside. Unknown suite or prohibited goods still hold.
+        if why.isEmpty, unknownContents, pkg?.condition == "major_damage" {
+            return (.cage, ["major damage: customer decides", "contents unknown: open with damage photos"])
+        }
+        if unknownContents { why.append("contents unknown") }
         if !why.isEmpty { return (.hold, why) }
         if pkg?.condition == "major_damage" { return (.cage, ["major damage: customer decides"]) }
         if pkg?.lithium == "battery_only" { why.append("lithium batteries shipped alone") }

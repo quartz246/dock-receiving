@@ -38,7 +38,13 @@ export function decideZone({ known, weightLb, pkg }, layout = DEFAULT_LAYOUT) {
   const why = [];
   if (!known) why.push('suite not on file');
   if (pkg?.destination_verdict === 'prohibited') why.push('prohibited at destination');
-  if (/^unknown$/i.test(pkg?.customs_description || pkg?.contents || '')) why.push('contents unknown');
+  const unknownContents = /^unknown$/i.test(pkg?.customs_description || pkg?.contents || '');
+  // A crushed sealed box goes to the damage cage even if its contents are unknown: it is opened there for the
+  // customer's damage photos, which also answers what is inside. Unknown suite or prohibited goods still hold.
+  if (!why.length && unknownContents && pkg?.condition === 'major_damage' && !pkg?.preliminary) {
+    return { zone: 'cage', why: ['major damage: customer decides', 'contents unknown: open with damage photos'] };
+  }
+  if (unknownContents) why.push('contents unknown');
   if (why.length) return { zone: 'hold', why: pkg?.condition === 'major_damage' ? [...why, 'also major damage'] : why };
   // An on-device-only inspection (cloud unavailable) never routes by its damage grade: hold until the cloud re-checks.
   if (pkg?.preliminary) return { zone: 'hold', why: ['preliminary on-device check; cloud re-check queued'] };

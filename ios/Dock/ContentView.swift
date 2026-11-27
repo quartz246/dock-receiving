@@ -35,6 +35,11 @@ final class Dock {
     var saved: Saved?
     var savedCount = 0            // haptic trigger
     var queued: [CGImage] = []
+    // Opened box: a sealed box whose contents could not be told from the outside, then a photo of the goods inside.
+    var boxPhoto: UIImage?           // the box as received, kept once the contents photo replaces packagePhoto
+    var boxCheck: InspectResult?     // its inspection: damage grade, damage notes and size come from here
+    var contentsMode = false         // the next Inspect photo shows the goods out of the box
+    var contentsCheck = false        // the current inspection came from a contents photo
 
     // voice panel
     var voiceHeard: String?
@@ -139,7 +144,15 @@ final class Dock {
         guard let cg = img.uprightCG() else { return }
         switch step {
         case .scan: labelPhoto = img; readLabel(cg)
-        case .inspect: packagePhoto = img; inspect(cg)
+        case .inspect:
+            if contentsMode {
+                // Keep the box's own inspection the first time; a retaken contents photo keeps the same box.
+                if !contentsCheck, boxCheck == nil, inspection != nil { boxPhoto = packagePhoto; boxCheck = inspection }
+                packagePhoto = img; inspect(cg, contents: true)
+            } else {
+                boxPhoto = nil; boxCheck = nil; contentsCheck = false
+                packagePhoto = img; inspect(cg)
+            }
         default: break
         }
     }
@@ -173,22 +186,24 @@ final class Dock {
 
     // MARK: Step 2 · inspect
 
-    func inspect(_ cg: CGImage) {
-        busy = "Inspecting in the cloud…"; error = nil; inspectFailed = false
+    func inspect(_ cg: CGImage, contents: Bool = false) {
+        busy = contents ? "Checking the contents in the cloud…" : "Inspecting in the cloud…"; error = nil; inspectFailed = false
         work = Task {
             defer { busy = nil }
             do {
-                let r = try await Engine.inspect(cg, country: countryFull)
-                inspection = r; bump(.cloud, label: false); announceInspection(); await classify(r.inspection)
+                let r = try await Engine.inspect(cg, country: countryFull, contents: contents)
+                inspection = contents ? mergeContents(r) : r; contentsCheck = contents; bump(.cloud, label: false)
+                FirebaseEvents.shared.add("Gemini \(Cloud.modelName) · Firebase AI Logic · \(contents ? "contents" : "inspect") \(String(format: "%.1f s", Double(r.ms) / 1000))", icon: "cloud.fill")
+                announceInspection(); await classify(r.inspection)
             } catch {
                 let cloudErr = error.localizedDescription
                 queued.append(cg)
                 busy = "Cloud unavailable · checking on this phone…"
-                if let r = try? await Engine.inspectOnDevice(cg, country: countryFull) {
-                    inspection = r; bump(.onDevice, label: false)
+                if let r = try? await Engine.inspectOnDevice(cg, country: countryFull, contents: contents) {
+                    inspection = contents ? mergeContents(r) : r; contentsCheck = contents; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
                     announceInspection(offline: true)
-                    if preliminary, !rid.isEmpty { startRecheck(cg, rid: rid) }
+                    if preliminary, !rid.isEmpty { startRecheck(cg, rid: rid, contents: contents) }
                     await classify(r.inspection)
                 } else {
                     inspectFailed = true
@@ -253,6 +268,29 @@ final class Dock {
         htsPick = r?.lines.first
     }
 
+    /// Goods from the contents photo; damage grade, damage notes and size from the box photo (the box is what gets stored).
+    func mergeContents(_ goods: InspectResult) -> InspectResult {
+        guard let box = boxCheck?.inspection, goods.inspection.condition != "no_parcel" else { return goods }
+        var m = goods.inspection
+        let rank = ["intact": 0, "minor_damage": 1, "major_damage": 2]
+        let goodsDamaged = m.condition != "intact"
+        if (rank[box.condition] ?? 0) >= (rank[m.condition] ?? 0) { m.condition = box.condition }
+        m.damageNotes = [box.damageNotes, goodsDamaged ? goods.inspection.damageNotes : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        m.sizeClass = box.sizeClass
+        m.photosNeeded = box.photosNeeded || m.photosNeeded
+        for h in box.handling where !m.handling.contains(h) { m.handling.append(h) }
+        if !box.carrierNotes.isEmpty, box.carrierNotes != m.carrierNotes {
+            m.carrierNotes = [box.carrierNotes, m.carrierNotes].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        return InspectResult(inspection: m, ms: goods.ms, source: goods.source)
+    }
+
+    /// A sealed box with nothing on it that says what is inside: the worker opens it and photographs the goods.
+    var contentsUnknown: Bool {
+        guard let i = inspection?.inspection, !noParcel else { return false }
+        return i.contents.lowercased() == "unknown" || i.customsDescription.lowercased() == "unknown"
+    }
+
     /// The photo shows no box: a stop. No location, no contents, no put-away until the photo is retaken.
     var noParcel: Bool { inspection?.inspection.condition == "no_parcel" && !markedDamaged }
     var canPutAway: Bool { step == .inspect && busy == nil && ((inspection != nil && !noParcel) || (inspection == nil && inspectFailed)) }
@@ -260,15 +298,15 @@ final class Dock {
     // MARK: Cloud re-check after an on-device fallback
 
     /// Keep trying the cloud for this photo (5 s, 20 s, 1 min, 2 min, 5 min). The location stays until a person moves it.
-    func startRecheck(_ cg: CGImage, rid: String) {
+    func startRecheck(_ cg: CGImage, rid: String, contents: Bool = false) {
         let country = countryFull
         log.notice("[Dock] cloud re-check \(rid, privacy: .public) queued")
         Task {
             for (n, wait) in [5.0, 20, 60, 120, 300].enumerated() {
                 try? await Task.sleep(for: .seconds(wait))
                 do {
-                    let r = try await Engine.inspect(cg, country: country)
-                    await recheckDone(rid: rid, r)
+                    let r = try await Engine.inspect(cg, country: country, contents: contents)
+                    await recheckDone(rid: rid, contents ? mergeContents(r) : r)
                     return
                 } catch {
                     log.notice("[Dock] cloud re-check \(rid, privacy: .public) attempt \(n + 1) failed: \(error.localizedDescription, privacy: .public)")
@@ -359,6 +397,7 @@ final class Dock {
         let at = iso.string(from: Date())
         doc["at"] = at; doc["day"] = String(at.prefix(10))
         doc["has_photo"] = packagePhoto != nil
+        if contentsCheck { doc["contents_photo"] = true; if let b = boxCheck { doc["box_condition"] = b.inspection.condition } }
         Cloud.saveReceipt(id: rid, doc)
         if let photo = packagePhoto { Photos.shared.save(rid: rid, photo: photo, at: at) }
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
@@ -388,6 +427,7 @@ final class Dock {
         step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
         hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
         markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
+        boxPhoto = nil; boxCheck = nil; contentsMode = false; contentsCheck = false
     }
 
     func cancel() {
@@ -702,9 +742,11 @@ final class Dock {
     /// Same as tapping Sample: the bundled label photo in Scan, the bundled parcel photo in Inspect.
     /// DOCK_DEMO_PACKAGE=file|pkg4|pkg1|pkg2: the first package photo. Without the flag the cycle starts at
     /// Documents/demo/package.jpg if present, else pkg4 (ceramic plates).
+    /// DOCK_DEMO_PACKAGE=real: a recorded shift from photos copied to Documents/demo/ (never in the repo), see Shift.
     static var demoPackage: String?
 
     func useSample() {
+        if Self.demoPackage == "real", let steps = Shift.steps(), !steps.isEmpty { useShiftSample(steps); return }
         let label = step == .scan
         // A local photo copied onto the phone (devicectl, app data container) comes first; it is never in the repo.
         let file = Self.demoPackageFile()
@@ -724,6 +766,34 @@ final class Dock {
         }
         guard let img else { return }
         log.notice("[Dock] sample \(n, privacy: .public)")
+        take(img)
+    }
+
+    /// The shift, one step per Sample: in Scan the next label; in Inspect the next box or contents photo of the same
+    /// parcel (when the parcel has no more photos, the last one is retaken).
+    @ObservationIgnored private var shiftCursor = 0
+    private func useShiftSample(_ steps: [Shift.Step]) {
+        var pick: Shift.Step?
+        if step == .scan {
+            for k in 0..<steps.count {
+                let i = (shiftCursor + k) % steps.count
+                if steps[i].kind == .label { pick = steps[i]; shiftCursor = i + 1; break }
+            }
+        } else if step == .inspect {
+            if shiftCursor < steps.count, steps[shiftCursor].kind != .label {
+                pick = steps[shiftCursor]; shiftCursor += 1
+            } else {
+                pick = steps[..<min(shiftCursor, steps.count)].last { $0.kind != .label }
+            }
+        }
+        guard let pick else { return }
+        guard let img = Shift.image(pick.file) else {
+            log.error("[Dock] shift photo \(pick.file, privacy: .public) missing (copy it to Documents/demo/)")
+            error = "Demo photo \(pick.file) is not on this phone."
+            return
+        }
+        if step == .inspect { contentsMode = pick.kind == .contents }
+        log.notice("[Dock] shift \(pick.kind.rawValue, privacy: .public) \(pick.file, privacy: .public) (step \(self.shiftCursor) of \(steps.count))")
         take(img)
     }
 
@@ -760,13 +830,15 @@ final class Dock {
         return ToolResult(response: r, chip: "Label \(l.suite) · \(status)")
     }
 
-    func samplePackageTool() async -> ToolResult {
+    /// `contents`: the worker opened the box (inspect_contents). In the real shift the plan's next step decides.
+    func samplePackageTool(contents: Bool = false) async -> ToolResult {
         tab = 0
         await waitForWork(20)
         if step == .scan && label != nil { step = .inspect }   // escalations: keep the read and continue, as "Keep, continue"
         guard step == .inspect else {
             return ToolResult(response: ["ok": false, "error": notReady], chip: "Inspect: \(notReady)", ok: false)
         }
+        contentsMode = contents
         useSample()
         await work?.value
         guard let i = inspection?.inspection else {
@@ -794,9 +866,22 @@ final class Dock {
         }
         // The sentence Dock speaks, built from the same fields as the card, so voice and screen never disagree.
         let word = ["intact": "intact", "minor_damage": "minor damage", "major_damage": "major damage"][condition] ?? condition.replacingOccurrences(of: "_", with: " ")
-        var say = (condition == "intact" ? "The box is intact" : "The box has \(word)") + "; it holds \(contentsLine)"
-        say += "."
-        if let loc = location { say += " It goes to \(loc.zone.name), \(Speaker.spell(loc.code))." }
+        let box = condition == "intact" ? "The box is intact" : "The box has \(word)"
+        var say: String
+        if contentsUnknown {
+            r["contents"] = "unknown"; r["next"] = "open the box and inspect the contents"
+            say = box + ", and nothing on it says what is inside."
+            if let loc = location {
+                say += loc.zone == .hold ? " Open it and show me the contents; until then it goes to \(loc.zone.name), \(Speaker.spell(loc.code))."
+                                         : " It goes to \(loc.zone.name), \(Speaker.spell(loc.code)), and gets opened there for the damage photos."
+            }
+        } else if contentsCheck {
+            say = "Inside: \(contentsLine). " + box + "."
+            if let loc = location { say += " It goes to \(loc.zone.name), \(Speaker.spell(loc.code))." }
+        } else {
+            say = box + "; it holds \(contentsLine)."
+            if let loc = location { say += " It goes to \(loc.zone.name), \(Speaker.spell(loc.code))." }
+        }
         r["say"] = say
         if ["intact", "minor_damage", "major_damage"].contains(condition), let hs = hs6Dotted { pendingHS = hs }
         return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (hsCode.map { " · HS \($0)" } ?? "") + (location.map { " → \($0.code)" } ?? ""))
@@ -807,6 +892,7 @@ final class Dock {
         switch name {
         case "scan_label", "use_sample_label": return await sampleLabelTool()
         case "inspect_box", "use_sample_package": return await samplePackageTool()
+        case "inspect_contents": return await samplePackageTool(contents: true)
         case "confirm_put_away":
             if step == .inspect && busy != nil { await waitForWork(20) }   // inspection still running: wait for it
             return runTool(name, args)
@@ -973,6 +1059,10 @@ final class Dock {
             log.notice("[Dock] voice command scan label"); voiceAnswer = "Scan label"
             Task { _ = await sampleLabelTool() }; return
         }
+        if t.range(of: "\\bopen(ed)? (it|the box)\\b|\\b(inspect|check)( the| what'?s)? (contents|inside)\\b|\\bwhat'?s inside\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command inspect contents"); voiceAnswer = "Inspect contents"
+            Task { _ = await samplePackageTool(contents: true) }; return
+        }
         if t.range(of: "\\b(inspect|check)( the| this| that)? (box|parcel|package)\\b|\\binspect (it|this)\\b|\\b(inspect|check|use)( the)? sample( package| parcel| box)?\\b|\\bsample (package|parcel|box)\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command inspect box"); voiceAnswer = "Inspect box"
             Task { _ = await samplePackageTool() }; return
@@ -1122,6 +1212,7 @@ extension ContentView {
         guard tab != nil || live || noIdle || pkg != nil else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
+        if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live {
@@ -1176,12 +1267,39 @@ struct CardHeader: View {
 
 struct SourceBadge: View {
     let source: Source
+    /// Cloud work is named for what runs it, so the video can point at it.
+    var text: String? = nil
     var body: some View {
         let c: Color = source == .onDevice ? .green : Color(hex: 0x5aa9ff)
-        Label(source.rawValue, systemImage: source == .onDevice ? "iphone" : "cloud")
+        Label(text ?? (source == .onDevice ? source.rawValue : "Gemini · Firebase AI Logic"), systemImage: source == .onDevice ? "iphone" : "cloud")
             .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 4)
             .background(c.opacity(0.18), in: Capsule()).foregroundStyle(c)
             .accessibilityLabel(source == .onDevice ? "Read on this phone" : "Checked in the cloud")
+    }
+}
+
+/// What Firebase just did (Gemini through Firebase AI Logic, Firestore writes the server acknowledged, Live voice),
+/// each line on screen for 8 seconds.
+struct FirebaseFeed: View {
+    let events = FirebaseEvents.shared
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let shown = events.recent.filter { e in ctx.date.timeIntervalSince(e.at) < 8 }
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(shown) { e in
+                    Label(e.text, systemImage: e.ok ? e.icon : "exclamationmark.triangle.fill")
+                        .font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                        .foregroundStyle(e.ok ? Color(hex: 0xffca28) : .orange)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(.black.opacity(0.78), in: Capsule())
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(.easeOut(duration: 0.25), value: shown.map(\.id))
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -1369,7 +1487,7 @@ struct VoiceBar: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("TALK TO DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
-                if liveOn { SourceBadge(source: .cloud) }
+                if liveOn { SourceBadge(source: .cloud, text: "Gemini Live · Firebase AI Logic") }
                 Spacer()
                 Button { expanded = false; if !liveOn { live.clear() } } label: {
                     Image(systemName: liveOn ? "chevron.down.circle.fill" : "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
@@ -1463,6 +1581,7 @@ struct ReceiveView: View {
                 }
                 .onChange(of: dock.step) { withAnimation { proxy.scrollTo("top", anchor: .top) } }
             }
+            .overlay(alignment: .bottom) { FirebaseFeed().padding(.horizontal).padding(.bottom, 6) }
             .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Receive")
             .navigationBarTitleDisplayMode(.inline)
@@ -1536,7 +1655,8 @@ struct ReceiveView: View {
     @ViewBuilder var inspectStep: some View {
         if let l = dock.label { customerSummary(l) }
         if let photo = dock.packagePhoto {
-            photoStrip(photo, retake: "Retake", icon: "camera")
+            if let box = dock.boxPhoto { openedBoxStrip(box) }
+            photoStrip(photo, retake: dock.contentsMode ? "Retake contents" : "Retake", icon: "camera")
         } else {
             viewer(nil, hint: "Show the whole parcel", icon: "shippingbox")
             captureButtons(title: "Photograph parcel", icon: "camera")
@@ -1553,6 +1673,7 @@ struct ReceiveView: View {
                         .buttonStyle(BigButton(color: .orange))
                 }.card()
             } else {
+                if dock.contentsUnknown && !dock.contentsCheck { openBoxCard }
                 contentsCard(p.inspection)
                 if let plan = dock.packPlan { packCard(plan) }
                 if let loc = dock.location { goesTo(loc) }
@@ -1641,6 +1762,33 @@ struct ReceiveView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(.white.opacity(0.08)))
         .accessibilityElement(children: .combine)
+    }
+
+    /// Sealed box, contents unknown: open it and photograph the goods (the box's damage grade and size are kept).
+    var openBoxCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Contents unknown. Open the box and photograph what is inside.", systemImage: "shippingbox")
+                .font(.headline).foregroundStyle(.orange)
+            Button { dock.contentsMode = true; showCamera = true } label: { Label("Photograph contents", systemImage: "camera") }
+                .buttonStyle(BigButton(color: .orange))
+                .disabled(dock.busy != nil)
+        }.card()
+    }
+
+    /// The box as received, above the contents photo, once the box was opened.
+    func openedBoxStrip(_ box: UIImage) -> some View {
+        HStack(spacing: 12) {
+            Image(uiImage: box).resizable().scaledToFill()
+                .frame(width: 128, height: 96).clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.1)))
+                .accessibilityLabel("Box photo")
+            VStack(alignment: .leading, spacing: 2) {
+                Text("BOX AS RECEIVED").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
+                Text(dock.boxCheck.map { dock.conditionText($0.inspection.condition) } ?? "").font(.subheadline.weight(.semibold))
+                Text("Opened · contents below").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     /// What is inside and its tariff code, at a glance.
@@ -1812,7 +1960,7 @@ struct ReceiveView: View {
         chips += flags.map { ($0.replacingOccurrences(of: "_", with: " ").uppercased(), Color.gray) }
         if p.photosNeeded { chips.append(("PHOTOS TO CUSTOMER", .gray)) }
         return VStack(alignment: .leading, spacing: 8) {
-            CardHeader(title: "PACKAGE", source: r.source, ms: r.ms, trailing: dock.preliminary ? "PRELIMINARY" : nil)
+            CardHeader(title: dock.contentsCheck ? "OPENED BOX" : "PACKAGE", source: r.source, ms: r.ms, trailing: dock.preliminary ? "PRELIMINARY" : nil)
             if dock.preliminary {
                 Label("Cloud busy: quick on-device look. It waits on hold until the cloud re-checks it.", systemImage: "clock.badge.exclamationmark")
                     .font(.footnote.weight(.semibold)).foregroundStyle(.orange)
