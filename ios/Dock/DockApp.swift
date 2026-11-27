@@ -679,6 +679,7 @@ final class Live {
 
     private func teardown() {
         tasks.forEach { $0.cancel() }; tasks = []
+        replyWatch?.cancel(); replyWatch = nil; toolSentAt = nil
         checkPending?.cancel(); checkPending = nil; routePending = false; sessionActive = false
         sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }; sessionObservers = []
         mic?.finish(); mic = nil
@@ -1066,6 +1067,10 @@ final class Live {
                         log.notice("[Dock] live msg audio=\(audioBytes)B said=\(c.outputAudioTranscription?.text ?? "", privacy: .public) turnComplete=\(c.isTurnComplete) interrupted=\(c.wasInterrupted)")
                     }
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
+                    if let sent = toolSentAt, audioBytes > 0 || c.outputAudioTranscription?.text != nil {
+                        toolSentAt = nil
+                        log.notice("[Dock] live reply after tool response: first output in \(Engine.ms(since: sent)) ms")
+                    }
                     defer {
                         if c.isTurnComplete {
                             if let hs = hsAfterReply { hsAfterReply = nil; appendHS(hs) }
@@ -1080,17 +1085,22 @@ final class Live {
                 case .toolCall(let call):
                     lastActivity = Date()
                     stream?.toolPending(true)
-                    var out: [FunctionResponsePart] = []
+                    var sentAny = false
                     for fc in call.functionCalls ?? [] {
                         let t = Date()
                         var args: [String: String] = [:]
                         for (k, v) in fc.args { if case .string(let x) = v { args[k] = x } }
                         let r = await dock?.runToolAsync(fc.name, args) ?? ToolResult(response: ["ok": false, "error": "no receiving state"], chip: "\(fc.name) unavailable", ok: false)
-                        log.notice("[Dock] live tool \(fc.name, privacy: .public) ok=\(r.ok) in \(Engine.ms(since: t)) ms")
+                        let toolMs = Engine.ms(since: t)
+                        log.notice("[Dock] live tool \(fc.name, privacy: .public) ok=\(r.ok) in \(toolMs) ms")
                         lines.append(LiveLine(role: r.ok ? .action : .failed, text: r.chip))
-                        out.append(FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId))
+                        // Each response goes out the moment it is ready (not after the other calls of the batch).
+                        let ts = Date()
+                        await s.sendFunctionResponses([FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId)])
+                        log.notice("[Dock] live tool response \(fc.name, privacy: .public) sent in \(Engine.ms(since: ts)) ms (\(toolMs + Engine.ms(since: ts)) ms after the call)")
+                        sentAny = true
                     }
-                    if !out.isEmpty { await s.sendFunctionResponses(out); log.notice("[Dock] live tool responses sent n=\(out.count)") }
+                    if sentAny { toolSentAt = Date(); armReplyWatch(s) }
                     // inspect_box: read the HS code after the model's reply, in the same voice and the same turn.
                     if let hs = dock?.pendingHS { dock?.pendingHS = nil; hsAfterReply = hs }
                 case .goingAwayNotice:
@@ -1106,6 +1116,20 @@ final class Live {
             let hadSession = active
             teardown()
             if hadSession { fallback("Live voice unavailable (\(Self.describe(error))). Using on-device push-to-talk.") }
+        }
+    }
+
+    /// After a tool response the model should speak at once. If nothing comes within 4 s (seen once: a 150 s
+    /// silence after scan_label until the worker spoke again), ask it for the reply in one short sentence.
+    @ObservationIgnored private var toolSentAt: Date?
+    @ObservationIgnored private var replyWatch: Task<Void, Never>?
+    private func armReplyWatch(_ s: LiveSession) {
+        replyWatch?.cancel()
+        replyWatch = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self, let sent = self.toolSentAt, self.active else { return }
+            log.notice("[Dock] live no reply \(Engine.ms(since: sent)) ms after the tool response: nudging the model")
+            await s.sendContent("The tool result above is ready. Tell the worker the result now, in one short sentence.", turnComplete: true)
         }
     }
 
@@ -1142,7 +1166,7 @@ final class Live {
 
     static let instructions = """
     You are Dock, the receiving assistant at a package forwarding warehouse that re-ships US purchases abroad.
-    You talk to a dock worker who has gloves on and both hands busy. Keep every answer short and spoken: one or two sentences.
+    You talk to a dock worker who has gloves on and both hands busy. Keep every answer to one short spoken sentence; the screen shows the details.
     Say suite numbers and location codes letter by letter and digit by digit, for example F L zero seven.
     Never say a customer's name. Refer to customers by suite, spoken letter by letter (V B X, 7 0 3 6 1).
     Use the tools for every action and every lookup; never guess what is in the warehouse or what happened.
@@ -1160,7 +1184,8 @@ final class Live {
     When the worker asks how to pack it, call packing_plan and say the summary in one sentence.
     Never say the word "sample"; it is just the label and the box in front of the worker.
     When the worker asks where this box or parcel goes, call current_parcel and say the zone and the location code.
-    When the worker says to put it away, call confirm_put_away.
+    When the worker says to put it away, call confirm_put_away. Treat "away", "it away", "put away", "store it" and "shelve it" as put away.
+    Never repeat a scan or an inspection that is already done for this parcel unless the worker asks to redo it; a tool that reports already_done means it is done.
     You can show things on the warehouse map with show_on_map. When the worker asks to see, show or find something on the map, or where to pick, call it, then say the locations in order. Never say you cannot show the map.
     """
 
@@ -1675,8 +1700,10 @@ final class PCMStream: @unchecked Sendable {
     /// Everything scheduled has played.
     var onDrained: (@Sendable () -> Void)?
 
-    /// Adaptive prebuffer: 600 ms to start; +250 ms after a turn with an underrun (max 1.5 s); -100 ms after 3 clean turns (min 600 ms).
-    static let prebufferMin = 0.60, prebufferMax = 1.50, prebufferUp = 0.25, prebufferDown = 0.10
+    /// Adaptive prebuffer: 350 ms to start; +50 ms after a turn with an underrun (max 500 ms); -50 ms after 3 clean turns (min 350 ms).
+    /// (The logged "prebuffer" is what was queued when playback started: one big chunk can be seconds long; that is
+    /// the size of the server's chunk, not a wait.)
+    static let prebufferMin = 0.35, prebufferMax = 0.50, prebufferUp = 0.05, prebufferDown = 0.05
     static let lowWater = 0.04, rebuffer = 0.40, minChunk = 0.10
     private var target = PCMStream.prebufferMin
     private var cleanTurns = 0

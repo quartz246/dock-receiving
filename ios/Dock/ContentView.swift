@@ -141,6 +141,13 @@ final class Dock {
 
     // MARK: Step 1 · scan label
 
+    /// The worker's own photo: its analysis starts now, and the next voice tool awaits it instead of loading a sample.
+    func takeFromCamera(_ img: UIImage) {
+        cameraShot = step
+        take(img)
+    }
+    @ObservationIgnored var cameraShot: Step?
+
     func take(_ img: UIImage) {
         guard let cg = img.uprightCG() else { return }
         switch step {
@@ -163,7 +170,9 @@ final class Dock {
         work = Task {
             defer { busy = nil }
             do {
-                var r = try await Engine.readLabel(cg, forceCloud: forceCloud)
+                let t0 = Date()
+                var r = try await Engine.readLabelCached(cg, forceCloud: forceCloud)
+                log.notice("[Dock] step scan_label ready_in=\(Engine.ms(since: t0)) ms (\(r.ms > Engine.ms(since: t0) + 50 ? "prefetched" : "live", privacy: .public)) model_ms=\(r.ms)")
                 var read = r.read
                 read.tracking = Rules.fixTracking(carrier: read.carrier, read.tracking)
                 match = Rules.matchCustomer(Rules.customers, suite: read.suite, name: read.recipient)
@@ -178,6 +187,7 @@ final class Dock {
                 speaker.announce(["suite"] + Speaker.code(read.suite) + [status] + extra,
                                  text: "Suite \(Speaker.spell(read.suite)). " + (why.isEmpty ? "Customer on file." : "Check: " + why.joined(separator: ", ") + "."))
                 if why.isEmpty || !Cloud.enabled || r.source == .cloud { step = .inspect }
+                if step == .inspect { prefetchShift() }
             } catch {
                 self.error = error.localizedDescription
                 speaker.announce(["unreadable"], text: "Label unreadable. Try again.")
@@ -190,23 +200,34 @@ final class Dock {
     func inspect(_ cg: CGImage, contents: Bool = false) {
         busy = contents ? "Checking the contents in the cloud…" : "Inspecting in the cloud…"; error = nil; inspectFailed = false
         Task.detached(priority: .utility) { _ = HtsRag.shared }  // build the HTS RAG index while the cloud inspects
+        let country = countryFull, t0 = Date()
+        let stepName = contents ? "inspect_contents" : "inspect_box"
         work = Task {
-            defer { busy = nil }
+            defer { busy = nil; cloudSince = nil }
             do {
-                let r = try await Engine.inspect(cg, country: countryFull, contents: contents)
+                // One request per photo: a prefetch of this photo, if any, is the request we await here.
+                let e = try Engine.inspectEntry(cg, country: country, contents: contents)
+                cloudSince = e.started
+                let r = try await e.value()
+                let how = e.reused && e.started < t0 ? "prefetched" : "live"
+                log.notice("[Dock] step \(stepName, privacy: .public) ready_in=\(Engine.ms(since: t0)) ms (\(how, privacy: .public)) model_ms=\(r.ms)")
                 inspection = contents ? mergeContents(r) : r; contentsCheck = contents; bump(.cloud, label: false)
                 FirebaseEvents.shared.add("Gemini \(Cloud.modelName) · Firebase AI Logic · \(contents ? "contents" : "inspect") \(String(format: "%.1f s", Double(r.ms) / 1000))", icon: "cloud.fill")
-                announceInspection(); await classify(r.inspection)
+                announceInspection()
+                classifyLater(r.inspection)
+                prefetchShift()
             } catch {
+                // On the device only when the cloud failed (offline, quota, error or the 20 s budget), never as a second path.
                 let cloudErr = error.localizedDescription
                 queued.append(cg)
                 busy = "Cloud unavailable · checking on this phone…"
-                if let r = try? await Engine.inspectOnDevice(cg, country: countryFull, contents: contents) {
+                if let r = try? await Engine.inspectOnDevice(cg, country: country, contents: contents) {
                     inspection = contents ? mergeContents(r) : r; contentsCheck = contents; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
+                    log.notice("[Dock] step \(stepName, privacy: .public) ready_in=\(Engine.ms(since: t0)) ms (device after cloud failure)")
                     announceInspection(offline: true)
                     if preliminary, !rid.isEmpty { startRecheck(cg, rid: rid, contents: contents) }
-                    await classify(r.inspection)
+                    classifyLater(r.inspection)
                 } else {
                     inspectFailed = true
                     self.error = "Package check queued: \(cloudErr)"
@@ -215,6 +236,25 @@ final class Dock {
             }
         }
     }
+
+    /// The HTS line fills in after the card: the RAG never holds up the inspection, the Live reply or put-away.
+    func classifyLater(_ i: Inspection) {
+        htsWork?.cancel()
+        let gen = parcelGen
+        htsWork = Task {
+            let p = await classify(i)
+            // Already put away while the HTS was still coming: update that saved receipt.
+            if let p, savedGen == gen, !lastSavedRid.isEmpty {
+                Cloud.updateReceipt(id: lastSavedRid, ["hts10": p.hts_code, "hts_rulings": p.rulings])
+                log.notice("[Dock] receipt \(self.lastSavedRid, privacy: .public) hts10 filled in after put-away: \(p.hts_code, privacy: .public)")
+            }
+        }
+    }
+    @ObservationIgnored var htsWork: Task<Void, Never>?
+    @ObservationIgnored var lastSavedRid = ""
+    @ObservationIgnored var savedGen = -1
+    /// When the cloud request for the photo on screen started (prefetch included): the badge clock ticks from here.
+    var cloudSince: Date?
 
     /// condition, marks, then where it goes (same line as the web): "Intact. Heavy. Large box floor, F L, 0 7."
     func announceInspection(offline: Bool = false) {
@@ -263,10 +303,16 @@ final class Dock {
 
     /// HTS-10 by RAG: passages retrieved on the phone (CBP rulings + US HTS schedule), Gemini through Firebase AI Logic
     /// (or Apple's on-device model offline) picks one and cites rulings; cross-checked against Gemini's HS-6.
-    func classify(_ i: Inspection) async {
-        busy = "Looking up HTS code…"
+    /// Returns the pick, applied to the screen only if the same parcel is still on it.
+    @discardableResult
+    func classify(_ i: Inspection) async -> HtsCandidate? {
+        let gen = parcelGen, t0 = Date()
+        htsLooking = true
         let q = i.customsDescription.isEmpty ? i.contents : i.customsDescription
         let r = await Hts.classify(q, hs6: i.hs6)
+        log.notice("[Dock] step hts ready_in=\(Engine.ms(since: t0)) ms (after the card)")
+        guard gen == parcelGen else { return r?.lines.first }
+        htsLooking = false
         hts = r?.lines; htsAgrees = r?.agrees ?? false; htsTried = true; htsRag = r?.rag
         htsPick = r?.lines.first
         if let t = r?.rag, t.passages > 0 {
@@ -275,7 +321,11 @@ final class Dock {
                 FirebaseEvents.shared.add("Gemini · Firebase AI Logic picked HTS \(t.pick)" + (t.cited.first.map { " citing \($0)" } ?? "") + " · \(String(format: "%.1f s", Double(t.generateMs) / 1000))", icon: "cloud.fill")
             }
         }
+        return r?.lines.first
     }
+    /// Bumped by next(): late results of the previous parcel never land on the new one.
+    @ObservationIgnored var parcelGen = 0
+    var htsLooking = false
 
     /// One line per RAG step, for the contents card.
     var ragSteps: [String] {
@@ -431,6 +481,8 @@ final class Dock {
         doc["has_photo"] = packagePhoto != nil
         if contentsCheck { doc["contents_photo"] = true; if let b = boxCheck { doc["box_condition"] = b.inspection.condition } }
         Cloud.saveReceipt(id: rid, doc)
+        lastSavedRid = rid; savedGen = parcelGen
+        prefetchShift(nextLabel: true)
         if let photo = packagePhoto { Photos.shared.save(rid: rid, photo: photo, at: at) }
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
                                     goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription },
@@ -456,6 +508,7 @@ final class Dock {
     // MARK: Step 4 · done
 
     func next() {
+        parcelGen += 1; htsLooking = false; cameraShot = nil
         step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
         hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; htsRag = nil; why = []; match = .unknown; error = nil
         markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
@@ -829,6 +882,32 @@ final class Dock {
         take(img)
     }
 
+    /// Demo shift: start the next photo's analysis as soon as the previous step is done, exactly as the worker's
+    /// shutter would (the same single cloud request is then awaited by the tool; the badge shows its real model time).
+    /// After a label read: that parcel's box (or contents) photo. After an inspection: its contents photo, if next.
+    /// After put-away: the next label (read on this phone).
+    func prefetchShift(nextLabel: Bool = false) {
+        guard Self.demoPackage == "real", let steps = Shift.steps(), !steps.isEmpty else { return }
+        let country = countryFull
+        var pick: Shift.Step?
+        if !nextLabel && (step == .inspect || step == .putAway) {
+            if shiftCursor < steps.count, steps[shiftCursor].kind != .label { pick = steps[shiftCursor] }
+        } else {
+            for k in 0..<steps.count {
+                let i = (shiftCursor + k) % steps.count
+                if steps[i].kind == .label { pick = steps[i]; break }
+            }
+        }
+        guard let pick else { return }
+        let kind = pick.kind, file = pick.file
+        log.notice("[Dock] prefetch \(kind.rawValue, privacy: .public) \(file, privacy: .public)")
+        Task.detached(priority: .userInitiated) {
+            guard let cg = Shift.image(file)?.uprightCG() else { return }
+            if kind == .label { _ = try? await Engine.readLabelCached(cg) }
+            else { _ = try? Engine.inspectEntry(cg, country: country, contents: kind == .contents) }
+        }
+    }
+
     /// Documents/demo/package.jpg, downscaled to at most 1600 px; nil if it is not there.
     static func demoPackageFile() -> UIImage? {
         let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -847,9 +926,18 @@ final class Dock {
     func sampleLabelTool() async -> ToolResult {
         tab = 0
         await waitForWork(20)
-        if step != .scan { next() }   // a sample label always starts a new parcel
-        useSample()
-        await work?.value
+        let already = label != nil && (step == .inspect || step == .putAway)
+        if already {
+            // Never re-run a step that is done for this parcel (a misheard command): answer with the read we have.
+            log.notice("[Dock] scan_label: label already read for this parcel, answer reused")
+        } else if cameraShot == .scan {
+            await work?.value   // the worker's own label photo, already being read
+            cameraShot = nil
+        } else {
+            if step != .scan { next() }   // a sample label always starts a new parcel
+            useSample()
+            await work?.value
+        }
         guard let l = label?.read else {
             return ToolResult(response: ["ok": false, "error": error ?? "Label unreadable."], chip: "Label: unreadable", ok: false)
         }
@@ -858,6 +946,7 @@ final class Dock {
         var r: [String: Any] = ["ok": true, "suite": l.suite, "destination": countryFull, "status": status, "checks": why,
                                 "read_on": label?.source == .onDevice ? "this phone (on-device model)" : "cloud", "seconds": Double(label?.ms ?? 0) / 1000,
                                 "next": step == .inspect ? "inspect the parcel" : "the label needs checking"]
+        if already { r["already_done"] = true }
         if step == .scan { r["note"] = "Escalations need a decision on screen before inspection." }
         return ToolResult(response: r, chip: "Label \(l.suite) · \(status)")
     }
@@ -870,9 +959,20 @@ final class Dock {
         guard step == .inspect else {
             return ToolResult(response: ["ok": false, "error": notReady], chip: "Inspect: \(notReady)", ok: false)
         }
-        contentsMode = contents
-        useSample()
-        await work?.value
+        // Never re-run a step that is done for this parcel (a misheard "put it away" must not re-inspect).
+        let already = inspection != nil && (!contents || contentsCheck)
+        if already {
+            log.notice("[Dock] \(contents ? "inspect_contents" : "inspect_box", privacy: .public): already done for this parcel, answer reused")
+        } else if cameraShot == .inspect {
+            await work?.value   // the worker's own photo, already being inspected
+            cameraShot = nil
+        } else {
+            contentsMode = contents
+            let t0 = Date()
+            useSample()
+            await work?.value
+            log.notice("[Dock] tool \(contents ? "inspect_contents" : "inspect_box", privacy: .public) card ready in \(Engine.ms(since: t0)) ms")
+        }
         guard let i = inspection?.inspection else {
             return ToolResult(response: ["ok": false, "error": error ?? "Inspection failed.", "say": "I could not inspect the box. Please retake the photo."],
                               chip: "Inspect: failed", ok: false)
@@ -885,6 +985,7 @@ final class Dock {
                                 "size": i.sizeClass, "lithium": i.lithium, "destination": countryFull, "destination_verdict": i.destinationVerdict,
                                 "labels_to_apply": shipLabels.map(\.title), "checked_in": inspection?.source == .cloud ? "cloud" : "this phone",
                                 "seconds": Double(inspection?.ms ?? 0) / 1000]
+        if already { r["already_done"] = true }
         r["contents"] = contentsLine
         // No HS digits for the model at all: the app reads the code itself from clips after the reply (Live rewords digits).
         if let p = packPlan { r["pack"] = p.summary }
@@ -1120,7 +1221,8 @@ final class Dock {
         // Short utterances are commands; anything longer is a question.
         if words.count <= 4 {
             if has("cancel") { log.notice("[Dock] voice command cancel"); voiceAnswer = "Cancelled"; cancel(); return }
-            if has("confirm") || has("put away") || has("putaway") {
+            // Tolerant: "it away" (a clipped "put it away"), "store it", "shelve it".
+            if has("confirm") || has("put away") || has("putaway") || has("away") || has("store it") || has("shelve") {
                 log.notice("[Dock] voice command confirm"); voiceAnswer = "Confirm put away"
                 if step == .inspect && canPutAway { goPutAway() } else { confirm() }
                 return
@@ -1244,7 +1346,7 @@ extension ContentView {
         guard tab != nil || live || noIdle || pkg != nil else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
-        if pkg == "real" { Shift.check() }
+        if pkg == "real" { Shift.check(); dock.prefetchShift(nextLabel: true) }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live {
@@ -1293,6 +1395,18 @@ struct CardHeader: View {
             if let trailing { Text(trailing).font(.caption.bold()) }
             if let source { SourceBadge(source: source) }
             if let ms { Text(String(format: "%.1f s", Double(ms) / 1000)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+        }
+    }
+}
+
+/// "Gemini · Firebase AI Logic … 1.8 s", ticking from when the request for this photo really started; when the
+/// answer lands the card header shows the real model time (CardHeader ms) and this view goes away.
+struct CloudClock: View {
+    let since: Date
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.1)) { ctx in
+            Text("Gemini · Firebase AI Logic … " + String(format: "%.1f s", max(0, ctx.date.timeIntervalSince(since))))
+                .font(.caption2.bold().monospacedDigit()).foregroundStyle(Color(hex: 0x5aa9ff))
         }
     }
 }
@@ -1630,7 +1744,7 @@ struct ReceiveView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showCamera) { CameraPicker { dock.take($0) }.ignoresSafeArea() }
+            .sheet(isPresented: $showCamera) { CameraPicker { img in dock.takeFromCamera(img) }.ignoresSafeArea() }
             .fullScreenCover(isPresented: Binding(get: { zoom != nil }, set: { if !$0 { zoom = nil } })) {
                 ZStack(alignment: .topTrailing) {
                     Color.black.ignoresSafeArea()
@@ -1658,7 +1772,10 @@ struct ReceiveView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .overlay(alignment: .bottom) {
                     if let b = dock.busy {
-                        HStack(spacing: 8) { ProgressView().tint(.white); Text(b).foregroundStyle(.white) }
+                        HStack(spacing: 8) {
+                            ProgressView().tint(.white); Text(b).foregroundStyle(.white)
+                            if let t = dock.cloudSince { CloudClock(since: t) }
+                        }
                             .font(.callout.weight(.medium)).padding(10).frame(maxWidth: .infinity).background(.black.opacity(0.6))
                             .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: 16, bottomTrailingRadius: 16))
                     }
@@ -1789,6 +1906,7 @@ struct ReceiveView: View {
             HStack(spacing: 8) {
                 if dock.busy != nil { ProgressView().tint(.white) }
                 Text(dock.busy ?? hint).font(.callout.weight(.medium)).foregroundStyle(.white)
+                if dock.busy != nil, let t = dock.cloudSince { CloudClock(since: t) }
             }.padding(12).frame(maxWidth: .infinity).background(.black.opacity(0.6))
         }
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -1837,7 +1955,7 @@ struct ReceiveView: View {
                     .font(.caption.bold()).foregroundStyle(dock.htsAgrees ? .green : .orange)
             } else if dock.htsTried {
                 Label("No HTS line found: Gemini HS-6", systemImage: "exclamationmark.triangle.fill").font(.caption.bold()).foregroundStyle(.orange)
-            } else if dock.busy != nil {
+            } else if dock.htsLooking {
                 HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Looking up HTS…").font(.caption) }
             }
             ForEach(dock.ragSteps, id: \.self) { step in
@@ -1878,7 +1996,10 @@ struct ReceiveView: View {
                 .accessibilityLabel("Photo taken")
             VStack(alignment: .leading, spacing: 8) {
                 if let b = dock.busy {
-                    HStack(spacing: 6) { ProgressView(); Text(b).font(.subheadline.weight(.medium)).lineLimit(2) }
+                    HStack(spacing: 6) {
+                        ProgressView(); Text(b).font(.subheadline.weight(.medium)).lineLimit(2)
+                        if let t = dock.cloudSince { CloudClock(since: t) }
+                    }
                 }
                 HStack(spacing: 8) {
                     Button { showCamera = true } label: { Label(retake, systemImage: icon).frame(minHeight: 44) }

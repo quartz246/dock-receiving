@@ -24,6 +24,13 @@ enum Cloud {
             catch { log.error("[Dock] anon auth failed: \(String(reflecting: error), privacy: .public)") }
             await Inventory.shared.listen()
         }
+        // Warm-up once per launch: one tiny generateContent on the inspect model (TLS, App Check token, model routing),
+        // so the first parcel is not the cold call; and the HTS RAG index is built off the main thread.
+        Task.detached(priority: .utility) { _ = HtsRag.shared }
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            await Engine.warmUp()
+        }
         Task {
             let t0 = Date()
             do { let t = try await AppCheck.appCheck().token(forcingRefresh: false); log.notice("[Dock] app check token ok in \(Engine.ms(since: t0)) ms, expires \(t.expirationDate, privacy: .public)") }

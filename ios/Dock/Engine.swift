@@ -4,6 +4,8 @@ import Vision
 import FoundationModels
 import FirebaseAILogic
 import os
+import UIKit
+import CryptoKit
 
 let log = Logger(subsystem: "com.viabox.dock", category: "Dock")
 
@@ -31,7 +33,7 @@ struct LabelRead {
 struct Inspection {
     @Guide(description: "Parcel condition", .anyOf(["intact", "minor_damage", "major_damage", "no_parcel"]))
     var condition: String
-    @Guide(description: "Short, concrete description of any damage")
+    @Guide(description: "Any damage, at most 12 words; empty if intact")
     var damageNotes: String
     @Guide(description: "What the item most likely is, from box print, brand, visible items or label; unknown if you cannot tell")
     var contents: String
@@ -41,7 +43,7 @@ struct Inspection {
     var handling: [String]
     @Guide(description: "True if commonly prohibited or restricted for international air shipping")
     var restricted: Bool
-    @Guide(description: "One sentence of packing instructions for the international leg")
+    @Guide(description: "Packing instructions for the international leg, at most 12 words")
     var packing: String
     @Guide(description: "True if the customer should get damage photos before we ship")
     var photosNeeded: Bool
@@ -53,7 +55,7 @@ struct Inspection {
     var lithium: String
     @Guide(description: "Can these goods be shipped by air courier to the destination country", .anyOf(["allowed", "restricted", "prohibited"]))
     var destinationVerdict: String
-    @Guide(description: "One sentence: why, and what document, license or carrier rule applies at the destination; empty if plainly allowed")
+    @Guide(description: "Why, and what document, license or carrier rule applies at the destination, at most 20 words; empty if plainly allowed")
     var destinationNote: String
     @Guide(description: "Box size judged against the photo: small fits in one hand, medium shoebox to carry-on, large bigger than carry-on, oversize needs two people or a pallet", .anyOf(["small", "medium", "large", "oversize"]))
     var sizeClass: String
@@ -63,11 +65,11 @@ struct Inspection {
     var voidFill: Bool
     @Guide(description: "True if the goods need fragile handling")
     var fragileHandling: Bool
-    @Guide(description: "Battery handling instruction for the carrier, or empty if there is no battery")
+    @Guide(description: "Battery handling instruction for the carrier, at most 12 words; empty if there is no battery")
     var batteryHandling: String
-    @Guide(description: "Short carrier notes for this parcel, or empty")
+    @Guide(description: "Carrier notes for this parcel, at most 12 words; usually empty")
     var carrierNotes: String
-    @Guide(description: "One short sentence: how to pack it, like 'Double-wall box with bubble wrap; apply the UN3481 lithium label.'")
+    @Guide(description: "How to pack it, at most 14 words, like 'Double-wall box with bubble wrap; apply the UN3481 lithium label.'")
     var packSummary: String
 }
 
@@ -105,6 +107,15 @@ struct RagTrace: Sendable, Hashable {
     var rejected = false
 }
 
+/// RAG picks per goods + HS-6 + passages, for the session.
+enum RagPickCache {
+    struct Answer: Sendable, Decodable { var passage: Int?; var hts_code: String?; var rulings: [String]?; var reason: String? }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var picks: [String: Answer] = [:]
+    static func get(_ k: String) -> Answer? { lock.lock(); defer { lock.unlock() }; return picks[k] }
+    static func put(_ k: String, _ a: Answer) { lock.lock(); if picks.count > 200 { picks.removeAll() }; picks[k] = a; lock.unlock() }
+}
+
 enum Hts {
     /// HTS RAG, all on the phone or through Firebase AI Logic; no server of ours:
     ///  1. retrieve (on device, HtsRag): HTS lines under Gemini's HS-6 + the CBP rulings classifier's candidates,
@@ -128,24 +139,43 @@ enum Hts {
         guard !r.passages.isEmpty else { return (lines, r.agrees, trace) }
         let prompt = "Goods: \(description)\n\nPassages:\n\(HtsRag.context(r.passages))"
         let t0 = Date()
-        var pick: HtsPick?
-        if Cloud.enabled, CloudQuota.pausedUntil == nil {
+        var pick: (passage: Int, htsCode: String, rulings: [String])?
+        // The same goods + HS-6 + passages get the same pick for the whole session (no flip between calls).
+        let cacheKey = description.lowercased() + "|" + hs6 + "|" + r.passages.map { p in p.digits }.joined(separator: ",")
+        if let c = RagPickCache.get(cacheKey) {
+            pick = (c.passage ?? 0, c.hts_code ?? "", c.rulings ?? []); trace.source = .cloud
+            log.notice("[Dock] rag generate cached pick=\(c.hts_code ?? "-", privacy: .public)")
+        } else if Cloud.enabled, CloudQuota.pausedUntil == nil {
             do {
-                pick = try await Engine.withTimeout(8) {
-                    let session = LanguageModelSession(model: Cloud.gemini, instructions: HtsRag.instructions)
-                    return try await session.respond(to: prompt, generating: HtsPick.self, options: GenerationOptions(temperature: 0)).content
+                // Firebase AI Logic GenerativeModel: temperature 0 and the code as an enum of the retrieved passages
+                // (GeminiLanguageModel in FirebaseAILogic 13.2 sends neither temperature nor token limits).
+                let codes = r.passages.map { p in p.htsno }
+                let schema: Schema = .object(properties: [
+                    "passage": .integer(description: "Number of the passage picked, like 2 for [P2]"),
+                    "hts_code": .enumeration(values: codes, description: "HTS code of the picked passage, exactly as written in that passage"),
+                    "rulings": .array(items: .string(), description: "CBP ruling numbers from the passages that support the pick; empty if none fits"),
+                    "reason": .string(description: "One short sentence: why this line fits the goods"),
+                ], propertyOrdering: ["passage", "hts_code", "rulings", "reason"])
+                let model = Cloud.ai.generativeModel(
+                    modelName: Cloud.modelName,
+                    generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 200, responseMIMEType: "application/json", responseSchema: schema),
+                    systemInstruction: ModelContent(role: "system", parts: HtsRag.instructions))
+                let a: RagPickCache.Answer = try await Engine.cloudOnce("rag pick") {
+                    let resp = try await model.generateContent(prompt)
+                    guard let t = resp.text, let d = t.data(using: .utf8) else { throw DockError.emptyReply }
+                    return try JSONDecoder().decode(RagPickCache.Answer.self, from: d)
                 }
-                trace.source = .cloud
+                pick = (a.passage ?? 0, a.hts_code ?? "", a.rulings ?? []); trace.source = .cloud
+                RagPickCache.put(cacheKey, a)
             } catch {
-                if CloudQuota.isQuota(error) { CloudQuota.trip(error) }
                 log.error("[Dock] rag generate cloud failed: \(String(reflecting: error), privacy: .public)")
             }
         }
         if pick == nil, SystemLanguageModel.default.isAvailable {
             do {
                 let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: HtsRag.instructions)
-                pick = try await session.respond(to: prompt, generating: HtsPick.self).content
-                trace.source = .onDevice
+                let k = try await session.respond(to: prompt, generating: HtsPick.self).content
+                pick = (k.passage, k.htsCode, k.rulings); trace.source = .onDevice
             } catch { log.error("[Dock] rag generate on-device failed: \(String(reflecting: error), privacy: .public)") }
         }
         trace.generateMs = Engine.ms(since: t0)
@@ -176,13 +206,15 @@ enum Source: String {
 }
 
 enum DockError: LocalizedError {
-    case noModel, offline, timeout(Int), quotaPaused(Date)
+    case noModel, offline, timeout(Int), quotaPaused(Date), badImage, emptyReply
     var errorDescription: String? {
         switch self {
         case .noModel: "No on-device model and no Firebase project configured."
         case .offline: "Offline: package check queued for the cloud."
         case .timeout(let s): "Cloud did not answer in \(s) s (check model name, App Check, AI Logic setup)."
         case .quotaPaused(let d): "Gemini quota exhausted: cloud checks paused until \(d.formatted(date: .omitted, time: .shortened))."
+        case .badImage: "The photo could not be encoded."
+        case .emptyReply: "The cloud returned an empty answer."
         }
     }
 }
@@ -230,6 +262,46 @@ enum CloudQuota {
     }
     /// Throws at once while paused, so no request is sent.
     static func gate() throws { if let u = pausedUntil { throw DockError.quotaPaused(u) } }
+}
+
+/// In-flight / finished cloud inspections by photo, so every caller awaits the same single request.
+enum InspectCache {
+    final class Entry: @unchecked Sendable {
+        let task: Task<InspectResult, Error>
+        let started: Date
+        let key: String
+        var reused = false
+        init(task: Task<InspectResult, Error>, started: Date, key: String) { self.task = task; self.started = started; self.key = key }
+        /// The result; a failed request is dropped from the cache so a later attempt can call again.
+        func value() async throws -> InspectResult {
+            do { return try await task.value } catch { InspectCache.drop(key); throw error }
+        }
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: Entry] = [:]
+    static func entry(_ key: String, start: @escaping @Sendable () async throws -> InspectResult) -> Entry {
+        lock.lock(); defer { lock.unlock() }
+        if let e = entries[key] { e.reused = true; return e }
+        if entries.count > 40 { entries.removeAll() }
+        let e = Entry(task: Task { try await start() }, started: Date(), key: key)
+        entries[key] = e
+        return e
+    }
+    static func drop(_ key: String) { lock.lock(); entries[key] = nil; lock.unlock() }
+}
+
+enum LabelCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [String: Task<LabelResult, Error>] = [:]
+    static func entry(_ key: String, start: @escaping @Sendable () async throws -> LabelResult) -> Task<LabelResult, Error> {
+        lock.lock(); defer { lock.unlock() }
+        if let t = entries[key] { return t }
+        if entries.count > 20 { entries.removeAll() }
+        let t = Task { try await start() }
+        entries[key] = t
+        return t
+    }
+    static func drop(_ key: String) { lock.lock(); entries[key] = nil; lock.unlock() }
 }
 
 struct LabelResult { let read: LabelRead; let ms: Int; let source: Source; let ocr: String; let barcodes: [String] }
@@ -299,23 +371,155 @@ enum Engine {
         return LabelResult(read: r.content, ms: ms(since: t0), source: .cloud, ocr: ocrText, barcodes: codes)
     }
 
+    /// Label read, cached by the photo's pixels: a prefetch and the later tool call share one read.
+    static func readLabelCached(_ image: CGImage, forceCloud: Bool = false) async throws -> LabelResult {
+        guard !forceCloud, let px = image.dataProvider?.data as Data? else { return try await readLabel(image, forceCloud: forceCloud) }
+        let key = "label|" + SHA256.hash(data: px).map { b in String(format: "%02x", b) }.joined()
+        let e = LabelCache.entry(key) { try await readLabel(image) }
+        do { return try await e.value } catch { LabelCache.drop(key); throw error }
+    }
+
     /// Package judgment in the cloud: damage grade, contents, HS code, restrictions, packing.
     /// Our bench showed on-device models under-rate damage and invent HS codes, so this never runs locally.
     /// `contents`: the photo shows the goods out of an opened box (contentsInstructions), not the parcel itself.
+    /// ONE cloud call per photo: the call is cached by the photo's bytes (+ mode + country), so a prefetch, the
+    /// worker's shutter and the Live tool all await the same request.
     static func inspect(_ image: CGImage, country: String, contents: Bool = false) async throws -> InspectResult {
+        try await inspectEntry(image, country: country, contents: contents).value()
+    }
+
+    /// The cached (or newly started) cloud inspection for this photo. `reused` = it was already in flight or done.
+    static func inspectEntry(_ image: CGImage, country: String, contents: Bool = false) throws -> InspectCache.Entry {
         guard Cloud.enabled else { throw DockError.noModel }
+        try CloudQuota.gate()
+        guard let jpeg = jpeg(image, maxSide: 768, quality: 0.7) else { throw DockError.badImage }
+        let key = (contents ? "contents|" : "box|") + country + "|" + SHA256.hash(data: jpeg).map { b in String(format: "%02x", b) }.joined()
+        return InspectCache.entry(key) { try await inspectCloud(jpeg, country: country, contents: contents) }
+    }
+
+    /// Long side at most `maxSide` px, JPEG at `quality` (768 px / 0.7: about 60-70 KB instead of ~320 KB at 1600 px).
+    static func jpeg(_ image: CGImage, maxSide: CGFloat, quality: CGFloat) -> Data? {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let s = min(1, maxSide / max(w, h))
+        let size = CGSize(width: (w * s).rounded(), height: (h * s).rounded())
+        let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; fmt.opaque = true
+        let small = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+            UIImage(cgImage: image).draw(in: CGRect(origin: .zero, size: size))
+        }
+        return small.jpegData(compressionQuality: quality)
+    }
+
+    /// The inspect schema for the Firebase AI Logic GenerativeModel: same keys, enums and descriptions as `Inspection`
+    /// (decoded with GeneratedContent(json:)). This path, unlike GeminiLanguageModel in FirebaseAILogic 13.2, sends
+    /// temperature, maxOutputTokens and our own 768 px JPEG.
+    static let inspectFields: [(String, Schema)] = {
+        let body: [(String, Schema)] = [
+            ("condition", .enumeration(values: ["intact", "minor_damage", "major_damage", "no_parcel"], description: "Parcel condition")),
+            ("damageNotes", .string(description: "Any damage, at most 12 words; empty if intact")),
+            ("contents", .string(description: "What the item most likely is, from box print, brand, visible items or label; unknown if you cannot tell")),
+            ("hs6", .string(description: "6-digit Harmonized System code for the contents, digits only; empty if contents unknown")),
+            ("handling", .array(items: .string(), description: "Handling flags chosen from: fragile, liquid, lithium_battery, aerosol, perfume, magnet, heavy, oversize, perishable")),
+            ("restricted", .boolean(description: "True if commonly prohibited or restricted for international air shipping")),
+            ("packing", .string(description: "Packing instructions for the international leg, at most 12 words")),
+            ("photosNeeded", .boolean(description: "True if the customer should get damage photos before we ship")),
+            ("customsDescription", .string(description: "Plain customs description of the goods for a CN23 form, specific: material and use, like 'Men's cotton T-shirts' or 'Handheld electronic multi-tool with lithium-ion battery'")),
+            ("quantity", .integer(description: "Estimated number of items inside, at least 1")),
+            ("lithium", .enumeration(values: ["none", "in_equipment", "with_equipment", "battery_only"], description: "Lithium battery status")),
+            ("destinationVerdict", .enumeration(values: ["allowed", "restricted", "prohibited"], description: "Can these goods be shipped by air courier to the destination country")),
+            ("destinationNote", .string(description: "Why, and what document, license or carrier rule applies at the destination, at most 20 words; empty if plainly allowed")),
+            ("sizeClass", .enumeration(values: ["small", "medium", "large", "oversize"], description: "Box size judged against the photo: small fits in one hand, medium shoebox to carry-on, large bigger than carry-on, oversize needs two people or a pallet")),
+            ("boxType", .enumeration(values: ["single_wall", "double_wall", "crate", "original_box_ok"], description: "Outer packing for the international leg: single_wall box, double_wall box, wooden crate, or original_box_ok if the retail box can travel as is")),
+            ("voidFill", .boolean(description: "True if the box needs void fill (bubble wrap, air pillows) so the goods cannot move")),
+            ("fragileHandling", .boolean(description: "True if the goods need fragile handling")),
+            ("batteryHandling", .string(description: "Battery handling instruction for the carrier, at most 12 words; empty if there is no battery")),
+            ("carrierNotes", .string(description: "Carrier notes for this parcel, at most 12 words; usually empty")),
+            ("packSummary", .string(description: "How to pack it, at most 14 words, like 'Double-wall box with bubble wrap; apply the UN3481 lithium label.'")),
+        ]
+        return body
+    }()
+    static let inspectSchema: Schema = .object(properties: Dictionary(uniqueKeysWithValues: inspectFields), propertyOrdering: inspectFields.map { f in f.0 })
+
+    private static func inspectCloud(_ jpeg: Data, country: String, contents: Bool) async throws -> InspectResult {
         let t0 = Date()
         let instructions = contents ? contentsInstructions : inspectInstructions
         let prompt = inspectPrompt(country: country, contents: contents)
-        let r = try await cloudRetry(contents ? "inspect contents" : "inspect") {
-            let session = LanguageModelSession(model: Cloud.gemini, instructions: instructions)
-            // Temperature 0: the same photo gets the same verdict (web: 5/5 identical at 0).
-            return try await session.respond(generating: Inspection.self, options: GenerationOptions(temperature: 0)) {
-                prompt
-                Attachment(image)
-            }
+        let model = Cloud.ai.generativeModel(
+            modelName: Cloud.modelName,
+            generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 1024, responseMIMEType: "application/json", responseSchema: inspectSchema),
+            systemInstruction: ModelContent(role: "system", parts: instructions))
+        let kb = jpeg.count / 1024
+        log.notice("[Dock] inspect request \(contents ? "contents" : "box", privacy: .public) jpeg=\(kb) KB model=\(Cloud.modelName, privacy: .public)")
+        let text: String = try await cloudOnce(contents ? "inspect contents" : "inspect") {
+            let r = try await model.generateContent(prompt, InlineDataPart(data: jpeg, mimeType: "image/jpeg"))
+            guard let t = r.text, !t.isEmpty else { throw DockError.emptyReply }
+            return t
         }
-        return InspectResult(inspection: r.content, ms: ms(since: t0))
+        let i = try Inspection(GeneratedContent(json: text))
+        return InspectResult(inspection: i, ms: ms(since: t0))
+    }
+
+    /// One tiny request at launch so the first inspection is not a cold call (counts 1 call against the daily quota).
+    static func warmUp() async {
+        guard Cloud.enabled, CloudQuota.pausedUntil == nil else { return }
+        let t0 = Date()
+        let m = Cloud.ai.generativeModel(modelName: Cloud.modelName, generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 4))
+        do {
+            _ = try await withTimeout(10) { try await m.generateContent("Reply OK.").text ?? "" }
+            log.notice("[Dock] warm-up generateContent ok in \(ms(since: t0)) ms model=\(Cloud.modelName, privacy: .public)")
+        } catch {
+            if CloudQuota.isQuota(error) { CloudQuota.trip(error) }
+            log.error("[Dock] warm-up failed: \(String(reflecting: error), privacy: .public)")
+        }
+    }
+
+    /// Second identical request if the first is still out after this many seconds (free-tier tail latency: 2 of 6
+    /// probe calls took 12.7 s and 26.4 s, the rest 1.9-4.6 s). Costs one extra call only for slow photos. nil = off.
+    static let hedgeAfter: Double? = 5
+    static let cloudBudget: Double = 20
+
+    /// One cloud attempt (plus the hedge) inside `cloudBudget`; one retry only for a fast transient failure (503/500).
+    /// No retry on a timeout: the caller falls back to the device instead of calling the cloud again.
+    static func cloudOnce<T: Sendable>(_ what: String, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        let t0 = Date()
+        try CloudQuota.gate()
+        let run: @Sendable () async throws -> T = { try await hedged(what, op) }
+        do {
+            return try await withTimeout(cloudBudget, run)
+        } catch {
+            if CloudQuota.isQuota(error) { CloudQuota.trip(error); throw error }
+            if case DockError.timeout = error { throw error }
+            let left = cloudBudget - Date().timeIntervalSince(t0) - 1
+            guard let reason = retryReason(error), left >= 6 else { throw error }
+            log.notice("[Dock] cloud retry 1 after \(reason, privacy: .public) (\(what, privacy: .public), \(Int(left)) s left)")
+            try await Task.sleep(for: .seconds(1))
+            return try await withTimeout(left, run)
+        }
+    }
+
+    /// First answer wins; the hedge is sent only while the first request is still out after `hedgeAfter`.
+    static func hedged<T: Sendable>(_ what: String, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        guard let after = hedgeAfter else { return try await op() }
+        return try await withThrowingTaskGroup(of: T?.self) { g in
+            g.addTask { try await op() }
+            g.addTask {
+                try await Task.sleep(for: .seconds(after))
+                if CloudQuota.pausedUntil != nil { return nil }
+                log.notice("[Dock] cloud hedge: \(what, privacy: .public) still out after \(Int(after)) s, second request sent")
+                return try await op()
+            }
+            defer { g.cancelAll() }
+            var firstError: Error?
+            while true {
+                do {
+                    guard let next = try await g.next() else { break }
+                    if let v = next { return v }
+                } catch {
+                    if CloudQuota.isQuota(error) { throw error }
+                    if firstError == nil { firstError = error }
+                }
+            }
+            throw firstError ?? DockError.timeout(Int(after))
+        }
     }
 
     static let cloudTimeout = 15
