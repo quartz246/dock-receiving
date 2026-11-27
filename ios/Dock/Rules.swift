@@ -187,6 +187,7 @@ enum Warehouse {
         var zone: String
         var code: String
         var condition: String = ""
+        var goods: String? = nil
     }
 
     struct Decision: Hashable, Sendable {

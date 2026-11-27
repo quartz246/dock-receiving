@@ -28,6 +28,7 @@ final class Dock {
     var htsTried = false
     var htsAgrees = false
     var markedDamaged = false     // worker override ("damaged" by voice or button)
+    var damageNote = ""
     var location: Warehouse.Decision?
     var rid = ""
     var receivingImage: UIImage?
@@ -272,12 +273,14 @@ final class Dock {
             "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
         ]
         if markedDamaged { doc["damage_marked_by_worker"] = true }
+        if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
         // Same as the web: `at` = new Date().toISOString(), `day` = its first 10 chars (UTC); the Today list queries `day`.
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
         let at = iso.string(from: Date())
         doc["at"] = at; doc["day"] = String(at.prefix(10))
         Cloud.saveReceipt(id: rid, doc)
-        inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition))
+        inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
+                                    goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription }))
         received.add(.init(id: rid, suite: l.suite, carrier: l.carrier, trackingTail: String(l.tracking.suffix(6)), zone: loc.zone.rawValue,
                            code: loc.code, condition: condition, labelSource: label?.source.rawValue ?? "",
                            packageSource: inspection?.source.rawValue ?? "", labelMs: label?.ms, at: Date()))
@@ -298,7 +301,7 @@ final class Dock {
     func next() {
         step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
         hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
-        markedDamaged = false; location = nil; rid = ""; receivingImage = nil
+        markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil
     }
 
     func cancel() {
@@ -325,6 +328,111 @@ final class Dock {
                                                      lithium: p.lithium, marks: shipLabels.map(\.title).filter { $0 != "CONTENTS" }))
         r.scale = 3
         return r.uiImage
+    }
+
+    // MARK: Talk to Dock tools (Gemini Live function calls, executed here)
+
+    private var notReady: String {
+        switch step {
+        case .scan: label == nil ? "No label scanned yet." : "The label needs checking first."
+        case .inspect: busy != nil ? "Still inspecting the parcel." : "Photograph the parcel first."
+        case .putAway: "Ready to put away."
+        case .done: "Already put away; waiting for the next label."
+        }
+    }
+
+    func runTool(_ name: String, _ args: [String: String]) -> ToolResult {
+        switch name {
+        case "confirm_put_away":
+            if step == .inspect && canPutAway { goPutAway() }
+            guard step == .putAway, let loc = location else {
+                return ToolResult(response: ["ok": false, "error": notReady], chip: "Put away: \(notReady)", ok: false)
+            }
+            let id = rid
+            confirm()
+            return ToolResult(response: ["ok": true, "receipt": id, "location": loc.code, "zone": loc.zone.name],
+                              chip: "Confirmed put away \(loc.code)")
+        case "mark_damaged":
+            guard step == .inspect || step == .putAway else {
+                return ToolResult(response: ["ok": false, "error": notReady], chip: "Damage: \(notReady)", ok: false)
+            }
+            if let n = args["note"], !n.isEmpty { damageNote = n }
+            markDamaged()
+            var r: [String: Any] = ["ok": true, "condition": "major_damage"]
+            if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why }
+            return ToolResult(response: r, chip: "Marked damaged" + (location.map { " → \($0.code)" } ?? ""))
+        case "next_parcel":
+            if step == .putAway || (step == .inspect && label != nil) {
+                return ToolResult(response: ["ok": false, "error": "The current parcel is not put away yet. Confirm put away first, or cancel on screen."],
+                                  chip: "Next: current parcel not put away", ok: false)
+            }
+            next()
+            return ToolResult(response: ["ok": true, "message": "Ready for the next label."], chip: "Next parcel")
+        case "print_receiving_label":
+            if step == .inspect && canPutAway { goPutAway() }
+            guard let img = receivingImage else {
+                return ToolResult(response: ["ok": false, "error": notReady], chip: "Print: \(notReady)", ok: false)
+            }
+            Printer.print(img, name: "Receiving \(rid)")
+            return ToolResult(response: ["ok": true, "receipt": rid], chip: "Printing receiving label")
+        case "print_contents_label":
+            guard let img = contentsLabelImage() else {
+                return ToolResult(response: ["ok": false, "error": "Inspect the parcel first."], chip: "Print: inspect the parcel first", ok: false)
+            }
+            Printer.print(img, name: "Contents \(label?.read.suite ?? "")")
+            return ToolResult(response: ["ok": true], chip: "Printing contents label")
+        case "current_parcel":
+            var r: [String: Any] = ["step": step.title]
+            guard let l = label?.read else {
+                r["parcel"] = "none"; return ToolResult(response: r, chip: "Current parcel: none")
+            }
+            r["suite"] = l.suite; r["customer"] = shortName; r["destination"] = countryName; r["condition"] = condition
+            r["carrier"] = l.carrier; r["weight"] = l.weight; r["checks"] = why
+            if let i = inspection?.inspection {
+                r["goods"] = i.customsDescription.isEmpty ? i.contents : i.customsDescription
+                r["destination_verdict"] = i.destinationVerdict; r["labels_to_apply"] = shipLabels.map(\.title)
+            }
+            if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why }
+            return ToolResult(response: r, chip: "Looked up \(l.suite)")
+        case "find_parcels":
+            let q = (args["query"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            guard !q.isEmpty else { return ToolResult(response: ["ok": false, "error": "Empty query."], chip: "Search: empty query", ok: false) }
+            // Names never leave the phone in inventory: resolve them here from the customer list.
+            let nq = Rules.norm(q)
+            let nameSuites = Set(Rules.customers.filter { c in
+                let n = c.name.lowercased()
+                return n.contains(q) || q.split(separator: " ").contains { $0.count >= 3 && n.contains($0) }
+            }.map(\.suite))
+            let byName = Dictionary(Rules.customers.map { ($0.suite, $0.name) }, uniquingKeysWith: { a, _ in a })
+            let hits = inventory.items.filter { _, s in
+                (nq.count >= 3 && nq.contains(where: \.isNumber) && Rules.norm(s.suite).contains(nq))
+                    || nameSuites.contains(s.suite)
+                    || (s.goods?.lowercased().contains(q) ?? false)
+            }.sorted { $0.value.code < $1.value.code }
+            let list: [[String: Any]] = hits.prefix(10).map { id, s in
+                var d: [String: Any] = ["receipt": id, "suite": s.suite, "location": s.code, "zone": Zone(rawValue: s.zone)?.name ?? s.zone, "condition": s.condition]
+                if let g = s.goods { d["goods"] = g }
+                if let n = byName[s.suite] { d["customer"] = Self.short(n) }
+                return d
+            }
+            return ToolResult(response: ["ok": true, "total": hits.count, "parcels": list],
+                              chip: "Found \(hits.count) parcel\(hits.count == 1 ? "" : "s") for “\(args["query"] ?? "")”")
+        case "warehouse_summary":
+            var zones: [String: Any] = [:]
+            for z in Zone.allCases { zones[z.name] = inventory.count(z) }
+            return ToolResult(response: ["in_stock": inventory.items.count, "by_zone": zones, "received_today_this_phone": received.today.count,
+                                         "live_inventory": inventory.live],
+                              chip: "Warehouse: \(inventory.items.count) in stock")
+        default:
+            return ToolResult(response: ["ok": false, "error": "Unknown tool \(name)."], chip: "Unknown tool \(name)", ok: false)
+        }
+    }
+
+    /// "Marco Okafor" -> "Marco O."
+    static func short(_ full: String) -> String {
+        let p = full.split(separator: " ").map(String.init)
+        guard let f = p.first else { return "" }
+        return p.count > 1 ? "\(f) \(p.last!.prefix(1))." : f
     }
 
     // MARK: Voice
@@ -542,54 +650,147 @@ struct VoiceToggle: View {
     }
 }
 
-/// Push-to-talk mic + the last command / question and its answer.
+/// "Talk to Dock": a live Gemini conversation; falls back to on-device push-to-talk.
 struct VoiceBar: View {
     let dock: Dock
     let listener = Listener.shared
+    let live = Live.shared
+
+    var liveOn: Bool { live.active || live.connecting }
+
     var body: some View {
         VStack(spacing: 8) {
-            if dock.voiceHeard != nil || listener.listening || listener.error != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(listener.listening ? "LISTENING" : "ASK DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
-                        if listener.listening && listener.onDevice { Text("on this phone").font(.caption2).foregroundStyle(.green) }
-                        Spacer()
-                        if let s = dock.voiceSource { SourceBadge(source: s) }
-                        if let ms = dock.voiceMs { Text(String(format: "%.1f s", Double(ms) / 1000)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
-                        if !listener.listening {
-                            Button { dock.voiceHeard = nil; dock.voiceAnswer = nil; listener.error = nil } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
-                            }.accessibilityLabel("Close")
-                        }
-                    }
-                    if let e = listener.error { Text(e).font(.footnote).foregroundStyle(.orange) }
-                    let heard = listener.listening ? listener.transcript : (dock.voiceHeard ?? "")
-                    if !heard.isEmpty { Text("“\(heard)”").font(.callout.italic()) }
-                    if dock.voiceBusy { HStack { ProgressView(); Text("Thinking…").font(.footnote).foregroundStyle(.secondary) } }
-                    if let a = dock.voiceAnswer, !listener.listening { Text(a).font(.callout.weight(.semibold)) }
-                }
-                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            if liveOn || !live.lines.isEmpty { livePanel }
+            else if dock.voiceHeard != nil || listener.listening || listener.error != nil || live.error != nil { pttPanel }
             HStack(spacing: 12) {
-                Text(listener.listening ? "Listening… say confirm, next, repeat, print label, damaged, or ask a question" : "Tap the mic: confirm · next · repeat · print label · damaged · or ask")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                Button { listener.toggle() } label: {
-                    Image(systemName: listener.listening ? "waveform" : "mic.fill")
-                        .font(.title2.bold()).frame(width: 60, height: 60)
-                        .foregroundStyle(listener.listening ? Color.black : Color.white)
-                        .background(listener.listening ? Color.red : Color.white.opacity(0.14), in: Circle())
-                        .symbolEffect(.variableColor.iterative, isActive: listener.listening)
-                }
-                .accessibilityLabel(listener.listening ? "Stop listening" : "Talk to Dock")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusTitle).font(.subheadline.bold())
+                    Text(statusDetail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                Button { tap() } label: { micButton }
+                    .accessibilityLabel(liveOn ? "End conversation with Dock" : listener.listening ? "Stop listening" : "Talk to Dock")
             }
         }
         .padding(.horizontal).padding(.top, 8).padding(.bottom, 6)
         .background(.bar)
         .animation(.snappy, value: listener.listening)
+        .animation(.snappy, value: liveOn)
+        .animation(.snappy, value: live.lines)
         .animation(.snappy, value: dock.voiceHeard)
+        .sensoryFeedback(.start, trigger: liveOn)
         .sensoryFeedback(.start, trigger: listener.listening)
+    }
+
+    func tap() {
+        if listener.listening { listener.finish(); return }
+        live.toggle(dock)
+    }
+
+    var statusTitle: String {
+        if live.connecting { return "Connecting to Dock…" }
+        if live.active { return live.speaking ? "Dock is talking" : "Listening · just talk" }
+        if listener.listening { return "Listening on this phone" }
+        return "Talk to Dock"
+    }
+    var statusDetail: String {
+        if liveOn { return "Say \"put it away\", \"it's damaged\", \"where are Novak's parcels?\" Tap to end." }
+        if listener.listening { return "Say confirm, next, repeat, print label, damaged, or ask a question" }
+        return "Hands-free: tap once and speak"
+    }
+
+    var micButton: some View {
+        let on = liveOn || listener.listening
+        return ZStack {
+            if live.active {
+                Circle().stroke(Color.red.opacity(0.5), lineWidth: 3).frame(width: 60, height: 60)
+                    .phaseAnimator([false, true]) { v, up in v.scaleEffect(up ? 1.35 : 1).opacity(up ? 0 : 1) }
+                        animation: { _ in .easeOut(duration: 1.1) }
+            }
+            if live.connecting { ProgressView().tint(.white) }
+            else {
+                Image(systemName: live.active ? (live.speaking ? "waveform" : "mic.fill") : listener.listening ? "waveform" : "mic.fill")
+                    .font(.title2.bold())
+                    .foregroundStyle(on ? Color.black : Color.white)
+                    .symbolEffect(.variableColor.iterative, isActive: live.speaking || listener.listening)
+            }
+        }
+        .frame(width: 64, height: 64)
+        .background(on ? Color.red : Color.white.opacity(0.14), in: Circle())
+    }
+
+    var livePanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("TALK TO DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
+                if liveOn { SourceBadge(source: .cloud) }
+                Spacer()
+                if !liveOn {
+                    Button { live.clear() } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
+                    }.accessibilityLabel("Close transcript")
+                }
+            }
+            if let e = live.error { Text(e).font(.footnote).foregroundStyle(.orange) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(live.lines) { l in line(l).id(l.id) }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 180)
+                .onChange(of: live.lines) { if let id = live.lines.last?.id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } } }
+            }
+            if live.lines.isEmpty && live.active { Text("Say something…").font(.callout).foregroundStyle(.secondary) }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    @ViewBuilder func line(_ l: LiveLine) -> some View {
+        switch l.role {
+        case .worker:
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "person.fill").foregroundStyle(.secondary).font(.caption)
+                Text(l.text).font(.callout).foregroundStyle(.secondary)
+            }.accessibilityLabel("You said: \(l.text)")
+        case .dock:
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "waveform").foregroundStyle(Color(hex: 0x5aa9ff)).font(.caption)
+                Text(l.text).font(.callout.weight(.semibold))
+            }.accessibilityLabel("Dock: \(l.text)")
+        case .action, .failed:
+            Label(l.text, systemImage: l.role == .action ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 6)
+                .foregroundStyle(l.role == .action ? Color.green : Color.orange)
+                .background((l.role == .action ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+        }
+    }
+
+    var pttPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(listener.listening ? "LISTENING" : "ASK DOCK").font(.caption2.bold()).foregroundStyle(.secondary).tracking(1)
+                if listener.listening && listener.onDevice { Text("on this phone").font(.caption2).foregroundStyle(.green) }
+                Spacer()
+                if let s = dock.voiceSource { SourceBadge(source: s) }
+                if let ms = dock.voiceMs { Text(String(format: "%.1f s", Double(ms) / 1000)).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+                if !listener.listening {
+                    Button { dock.voiceHeard = nil; dock.voiceAnswer = nil; listener.error = nil; live.error = nil } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 32, height: 32)
+                    }.accessibilityLabel("Close")
+                }
+            }
+            if let e = live.error { Text(e).font(.footnote).foregroundStyle(.orange) }
+            if let e = listener.error { Text(e).font(.footnote).foregroundStyle(.orange) }
+            let heard = listener.listening ? listener.transcript : (dock.voiceHeard ?? "")
+            if !heard.isEmpty { Text("“\(heard)”").font(.callout.italic()) }
+            if dock.voiceBusy { HStack { ProgressView(); Text("Thinking…").font(.footnote).foregroundStyle(.secondary) } }
+            if let a = dock.voiceAnswer, !listener.listening { Text(a).font(.callout.weight(.semibold)) }
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 

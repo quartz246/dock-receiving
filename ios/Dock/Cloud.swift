@@ -95,7 +95,8 @@ final class Inventory {
                     let x = d.data()
                     let loc = x["location"] as? [String: Any]
                     m[d.documentID] = Warehouse.Stock(suite: x["suite"] as? String ?? "", zone: loc?["zone"] as? String ?? "",
-                                                      code: loc?["code"] as? String ?? "", condition: x["condition"] as? String ?? "")
+                                                      code: loc?["code"] as? String ?? "", condition: x["condition"] as? String ?? "",
+                                                      goods: (x["customs_description"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? x["contents"] as? String)
                 }
                 let n = m.count, pending = snap.metadata.hasPendingWrites
                 log.notice("[Dock] inventory snapshot n=\(n) pending=\(pending) after \(Engine.ms(since: t0)) ms")

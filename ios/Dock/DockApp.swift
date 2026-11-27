@@ -5,6 +5,7 @@ import AVFoundation
 import Speech
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import FirebaseAILogic
 
 @main
 struct DockApp: App {
@@ -82,6 +83,8 @@ final class Speaker {
     var on: Bool { didSet { UserDefaults.standard.set(on, forKey: "dock.voice.on"); if !on { synth.stopSpeaking(at: .immediate) } } }
     private(set) var last = ""
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
+    /// Set while a Gemini Live session talks, so two voices never overlap.
+    @ObservationIgnored var muted = false
 
     init() { on = UserDefaults.standard.object(forKey: "dock.voice.on") as? Bool ?? true }
 
@@ -89,7 +92,7 @@ final class Speaker {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         last = t
-        guard on else { return }
+        guard on, !muted else { return }
         let s = AVAudioSession.sharedInstance()
         if s.category != .playAndRecord { try? s.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers]) }
         try? s.setActive(true)
@@ -227,4 +230,318 @@ final class Listener {
         }
         return s == .authorized
     }
+}
+
+// MARK: - Talk to Dock (Gemini Live through Firebase AI Logic)
+
+/// One line of the live transcript.
+struct LiveLine: Identifiable, Hashable {
+    enum Role: Hashable { case worker, dock, action, failed }
+    let id = UUID()
+    let role: Role
+    var text: String
+}
+
+/// Result of a tool run against the receiving state.
+struct ToolResult {
+    let response: [String: Any]
+    let chip: String
+    var ok = true
+}
+
+/// Hands-free conversation: mic audio streams to Gemini Live, Dock's voice streams back,
+/// and every action or lookup goes through a function call executed on this phone.
+@MainActor
+@Observable
+final class Live {
+    static let shared = Live()
+    static let modelName = "gemini-3.1-flash-live-preview"   // measured: setup 680 ms, first audio 1.38 s
+    static let silenceLimit: TimeInterval = 60
+
+    private(set) var active = false
+    private(set) var connecting = false
+    private(set) var speaking = false
+    private(set) var lines: [LiveLine] = []
+    var error: String?
+
+    @ObservationIgnored weak var dock: Dock?
+    @ObservationIgnored private var session: LiveSession?
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var player: AVAudioPlayerNode?
+    @ObservationIgnored private var playFormat: AVAudioFormat?
+    @ObservationIgnored private var tasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var lastActivity = Date()
+    @ObservationIgnored private var t0 = Date()
+    @ObservationIgnored private var firstAudio = true
+    @ObservationIgnored private var pendingBuffers = 0
+    @ObservationIgnored private var mic: AsyncStream<Data>.Continuation?
+
+    static var micDeclared: Bool { Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil }
+
+    func clear() { lines = []; error = nil }
+
+    func toggle(_ dock: Dock) { active || connecting ? stop(reason: nil) : start(dock) }
+
+    func start(_ dock: Dock) {
+        guard !active, !connecting else { return }
+        self.dock = dock
+        error = nil
+        guard Self.micDeclared else {
+            error = "Talk to Dock needs microphone permission in this build."
+            return
+        }
+        guard Cloud.enabled else { fallback("Talk to Dock needs the cloud (no Firebase project in this build)."); return }
+        lines = []
+        connecting = true
+        t0 = Date()
+        Task {
+            guard await AVAudioApplication.requestRecordPermission() else {
+                connecting = false; error = "Microphone is off for Dock in Settings."; return
+            }
+            do {
+                let model = Cloud.ai.liveModel(
+                    modelName: Self.modelName,
+                    generationConfig: LiveGenerationConfig(responseModalities: [.audio],
+                                                           inputAudioTranscription: AudioTranscriptionConfig(),
+                                                           outputAudioTranscription: AudioTranscriptionConfig()),
+                    tools: [.functionDeclarations(Self.declarations)],
+                    systemInstruction: ModelContent(role: "system", parts: Self.instructions)
+                )
+                let s = try await model.connect()
+                guard connecting else { await s.close(); return }   // worker tapped stop while connecting
+                session = s
+                log.notice("[Dock] live connect ok in \(Engine.ms(since: self.t0)) ms model=\(Self.modelName, privacy: .public)")
+                try startAudio(s)
+                connecting = false; active = true; firstAudio = true; lastActivity = Date()
+                Speaker.shared.muted = true
+                tasks.append(Task { await self.receive(s) })
+                tasks.append(Task { await self.watchSilence() })
+            } catch {
+                log.error("[Dock] live connect failed after \(Engine.ms(since: self.t0)) ms: \(String(reflecting: error), privacy: .public)")
+                teardown()
+                fallback("Live voice unavailable (\(Self.describe(error))). Using on-device push-to-talk.")
+            }
+        }
+    }
+
+    func stop(reason: String?) {
+        guard active || connecting else { return }
+        log.notice("[Dock] live stop after \(Engine.ms(since: self.t0)) ms reason=\(reason ?? "worker", privacy: .public)")
+        if let reason { lines.append(LiveLine(role: .action, text: reason)) }
+        let s = session
+        teardown()
+        Task { await s?.close() }
+    }
+
+    private func teardown() {
+        tasks.forEach { $0.cancel() }; tasks = []
+        mic?.finish(); mic = nil
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            player?.stop()
+            engine.stop()
+        }
+        engine = nil; player = nil; session = nil
+        active = false; connecting = false; speaking = false
+        Speaker.shared.muted = false
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+    }
+
+    /// Live failed: say so, then fall back to the on-device push-to-talk path.
+    private func fallback(_ why: String) {
+        error = why
+        Speaker.shared.say(why.hasPrefix("Live voice unavailable") ? "Live voice unavailable. Using push to talk on this phone." : why)
+        Listener.shared.start()
+    }
+
+    static func describe(_ e: Error) -> String {
+        if e is LiveSessionSetupError { return "setup rejected" }
+        if e is LiveSessionLostConnectionError { return "connection lost" }
+        if (e as NSError).domain == NSURLErrorDomain { return "offline" }
+        return "error"
+    }
+
+    // MARK: audio
+
+    private func startAudio(_ s: LiveSession) throws {
+        let a = AVAudioSession.sharedInstance()
+        // voiceChat turns on Apple's echo cancellation, so Dock's voice does not loop back into the mic.
+        try a.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+        try a.setActive(true, options: .notifyOthersOnDeactivation)
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        try input.setVoiceProcessingEnabled(true)
+        let player = AVAudioPlayerNode()
+        guard let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false),
+              let sendFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)
+        else { throw DockError.noModel }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+        let (stream, cont) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(64))
+        try Self.tapMic(input, to: sendFormat, cont)
+        engine.prepare()
+        try engine.start()
+        player.play()
+        self.engine = engine; self.player = player; self.playFormat = playFormat; self.mic = cont
+        // One sender keeps audio chunks in order.
+        tasks.append(Task.detached {
+            for await chunk in stream { await s.sendAudioRealtime(chunk) }
+        })
+    }
+
+    /// Mic -> 16 kHz mono Int16 PCM. Runs on the audio thread, outside the main actor.
+    nonisolated private static func tapMic(_ input: AVAudioInputNode, to out: AVAudioFormat, _ cont: AsyncStream<Data>.Continuation) throws {
+        let inFormat = input.outputFormat(forBus: 0)
+        guard let conv = AVAudioConverter(from: inFormat, to: out) else { throw DockError.noModel }
+        nonisolated(unsafe) let converter = conv
+        nonisolated(unsafe) let outFormat = out
+        let ratio = out.sampleRate / inFormat.sampleRate
+        input.removeTap(onBus: 0)
+        input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { buf, _ in
+            nonisolated(unsafe) let input = buf
+            let cap = AVAudioFrameCount(Double(input.frameLength) * ratio) + 64
+            guard let o = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: cap) else { return }
+            nonisolated(unsafe) var fed = false
+            var err: NSError?
+            converter.convert(to: o, error: &err) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true; status.pointee = .haveData; return input
+            }
+            let n = Int(o.frameLength)
+            guard err == nil, n > 0, let p = o.int16ChannelData else { return }
+            cont.yield(Data(bytes: p[0], count: n * MemoryLayout<Int16>.size))
+        }
+    }
+
+    /// Model audio arrives as 24 kHz Int16 PCM; the player wants Float32.
+    private func play(_ data: Data, mimeType: String) {
+        guard let player, let playFormat else { return }
+        let n = data.count / 2
+        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(n)) else { return }
+        buf.frameLength = AVAudioFrameCount(n)
+        let dst = buf.floatChannelData![0]
+        data.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: Int16.self)
+            for i in 0..<n { dst[i] = Float(Int16(littleEndian: src[i])) / 32768 }
+        }
+        if firstAudio {
+            firstAudio = false
+            log.notice("[Dock] live first audio in \(Engine.ms(since: self.t0)) ms mime=\(mimeType, privacy: .public)")
+        }
+        pendingBuffers += 1; speaking = true
+        Self.schedule(player, buf) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.pendingBuffers = max(0, self.pendingBuffers - 1)
+                if self.pendingBuffers == 0 { self.speaking = false; self.lastActivity = Date() }
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+
+    /// The completion runs on the audio render thread: keep it off the main actor.
+    nonisolated private static func schedule(_ p: AVAudioPlayerNode, _ b: AVAudioPCMBuffer, done: @escaping @Sendable () -> Void) {
+        p.scheduleBuffer(b) { done() }
+    }
+
+    private func stopPlayback() {
+        player?.stop(); pendingBuffers = 0; speaking = false
+        player?.play()
+    }
+
+    // MARK: messages
+
+    private func receive(_ s: LiveSession) async {
+        do {
+            for try await msg in s.responses {
+                guard !Task.isCancelled else { return }
+                switch msg.payload {
+                case .content(let c):
+                    if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
+                    if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date() }
+                    if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t) }
+                    for part in c.modelTurn?.parts ?? [] {
+                        if let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio") { play(a.data, mimeType: a.mimeType); lastActivity = Date() }
+                    }
+                case .toolCall(let call):
+                    lastActivity = Date()
+                    var out: [FunctionResponsePart] = []
+                    for fc in call.functionCalls ?? [] {
+                        let t = Date()
+                        var args: [String: String] = [:]
+                        for (k, v) in fc.args { if case .string(let x) = v { args[k] = x } }
+                        let r = dock?.runTool(fc.name, args) ?? ToolResult(response: ["ok": false, "error": "no receiving state"], chip: "\(fc.name) unavailable", ok: false)
+                        log.notice("[Dock] live tool \(fc.name, privacy: .public) ok=\(r.ok) in \(Engine.ms(since: t)) ms")
+                        lines.append(LiveLine(role: r.ok ? .action : .failed, text: r.chip))
+                        out.append(FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId))
+                    }
+                    if !out.isEmpty { await s.sendFunctionResponses(out) }
+                case .goingAwayNotice:
+                    log.notice("[Dock] live server going away")
+                default:
+                    break
+                }
+            }
+            if active { stop(reason: "Session ended") }
+        } catch {
+            guard !Task.isCancelled else { return }
+            log.error("[Dock] live stream failed: \(String(reflecting: error), privacy: .public)")
+            let hadSession = active
+            teardown()
+            if hadSession { fallback("Live voice unavailable (\(Self.describe(error))). Using on-device push-to-talk.") }
+        }
+    }
+
+    /// Transcripts stream in pieces: extend the current line while the same voice keeps talking.
+    private func append(_ role: LiveLine.Role, _ text: String) {
+        if let last = lines.last, last.role == role { lines[lines.count - 1].text += text }
+        else { lines.append(LiveLine(role: role, text: text.trimmingCharacters(in: .whitespaces))) }
+    }
+
+    private func watchSilence() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(5))
+            if active && !speaking && Date().timeIntervalSince(lastActivity) > Self.silenceLimit {
+                stop(reason: "Closed after a minute of silence")
+                return
+            }
+        }
+    }
+
+    static func json(_ d: [String: Any]) -> JSONObject { d.mapValues(value) }
+    static func value(_ v: Any) -> JSONValue {
+        switch v {
+        case let b as Bool: .bool(b)
+        case let i as Int: .number(Double(i))
+        case let x as Double: .number(x)
+        case let s as String: .string(s)
+        case let a as [Any]: .array(a.map(value))
+        case let o as [String: Any]: .object(json(o))
+        default: .null
+        }
+    }
+
+    // MARK: model setup
+
+    static let instructions = """
+    You are Dock, the receiving assistant at a package forwarding warehouse that re-ships US purchases abroad.
+    You talk to a dock worker who has gloves on and both hands busy. Keep every answer short and spoken: one or two sentences.
+    Say suite numbers and location codes letter by letter and digit by digit, for example F L zero seven.
+    Use the tools for every action and every lookup; never guess what is in the warehouse or what happened.
+    After an action, confirm in a few words what you did. If a tool says it cannot do something, say why in one sentence.
+    Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL large box floor, DG dangerous goods, DC damage cage, HD compliance hold.
+    """
+
+    static let declarations: [FunctionDeclaration] = [
+        FunctionDeclaration(name: "confirm_put_away", description: "Confirm the current parcel is put away at its assigned location and save the receipt.", parameters: [:]),
+        FunctionDeclaration(name: "mark_damaged", description: "Mark the current parcel as major damage; it then goes to the damage cage unless it is on compliance hold.",
+                            parameters: ["note": .string(description: "What the damage looks like, in the worker's words")], optionalParameters: ["note"]),
+        FunctionDeclaration(name: "next_parcel", description: "Finish with the current parcel and get ready to scan the next label.", parameters: [:]),
+        FunctionDeclaration(name: "print_receiving_label", description: "Print the 4x6 receiving label (suite, location, barcode) for the current parcel.", parameters: [:]),
+        FunctionDeclaration(name: "print_contents_label", description: "Print the 4x6 customs contents label for the current parcel.", parameters: [:]),
+        FunctionDeclaration(name: "current_parcel", description: "The parcel being received now: suite, customer short name, condition, goods, assigned location and open checks.", parameters: [:]),
+        FunctionDeclaration(name: "find_parcels", description: "Search parcels in stock by suite, customer name or goods.",
+                            parameters: ["query": .string(description: "Suite like VBX-61750, a customer name, or goods like shoes")]),
+        FunctionDeclaration(name: "warehouse_summary", description: "Parcels in stock per zone and parcels received today.", parameters: [:]),
+    ]
 }
