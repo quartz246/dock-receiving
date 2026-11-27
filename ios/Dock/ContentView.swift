@@ -684,21 +684,40 @@ final class Dock {
     @ObservationIgnored private var samplePackage = 0
 
     /// Same as tapping Sample: the bundled label photo in Scan, the bundled parcel photo in Inspect.
-    /// DOCK_DEMO_PACKAGE=pkg4|pkg1|pkg2: the first package photo. Without the flag the cycle starts at pkg4 (ceramic dinnerware).
+    /// DOCK_DEMO_PACKAGE=file|pkg4|pkg1|pkg2: the first package photo. Without the flag the cycle starts at
+    /// Documents/demo/package.jpg if present, else pkg4 (ceramic plates).
     static var demoPackage: String?
 
     func useSample() {
         let label = step == .scan
-        let packages = ["pkg4", "pkg1", "pkg2"]
+        // A local photo copied onto the phone (devicectl, app data container) comes first; it is never in the repo.
+        let file = Self.demoPackageFile()
+        let packages = (file != nil ? ["file"] : []) + ["pkg4", "pkg1", "pkg2"]
         var n = label ? ["L03", "L05"][sampleLabel % 2] : packages[samplePackage % packages.count]
-        if !label, samplePackage == 0, let d = Self.demoPackage, packages.contains(d) { n = d }
+        if !label, samplePackage == 0, let d = Self.demoPackage {
+            if d == "file" {
+                if file != nil { n = "file" } else { log.notice("[Dock] demo package Documents/demo/package.jpg missing, using pkg4"); n = "pkg4" }
+            } else if packages.contains(d) { n = d }
+        }
         if label { sampleLabel += 1 } else { samplePackage += 1 }
         let img: UIImage?
-        if n == "pkg4" { img = UIImage(data: DemoPhotos.pkg4) }
-        else { img = Bundle.main.url(forResource: n, withExtension: "jpg").flatMap { UIImage(contentsOfFile: $0.path) } }
+        switch n {
+        case "file": img = file
+        case "pkg4": img = UIImage(data: DemoPhotos.pkg4)
+        default: img = Bundle.main.url(forResource: n, withExtension: "jpg").flatMap { UIImage(contentsOfFile: $0.path) }
+        }
         guard let img else { return }
         log.notice("[Dock] sample \(n, privacy: .public)")
         take(img)
+    }
+
+    /// Documents/demo/package.jpg, downscaled to at most 1600 px; nil if it is not there.
+    static func demoPackageFile() -> UIImage? {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("demo", isDirectory: true).appendingPathComponent("package.jpg")
+        guard let raw = UIImage(contentsOfFile: url.path), let cg = raw.uprightCG(maxSide: 1600) else { return nil }
+        log.notice("[Dock] demo package from Documents/demo/package.jpg (\(cg.width) x \(cg.height))")
+        return UIImage(cgImage: cg)
     }
 
     /// Wait for the label read / inspection in flight (at most `seconds`).
