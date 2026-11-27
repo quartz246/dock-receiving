@@ -20,7 +20,7 @@ const BANK = {
   heavy: 'Heavy.', lithium: 'Lithium battery.', fragile: 'Fragile.', this_side_up: 'This side up.',
   z_shelf: 'Customer shelf,', z_floor: 'Large box floor,', z_dg: 'Dangerous goods,', z_cage: 'Damage cage,', z_hold: 'Compliance hold,',
   stored: 'Stored.', next: 'Next parcel.', marked_damaged: 'Marked damaged.', nothing_to_put: 'Nothing to put away yet.',
-  inspect_failed: 'Could not inspect. Try another photo.', offline: 'Offline. Checking on this device.', printing: 'Printing.', ready: 'Dock is ready.', cancel: 'Okay.',
+  inspect_failed: 'Could not inspect. Try another photo.', next_shipment: 'Next shipment.', parcels: 'parcels.', pick: 'Pick', then: 'then', picked: 'Picked. Ready to pack.', no_shipments: 'No shipments ready.', offline: 'Offline. Checking on this device.', printing: 'Printing.', ready: 'Dock is ready.', cancel: 'Okay.',
   ...Object.fromEntries([...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].map(c => ['c_' + c, c])),
   ...Object.fromEntries(DIG.map((w, i) => ['c_' + i, w])),
 };
@@ -69,7 +69,7 @@ async function run(lines, outDir, system, indexFile) {
     for (let attempt = 0; attempt < 4 && !ok; attempt++) {
       try {
         if (++n > 1) { s.close(); s = await session(system); } // fresh session per clip: long sessions start dropping audio
-        const r = await s.say(text);
+        const r = await s.say(attempt === 0 ? text : `Read aloud exactly, word for word, nothing else: "${text}"`);
         if (!r.pcm.length) throw new Error('no audio');
         const good = same(text, r.text) || norm(r.text).includes(norm(text)) && norm(r.text).length <= norm(text).length + 2;
         if (!good) { console.log(`retry ${id}: wanted "${text}" got "${r.text}"`); continue; }

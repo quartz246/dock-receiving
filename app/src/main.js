@@ -1,10 +1,11 @@
 // Dock: receiving station. Scan (device) → Inspect (cloud) → Put away (rules + live Firestore inventory) → Done.
 import { readBarcodes } from 'zxing-wasm/full';
-import { collection, doc, setDoc, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, setDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
+import { readyShipments, pickStops } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
 import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
 
@@ -254,13 +255,14 @@ function occupancy() {
   }
   return m;
 }
-function drawMap(svg, targetCode, { onCell } = {}) {
+function drawMap(svg, targetCode, { onCell, targets } = {}) {
   const L = layout, occ = occupancy(), cw = 24, ch = 16, g = 3;
-  const tKey = targetCode && /^[A-Z]-\d\d-\d$/.test(targetCode) ? targetCode.split('-').slice(0, 2).join('-') : targetCode;
+  const keyOf = c => c && /^[A-Z]-\d\d-\d$/.test(c) ? c.split('-').slice(0, 2).join('-') : c;
+  const tKeys = new Set((targets || [targetCode]).filter(Boolean).map(keyOf)), tKey = { has: k => tKeys.has(k) };
   const out = [];
   const cell = (x, y, w, h, key, zone, cap) => {
-    const n = occ.get(key) || 0, cls = ['cell', n ? 'used' : '', n >= cap ? 'full' : '', key === tKey ? 'target' : ''].join(' ');
-    out.push(`<rect class="${cls}" data-key="${key}" x="${x}" y="${y}" width="${w}" height="${h}" rx="3" style="${n || key === tKey ? `fill:${ZONES[zone].color}` : ''}"><title>${key}: ${n}</title></rect>`);
+    const n = occ.get(key) || 0, cls = ['cell', n ? 'used' : '', n >= cap ? 'full' : '', tKey.has(key) ? 'target' : ''].join(' ');
+    out.push(`<rect class="${cls}" data-key="${key}" x="${x}" y="${y}" width="${w}" height="${h}" rx="3" style="${n || tKey.has(key) ? `fill:${ZONES[zone].color}` : ''}"><title>${key}: ${n}</title></rect>`);
   };
   // shelf: aisles x bays
   const sx = 16, sy = 14;
@@ -293,6 +295,7 @@ function renderWarehouse() {
   } });
   $('zoneLists').innerHTML = Object.entries(byZone).filter(([, l]) => l.length).map(([z, l]) => `<h3 class="section">${ZONES[z].name} <span>${l.length}</span></h3><ul class="list">${l.map(row).join('')}</ul>`).join('');
   $('stockCount').textContent = inStock.length || '';
+  renderShip();
   if (S.step === 'putaway' && S.loc) drawMap($('miniMap'), S.loc.code);
 }
 const row = r => `<li><div class="l1"><code>${esc(r.suite || '—')}</code>${esc(r.customs_description || r.contents || '')}</div>
@@ -359,6 +362,7 @@ async function handleUtterance(heard) {
     confirm: () => S.step === 'putaway' ? confirmPutaway() : announce(['nothing_to_put'], 'Nothing to put away yet.'),
     next: () => nextParcel(), repeat: () => repeat(), print: () => printReceiving(), print_contents: () => printContents(),
     damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
+    next_shipment: () => { document.querySelector('.tabs button[data-tab="ship"]').click(); }, picked: () => markPicked(),
   }[cmd];
   if (act) { $('answer').textContent = '✓ ' + cmd.replace('_', ' '); act(); setTimeout(() => $('voicePanel').hidden = true, 1500); return; }
   $('answer').innerHTML = '<span class="spin"></span>Thinking…';
@@ -374,7 +378,8 @@ function askContext() {
   const names = deviceState === 'available' ? Object.fromEntries(customers.map(c => [c.suite, c.name])) : {};
   const stock = inStock.slice(0, 120).map(r => ({ suite: r.suite, name: names[r.suite], where: `${ZONES[r.location?.zone]?.name} ${r.location?.code}`, condition: r.condition, goods: r.customs_description || r.contents, to: r.destination }));
   const current = S.label ? { suite: S.label.suite, name: names[S.label.suite], step: S.step, condition: S.pkg?.condition, goods: S.pkg?.customs_description, location: S.loc && `${ZONES[S.loc.zone].name} ${S.loc.code}`, checks: S.why } : null;
-  return { current, in_stock: stock, received_today: todayList.length };
+  const ready = shipments.slice(0, 10).map(x => ({ suite: x.suite, name: names[x.suite], to: x.country, parcels: x.parcels.length, pick: pickStops(x.parcels).map(st => st.code) }));
+  return { current, in_stock: stock, ready_to_ship_in_pick_order: ready, received_today: todayList.length };
 }
 
 // ---------- ui plumbing ----------
@@ -394,7 +399,7 @@ $('sample').onclick = async () => {
   const list = SAMPLES[S.step]; if (!list) return;
   take(await blobToB64(await (await fetch(`/data/${list[sampleI[S.step]++ % list.length]}.jpg`)).blob()));
 };
-$('primary').onclick = () => ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
+$('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? markPicked() : ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
   $('consent').hidden = true; setBusy(true, 'Re-reading label in the cloud…');
   const r = await rereadLabelInCloud(S.labelB64).catch(() => null); setBusy(false);
@@ -413,7 +418,8 @@ $('voiceToggle').onclick = () => { setVoice(!voiceEnabled()); renderVoiceToggle(
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
-  $('actionbar').hidden = b.dataset.tab !== 'receive';
+  $('actionbar').hidden = !['receive', 'ship'].includes(b.dataset.tab);
+  if (b.dataset.tab === 'ship') { renderShip(); setShipPrimary(); speakShipment(); } else if (b.dataset.tab === 'receive') setStep(S.step);
   if (b.dataset.tab === 'warehouse') renderWarehouse();
 });
 window.addEventListener('online', () => drainQueue());
@@ -460,3 +466,50 @@ if (import.meta.env.DEV) window.dockTest.liveProbe = async model => {
     return { model, ok: true, connectMs: Math.round(tc - t0), firstAudioMs: Math.round(first - tc), audioB64: audio, text };
   } catch (e) { return { model, ok: false, err: String(e.message || e).slice(0, 200) }; }
 };
+
+// ---------- ship: next shipment + pick path ----------
+let shipments = [], picked = new Set();
+function renderShip() {
+  shipments = readyShipments(inStock, customers);
+  $('shipBadge').textContent = shipments.length || '';
+  $('shipCount').textContent = shipments.length ? `${shipments.length} customer${shipments.length > 1 ? 's' : ''} ready` : '';
+  const s = shipments[0];
+  $('shipEmpty').hidden = !!s; $('shipBody').hidden = !s;
+  if (S.step && document.querySelector('.tabs button.active')?.dataset.tab === 'ship') setShipPrimary();
+  if (!s) { $('shipQueue').innerHTML = ''; return; }
+  $('shipName').textContent = s.name || '—'; $('shipSuite').textContent = s.suite; $('shipDest').textContent = '→ ' + (s.country || '?');
+  const days = Math.max(0, Math.round((Date.now() - new Date(s.oldest)) / 864e5));
+  $('shipMeta').textContent = `${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''} · ${Math.round(s.lb)} lb · oldest waiting ${days} day${days === 1 ? '' : 's'}`;
+  const stops = pickStops(s.parcels);
+  $('pickList').innerHTML = stops.map(st => `<li class="${st.parcels.every(p => picked.has(p.rid)) ? 'done' : ''}" data-code="${esc(st.code)}"><b style="background:${ZONES[st.zone].color}">${esc(st.code)}</b><span>${st.parcels.length} × <small>${st.parcels.map(p => esc(p.customs_description || p.contents || p.rid)).join('<br>')}</small></span></li>`).join('');
+  $('pickList').querySelectorAll('li').forEach(li => li.onclick = () => { const st = stops.find(x => x.code === li.dataset.code); st.parcels.forEach(p => picked.has(p.rid) ? picked.delete(p.rid) : picked.add(p.rid)); renderShip(); });
+  drawMap($('shipMap'), null, { targets: stops.map(st => st.code) });
+  $('shipHeld').hidden = !s.held; $('shipHeld').textContent = s.held ? `${s.held} more parcel${s.held > 1 ? 's' : ''} for ${s.suite} wait in the cage or on hold: not in this shipment.` : '';
+  $('shipQueue').innerHTML = shipments.slice(1, 8).map(x => `<li><div class="l1"><code>${esc(x.suite)}</code>${esc(x.name)}</div><span class="loccode" style="background:#5aa9ff">${x.parcels.length}</span><div class="l2">→ ${esc(x.country)} · ${pickStops(x.parcels).map(st => st.code).join(' · ')}</div></li>`).join('');
+}
+
+function speakShipment() {
+  const s = shipments[0];
+  if (!s) return announce(['no_shipments'], 'No shipments ready.');
+  const stops = pickStops(s.parcels), ids = ['next_shipment', 'suite', ...codeClips(s.suite), ...(s.parcels.length < 10 ? ['c_' + s.parcels.length, 'parcels'] : []), 'pick'];
+  stops.forEach((st, i) => { if (i) ids.push('then'); if (st.zone === 'floor') ids.push('z_floor'); ids.push(...codeClips(st.code)); });
+  announce(ids, `Next shipment. Suite ${s.suite}, ${s.parcels.length} parcels. Pick ${stops.map(st => st.code).join(', then ')}.`, { force: true });
+}
+
+async function markPicked() {
+  const s = shipments[0]; if (!s) return announce(['no_shipments'], 'No shipments ready.');
+  if (cloudEnabled) {
+    const b = writeBatch(db);
+    for (const p of s.parcels) b.update(doc(db, 'receipts', p.rid), { status: 'shipped', shipped_at: new Date().toISOString(), shipment: `S-${s.suite}-${today}` });
+    b.commit().catch(e => toast('Save failed: ' + e.code));
+  } else {
+    const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
+    for (const r of all) if (s.parcels.some(p => p.rid === r.rid)) r.status = 'shipped';
+    localStorage.setItem('dock.receipts', JSON.stringify(all)); loadLocal();
+  }
+  picked.clear(); navigator.vibrate?.(60);
+  announce(['picked'], 'Picked. Ready to pack.', { force: true });
+  toast(`${s.suite}: ${s.parcels.length} parcels picked`);
+}
+
+function setShipPrimary() { $('primary').textContent = shipments.length ? 'Picked · ready to pack' : 'No shipments ready'; $('primary').disabled = !shipments.length; }

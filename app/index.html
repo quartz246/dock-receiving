@@ -99,6 +99,23 @@
       <div id="zoneLists"></div>
     </section>
 
+    <!-- SHIP -->
+    <section id="tab-ship" class="tab" aria-label="Ship">
+      <article class="card" id="shipCard">
+        <header><h2>Next shipment</h2><span id="shipCount" class="muted small"></span></header>
+        <div id="shipEmpty" class="muted" hidden>No shipments ready. Damaged, dangerous-goods and held parcels wait for a decision first.</div>
+        <div id="shipBody">
+          <div class="cust"><div><div id="shipName" class="name"></div><div id="shipSuite" class="code"></div></div><div id="shipDest" class="dest"></div></div>
+          <div id="shipMeta" class="muted"></div>
+          <ol id="pickList" class="picks"></ol>
+          <div class="map-wrap"><svg id="shipMap" class="map" role="img" aria-label="Pick path"></svg></div>
+          <div id="shipHeld" class="alert" hidden></div>
+        </div>
+      </article>
+      <h3 class="section">Queue</h3>
+      <ul id="shipQueue" class="list"></ul>
+    </section>
+
     <!-- TODAY -->
     <section id="tab-today" class="tab" aria-label="Today">
       <div class="meters">
@@ -121,6 +138,7 @@
   <nav class="tabs">
     <button data-tab="receive" class="active">Receive</button>
     <button data-tab="warehouse">Warehouse <span id="stockCount" class="count"></span></button>
+    <button data-tab="ship">Ship <span id="shipBadge" class="count"></span></button>
     <button data-tab="today">Today <span id="recvCount" class="count"></span></button>
   </nav>
 
@@ -129,7 +147,7 @@
     <p id="heard" class="heard"></p>
     <p id="answer" class="answer"></p>
     <form id="askForm" class="ask"><input id="askInput" autocomplete="off" placeholder="Type a question or command" aria-label="Ask Dock" /><button class="btn primary" aria-label="Send">Ask</button></form>
-    <p class="muted small">Say or type “confirm”, “next”, “damaged”, “print label”, “repeat” — or ask “anything going to Brazil?”</p>
+    <p class="muted small">Say or type “confirm”, “next”, “damaged”, “next shipment”, “picked” — or ask “anything going to Brazil?”</p>
   </div>
   <div id="toast" class="toast" hidden></div>
 

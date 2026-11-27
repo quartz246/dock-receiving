@@ -77,7 +77,7 @@ export function shipLabels({ weight, fragile, pkg }) {
 }
 
 // HTS-10 from the Viabox classifier: lines under Gemini's HS-6 first, then the CBP-rulings classifier as a second opinion.
-const HTS = import.meta.env.VITE_HTS_BASE || 'https://hts.viaboxwarehouse.com';
+const HTS = import.meta.env?.VITE_HTS_BASE || 'https://hts.viaboxwarehouse.com';
 export async function htsClassify(description, hs6) {
   const g = String(hs6 || '').replace(/\D/g, '').slice(0, 6);
   const get = (path, q) => fetch(`${HTS}${path}?${new URLSearchParams(q)}`, { signal: AbortSignal.timeout(8000) }).then(r => r.ok ? r.json() : Promise.reject(r.status));

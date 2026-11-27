@@ -148,5 +148,55 @@
 "suite": "VBX-32897",
 "name": "Lucas Park",
 "country": "IL"
+},
+{
+"suite": "VBX-70114",
+"name": "Amara Okonkwo",
+"country": "NG"
+},
+{
+"suite": "VBX-70238",
+"name": "Lukas Brandt",
+"country": "DE"
+},
+{
+"suite": "VBX-70361",
+"name": "Priya Raman",
+"country": "IN"
+},
+{
+"suite": "VBX-70487",
+"name": "Mateo Alvarez",
+"country": "MX"
+},
+{
+"suite": "VBX-70529",
+"name": "Yuki Tanaka",
+"country": "JP"
+},
+{
+"suite": "VBX-70653",
+"name": "Chloe Martin",
+"country": "FR"
+},
+{
+"suite": "VBX-70776",
+"name": "Omar Haddad",
+"country": "AE"
+},
+{
+"suite": "VBX-70892",
+"name": "Sofia Costa",
+"country": "BR"
+},
+{
+"suite": "VBX-70915",
+"name": "Liam O'Connor",
+"country": "GB"
+},
+{
+"suite": "VBX-71047",
+"name": "Noa Levi",
+"country": "IL"
 }
 ]

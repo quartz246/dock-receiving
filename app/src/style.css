@@ -146,3 +146,11 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .ask { display:flex; gap:8px; margin-top:10px; } .ask input { flex:1; min-height:46px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--ink); padding:0 12px; font:inherit; }
 .ask .btn { min-height:46px; }
 .done .list { text-align:left; } .done .section { text-align:left; }
+
+.tabs { grid-template-columns:repeat(4,1fr) !important; }
+.picks { list-style:none; padding:0; margin:12px 0 0; display:grid; gap:8px; counter-reset:p; }
+.picks li { counter-increment:p; display:grid; grid-template-columns:34px auto 1fr; gap:10px; align-items:center; background:var(--panel2); border:1px solid var(--line); border-radius:12px; padding:10px 12px; }
+.picks li::before { content:counter(p); width:28px; height:28px; border-radius:50%; background:var(--ink); color:var(--bg); display:grid; place-items:center; font-weight:800; font-size:14px; }
+.picks li.done { opacity:.45; } .picks li.done::before { content:"✓"; background:var(--dev); }
+.picks b { font:900 22px ui-monospace,Menlo,monospace; padding:3px 8px; border-radius:8px; color:#0b1118; }
+.picks small { color:var(--dim); font-size:13px; display:block; }
