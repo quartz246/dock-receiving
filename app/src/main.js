@@ -1,6 +1,6 @@
 // Dock: receiving station. Scan (device) → Inspect (cloud) → Put away (rules + live Firestore inventory) → Done.
 import { readBarcodes } from 'zxing-wasm/full';
-import { collection, doc, setDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, setDoc, getDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock } from './ai.js';
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
@@ -118,7 +118,7 @@ function renderCustomer(res) {
 
 // ---------- 2 · inspect parcel (cloud) ----------
 async function doParcel(b64) {
-  showStill(b64);
+  showStill(b64); thumbOf(b64).then(t => S.thumb = t);
   let r;
   if (!navigator.onLine || !cloudEnabled) {
     setBusy(true, 'Offline: quick look on this device…');
@@ -216,7 +216,8 @@ async function confirmPutaway() {
   const { customer_name, ...stored } = rec; // never store the recipient's name; the suite identifies the customer
   if (cloudEnabled) {
     // Not awaited: Firestore's persistent cache keeps the write through dead spots and syncs when signal returns.
-    setDoc(doc(db, 'receipts', rec.rid), { ...stored, createdAt: serverTimestamp() }).catch(e => toast('Save failed: ' + e.code));
+    setDoc(doc(db, 'receipts', rec.rid), { ...stored, has_photo: !!S.thumb, createdAt: serverTimestamp() }).catch(e => toast('Save failed: ' + e.code));
+    if (S.thumb) setDoc(doc(db, 'photos', rec.rid), { rid: rec.rid, jpg: S.thumb, at: rec.at }).catch(e => console.warn('photo', e.code));
   } else {
     const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]'); all.push(stored); localStorage.setItem('dock.receipts', JSON.stringify(all.slice(-1000))); loadLocal();
   }
@@ -231,7 +232,7 @@ async function confirmPutaway() {
 let nextTimer;
 
 function nextParcel() {
-  Object.assign(S, { labelB64: null, label: null, match: null, barcode: null, why: [], pkg: null, hts: null, htsPick: null, loc: null, rec: null });
+  Object.assign(S, { thumb: null, labelB64: null, label: null, match: null, barcode: null, why: [], pkg: null, hts: null, htsPick: null, loc: null, rec: null });
   resetCards(); setStep('scan');
 }
 function resetCards() { ['custCard', 'pkgCard', 'customsCard', 'putCard', 'doneCard'].forEach(id => $(id).hidden = true); $('consent').hidden = true; }
@@ -483,7 +484,8 @@ function renderShip() {
   const days = Math.max(0, Math.round((Date.now() - new Date(s.oldest)) / 864e5));
   $('shipMeta').textContent = `${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''} · ${Math.round(s.lb)} lb · oldest waiting ${days} day${days === 1 ? '' : 's'}`;
   const stops = pickStops(s.parcels);
-  $('pickList').innerHTML = stops.map(st => `<li class="${st.parcels.every(p => picked.has(p.rid)) ? 'done' : ''}" data-code="${esc(st.code)}"><b style="background:${ZONES[st.zone].color}">${esc(st.code)}</b><span>${st.parcels.length} × <small>${st.parcels.map(p => esc(p.customs_description || p.contents || p.rid)).join('<br>')}</small></span></li>`).join('');
+  $('pickList').innerHTML = stops.map(st => `<li class="${st.parcels.every(p => picked.has(p.rid)) ? 'done' : ''}" data-code="${esc(st.code)}"><b style="background:${ZONES[st.zone].color}">${esc(st.code)}</b><span>${st.parcels.length} × <small>${st.parcels.map(p => esc(p.customs_description || p.contents || p.rid)).join('<br>')}</small></span><div class="thumbs">${st.parcels.map(p => `<img data-rid="${esc(p.rid)}" alt="Photo of ${esc(p.customs_description || p.contents || 'parcel')}" hidden>`).join('')}</div></li>`).join('');
+  loadThumbs($('pickList'));
   $('pickList').querySelectorAll('li').forEach(li => li.onclick = () => { const st = stops.find(x => x.code === li.dataset.code); st.parcels.forEach(p => picked.has(p.rid) ? picked.delete(p.rid) : picked.add(p.rid)); renderShip(); });
   drawMap($('shipMap'), null, { targets: stops.map(st => st.code) });
   $('shipHeld').hidden = !s.held; $('shipHeld').textContent = s.held ? `${s.held} more parcel${s.held > 1 ? 's' : ''} for ${s.suite} wait in the cage or on hold: not in this shipment.` : '';
@@ -551,3 +553,27 @@ function showOnMap(text) {
   else announce(['cancel'], r.label, { force: true });
 }
 if (import.meta.env.DEV) Object.assign(window.dockTest, { showOnMap, resolveMap });
+
+// ---------- parcel photos (Firestore thumbnails) ----------
+/** 320x240 JPEG thumbnail of a photo, base64 (~10-20 KB): enough to recognise the box on the shelf. */
+async function thumbOf(b64) {
+  const img = new Image(); img.src = 'data:image/jpeg;base64,' + b64; await img.decode();
+  const c = document.createElement('canvas'); c.width = 320; c.height = 240;
+  const s = Math.max(320 / img.width, 240 / img.height), w = img.width * s, h = img.height * s;
+  c.getContext('2d').drawImage(img, (320 - w) / 2, (240 - h) / 2, w, h);
+  return c.toDataURL('image/jpeg', 0.6).split(',')[1];
+}
+const thumbCache = new Map();
+function thumb(rid) {
+  if (!cloudEnabled) return Promise.resolve(null);
+  if (!thumbCache.has(rid)) thumbCache.set(rid, getDoc(doc(db, 'photos', rid)).then(d => d.exists() ? d.data() : null).catch(() => null));
+  return thumbCache.get(rid);
+}
+function loadThumbs(root) {
+  root.querySelectorAll('img[data-rid]').forEach(async el => {
+    const p = await thumb(el.dataset.rid); if (!p) return;
+    el.src = 'data:image/jpeg;base64,' + p.jpg; el.hidden = false;
+    if (p.demo) { el.title = p.credit || 'Demo photo'; el.classList.add('demo'); }
+    el.onclick = e => { e.stopPropagation(); el.classList.toggle('zoom'); };
+  });
+}

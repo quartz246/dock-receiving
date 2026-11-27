@@ -155,3 +155,9 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .picks b { font:900 22px ui-monospace,Menlo,monospace; padding:3px 8px; border-radius:8px; color:#0b1118; }
 .picks small { color:var(--dim); font-size:13px; display:block; }
 .banner { margin-top:10px; padding:10px 12px; border-radius:12px; background:#5aa9ff1f; color:var(--cloud); font-weight:700; font-family:ui-monospace,Menlo,monospace; }
+
+.picks li { grid-template-columns:34px auto 1fr; }
+.picks .thumbs { grid-column:2 / -1; display:flex; gap:6px; flex-wrap:wrap; }
+.picks .thumbs img { width:96px; height:72px; object-fit:cover; border-radius:8px; border:1px solid var(--line); cursor:zoom-in; transition:width .2s, height .2s; }
+.picks .thumbs img.zoom { width:100%; height:auto; max-height:260px; cursor:zoom-out; }
+.picks .thumbs img.demo { border:1px dashed var(--dim); }

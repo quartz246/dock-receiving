@@ -12,6 +12,17 @@ service cloud.firestore {
       allow write: if false; // managed by the back office, not the dock
     }
 
+    // Parcel photo thumbnails (~10 KB JPEG, base64) for the pick list. Write-once evidence: no edits, no deletes.
+    match /photos/{rid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && rid.matches('R-[0-9A-Z]{7}')
+        && request.resource.data.rid == rid
+        && request.resource.data.jpg is string
+        && request.resource.data.jpg.size() < 90000;
+      allow update, delete: if false;
+    }
+
     match /receipts/{rid} {
       allow read: if signedIn();
       allow create: if signedIn()
