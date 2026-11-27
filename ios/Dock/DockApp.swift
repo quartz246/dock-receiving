@@ -577,6 +577,7 @@ final class Live {
     @ObservationIgnored private var firstMessage = true
     @ObservationIgnored private var pendingBuffers = 0
     @ObservationIgnored private var stream: PCMStream?
+    @ObservationIgnored private var turnText = ""
     @ObservationIgnored private var mic: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var sendFormat: AVAudioFormat?
     @ObservationIgnored private var configObserver: NSObjectProtocol?
