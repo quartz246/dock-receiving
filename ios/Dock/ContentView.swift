@@ -63,9 +63,13 @@ final class Dock {
         if parts.count > 1, let i = parts.last?.first { return "\(first) \(i)." }
         return first
     }
-    var condition: String { markedDamaged ? "major_damage" : inspection?.inspection.condition ?? "pending" }
+    var condition: String { markedDamaged ? "major_damage" : preliminary ? "needs_review" : inspection?.inspection.condition ?? "pending" }
+    /// The cloud failed and Apple's on-device model looked instead: its damage grade is not trusted for routing.
+    var preliminary: Bool { inspection?.source == .onDevice && inspection?.inspection.condition != "no_parcel" }
+    static let preliminaryReason = "preliminary on-device check; cloud re-check queued"
     var pkg: Warehouse.Pkg? {
         var p = inspection.map { Warehouse.Pkg($0.inspection) }
+        if preliminary { p?.condition = "needs_review" }
         if markedDamaged { p = p ?? Warehouse.Pkg(); p?.condition = "major_damage" }
         return p
     }
@@ -184,6 +188,7 @@ final class Dock {
                     inspection = r; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
                     announceInspection(offline: true)
+                    if preliminary, !rid.isEmpty { startRecheck(cg, rid: rid) }
                     await classify(r.inspection)
                 } else {
                     inspectFailed = true
@@ -209,6 +214,13 @@ final class Dock {
         if t.contains(where: { $0.hasPrefix("LITHIUM") }) { marks.append("lithium") }
         if t.contains("FRAGILE") { marks.append("fragile") }
         if t.contains("THIS SIDE UP") { marks.append("this_side_up") }
+        if preliminary, let l = location {
+            // On-device only: no damage grade, no marks; it waits on hold for the cloud.
+            announcedCode = l.code
+            speaker.announce(["offline", "z_" + l.zone.rawValue] + Speaker.code(l.code),
+                             text: "Offline. Checking on this device. \(l.zone.name), \(Speaker.spell(l.code)), until the cloud re-checks it.")
+            return
+        }
         var ids = (offline ? ["offline"] : []) + [condition] + marks
         var text = (offline ? "Offline. Checking on this device. " : "") + conditionText(condition) + ". "
             + marks.map { $0.replacingOccurrences(of: "_", with: " ") }.joined(separator: ", ")
@@ -227,6 +239,7 @@ final class Dock {
         case "minor_damage": "Minor damage"
         case "major_damage": "Major damage"
         case "no_parcel": "No parcel in the photo"
+        case "needs_review": "Needs review"
         default: "Not inspected"
         }
     }
@@ -244,6 +257,47 @@ final class Dock {
     var noParcel: Bool { inspection?.inspection.condition == "no_parcel" && !markedDamaged }
     var canPutAway: Bool { step == .inspect && busy == nil && ((inspection != nil && !noParcel) || (inspection == nil && inspectFailed)) }
 
+    // MARK: Cloud re-check after an on-device fallback
+
+    /// Keep trying the cloud for this photo (5 s, 20 s, 1 min, 2 min, 5 min). The location stays until a person moves it.
+    func startRecheck(_ cg: CGImage, rid: String) {
+        let country = countryFull
+        log.notice("[Dock] cloud re-check \(rid, privacy: .public) queued")
+        Task {
+            for (n, wait) in [5.0, 20, 60, 120, 300].enumerated() {
+                try? await Task.sleep(for: .seconds(wait))
+                do {
+                    let r = try await Engine.inspect(cg, country: country)
+                    await recheckDone(rid: rid, r)
+                    return
+                } catch {
+                    log.notice("[Dock] cloud re-check \(rid, privacy: .public) attempt \(n + 1) failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            log.error("[Dock] cloud re-check \(rid, privacy: .public) gave up after 5 attempts")
+        }
+    }
+
+    private func recheckDone(rid: String, _ r: InspectResult) async {
+        let i = r.inspection
+        log.notice("[Dock] cloud re-check \(rid, privacy: .public) ok condition=\(i.condition, privacy: .public) contents=\(i.contents, privacy: .public) hs6=\(i.hs6, privacy: .public)")
+        bump(.cloud, label: false)
+        if self.rid == rid && (step == .inspect || step == .putAway) {
+            // Still on screen: replace the preliminary result; the location already chosen stays.
+            inspection = r
+            if step == .inspect { error = nil }
+            await classify(i)
+            return
+        }
+        guard received.all.contains(where: { $0.id == rid }) else { return }
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        Cloud.updateReceipt(id: rid, [
+            "condition": i.condition, "contents": i.contents, "customs_description": i.customsDescription, "hs6": i.hs6,
+            "size_class": i.sizeClass, "lithium": i.lithium, "destination_verdict": i.destinationVerdict,
+            "preliminary": false, "recheck": "cloud", "rechecked_at": iso.string(from: Date()), "package_source": Source.cloud.stored,
+        ])
+    }
+
     // MARK: Step 3 · put away
 
     func goPutAway() {
@@ -258,7 +312,8 @@ final class Dock {
     private func place() {
         if rid.isEmpty { rid = Warehouse.receiptId() }
         location = Warehouse.assignLocation(suite: label?.read.suite ?? "", known: customer != nil,
-                                            weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock)
+                                            weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock,
+                                            forceHold: preliminary && !markedDamaged ? Self.preliminaryReason : nil)
         receivingImage = renderReceivingLabel()
         if let l = location { log.notice("[Dock] put away \(self.rid, privacy: .public) -> \(l.code, privacy: .public) (\(l.why.joined(separator: "; "), privacy: .public))") }
     }
@@ -297,6 +352,7 @@ final class Dock {
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
         if let n = p?.damageNotes, !n.isEmpty { doc["damage_notes"] = n }
+        if preliminary { doc["preliminary"] = true; doc["preliminary_condition"] = p?.condition ?? ""; doc["recheck"] = "queued" }
         if let plan = packPlan { doc["pack_summary"] = plan.summary; doc["box_type"] = plan.boxType; doc["battery_handling"] = plan.battery }
         // Same as the web: `at` = new Date().toISOString(), `day` = its first 10 chars (UTC); the Today list queries `day`.
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
@@ -695,6 +751,13 @@ final class Dock {
         if let hs = hs6Dotted { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
         if let p = packPlan { r["pack"] = p.summary }
         if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why; r["goes_to"] = "\(loc.zone.name), \(loc.code)" }
+        if preliminary {
+            let code = location.map { Speaker.spell($0.code) } ?? "hold"
+            r["condition"] = "needs_review"; r["preliminary"] = true
+            r["say"] = "The cloud check is busy, so this is a quick on-device look: it goes to hold \(code) until the cloud re-checks it."
+            r.removeValue(forKey: "pack")
+            return ToolResult(response: r, chip: "Preliminary: hold" + (location.map { " → \($0.code)" } ?? ""))
+        }
         // The sentence Dock speaks, built from the same fields as the card, so voice and screen never disagree.
         let word = ["intact": "intact", "minor_damage": "minor damage", "major_damage": "major damage"][condition] ?? condition.replacingOccurrences(of: "_", with: " ")
         var say = (condition == "intact" ? "The box is intact" : "The box has \(word)") + "; it holds \(contentsLine)"
@@ -1513,7 +1576,7 @@ struct ReceiveView: View {
     /// What is inside and its tariff code, at a glance.
     func contentsCard(_ i: Inspection) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            CardHeader(title: "CONTENTS")
+            CardHeader(title: dock.preliminary ? "CONTENTS · PRELIMINARY" : "CONTENTS")
             Text(i.customsDescription.isEmpty ? i.contents : i.customsDescription).font(.title3.weight(.semibold))
             if i.quantity > 0 { Text("Qty \(i.quantity)").font(.subheadline).foregroundStyle(.secondary) }
             let hs = dock.hs6Dotted.map { "HS \($0)" } ?? "HS —"
@@ -1669,13 +1732,18 @@ struct ReceiveView: View {
         let p = r.inspection
         let hs = Rules.hsLookup(p.hs6)
         let c = dock.condition
-        let color: Color = c == "intact" ? .green : c == "minor_damage" ? .orange : .red
+        let color: Color = c == "intact" ? .green : (c == "minor_damage" || c == "needs_review") ? .orange : .red
         let flags = Array(Set(p.handling + ((dock.label?.read.fragile ?? false) ? ["fragile"] : []))).sorted()
         var chips: [(String, Color)] = p.restricted ? [("RESTRICTED FOR AIR", .red)] : []
         chips += flags.map { ($0.replacingOccurrences(of: "_", with: " ").uppercased(), Color.gray) }
         if p.photosNeeded { chips.append(("PHOTOS TO CUSTOMER", .gray)) }
         return VStack(alignment: .leading, spacing: 8) {
-            CardHeader(title: "PACKAGE", source: r.source, ms: r.ms)
+            CardHeader(title: "PACKAGE", source: r.source, ms: r.ms, trailing: dock.preliminary ? "PRELIMINARY" : nil)
+            if dock.preliminary {
+                Label("Cloud busy: quick on-device look. It waits on hold until the cloud re-checks it.", systemImage: "clock.badge.exclamationmark")
+                    .font(.footnote.weight(.semibold)).foregroundStyle(.orange)
+                Row(key: "Preliminary", value: p.condition.replacingOccurrences(of: "_", with: " "))
+            }
             HStack(spacing: 10) {
                 Image(systemName: c == "intact" ? "checkmark.seal.fill" : "exclamationmark.triangle.fill").font(.title)
                 VStack(alignment: .leading, spacing: 0) {

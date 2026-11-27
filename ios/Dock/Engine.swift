@@ -183,7 +183,7 @@ enum Engine {
             return LabelResult(read: r.content, ms: ms(since: t0), source: .onDevice, ocr: ocrText, barcodes: codes)
         }
         guard Cloud.enabled else { throw DockError.noModel }
-        let r = try await withTimeout(cloudTimeout) {
+        let r = try await cloudRetry("label re-read") {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: labelInstructions)
             return try await session.respond(generating: LabelRead.self) {
                 prompt
@@ -198,7 +198,7 @@ enum Engine {
     static func inspect(_ image: CGImage, country: String) async throws -> InspectResult {
         guard Cloud.enabled else { throw DockError.noModel }
         let t0 = Date()
-        let r = try await withTimeout(cloudTimeout) {
+        let r = try await cloudRetry("inspect") {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: inspectInstructions)
             return try await session.respond(generating: Inspection.self) {
                 "Inspect this incoming parcel. Destination country: \(country)."
@@ -210,8 +210,35 @@ enum Engine {
 
     static let cloudTimeout = 15
 
+    /// One retry for overload / transport failures, inside a total budget of about 15 s:
+    /// attempt 1 gets up to 9 s, the retry (after 1 s) gets what is left (at least 4 s).
+    static func cloudRetry<T: Sendable>(_ what: String, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        let t0 = Date()
+        do {
+            return try await withTimeout(9, op)
+        } catch {
+            let reason = retryReason(error)
+            let left = Double(cloudTimeout) - Date().timeIntervalSince(t0) - 1
+            guard let reason, left >= 4 else { throw error }
+            log.notice("[Dock] cloud retry 1 after \(reason, privacy: .public) (\(what, privacy: .public), \(Int(left)) s left)")
+            try await Task.sleep(for: .seconds(1))
+            return try await withTimeout(left, op)
+        }
+    }
+
+    /// Overloaded, rate-limited, internal error, transport failure or our own timeout: worth one retry.
+    static func retryReason(_ e: Error) -> String? {
+        if case DockError.timeout = e { return "timeout" }
+        if (e as NSError).domain == NSURLErrorDomain { return "transport error" }
+        let d = String(reflecting: e)
+        for (k, name) in [("503", "HTTP 503"), ("UNAVAILABLE", "UNAVAILABLE"), ("429", "HTTP 429"), ("RESOURCE_EXHAUSTED", "RESOURCE_EXHAUSTED"),
+                          ("500", "HTTP 500"), ("INTERNAL", "INTERNAL"), ("high demand", "high demand"), ("overloaded", "overloaded")]
+            where d.contains(k) { return name }
+        return nil
+    }
+
     /// Cloud calls must fail visibly on a dock with bad signal instead of spinning forever.
-    static func withTimeout<T: Sendable>(_ seconds: Int, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+    static func withTimeout<T: Sendable>(_ seconds: Double, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { g in
             g.addTask {
                 let t0 = Date()
@@ -220,10 +247,10 @@ enum Engine {
                 log.notice("[Dock] cloud call ok in \(Engine.ms(since: t0)) ms")
                 return r
             }
-            g.addTask { try await Task.sleep(for: .seconds(seconds)); throw DockError.timeout(seconds) }
+            g.addTask { try await Task.sleep(for: .seconds(seconds)); throw DockError.timeout(Int(seconds.rounded())) }
             defer { g.cancelAll() }
             do {
-                guard let r = try await g.next() else { throw DockError.timeout(seconds) }
+                guard let r = try await g.next() else { throw DockError.timeout(Int(seconds.rounded())) }
                 return r
             } catch {
                 log.error("[Dock] cloud call failed: \(String(reflecting: error), privacy: .public)")
@@ -281,7 +308,7 @@ enum Engine {
             return (r.content, .onDevice, ms(since: t0))
         }
         guard Cloud.enabled else { throw DockError.noModel }
-        let text = try await withTimeout(cloudTimeout) {
+        let text = try await withTimeout(Double(cloudTimeout)) {
             let session = LanguageModelSession(model: Cloud.gemini, instructions: instructions)
             return try await session.respond(to: question).content
         }

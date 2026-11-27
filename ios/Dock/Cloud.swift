@@ -36,6 +36,15 @@ enum Cloud {
 
     /// Receipts never store the recipient's name or street: the suite identifies the customer.
     /// Fire-and-forget: Firestore's offline cache queues the write until the dock has signal.
+    /// A later cloud re-check updates the receipt's inspection fields; location and status stay until a person moves it.
+    @MainActor static func updateReceipt(id: String, _ fields: [String: Any]) {
+        guard enabled else { return }
+        Firestore.firestore().collection("receipts").document(id).updateData(fields) { err in
+            if let err { log.error("[Dock] receipt \(id, privacy: .public) re-check update failed: \(String(reflecting: err), privacy: .public)") }
+            else { log.notice("[Dock] receipt \(id, privacy: .public) updated from the cloud re-check") }
+        }
+    }
+
     /// Document id = receipt id, so the barcode on the box opens the record.
     @MainActor static func saveReceipt(id: String, _ r: [String: Any]) {
         guard enabled else { return }

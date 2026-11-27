@@ -212,9 +212,11 @@ enum Warehouse {
     }
 
     /// Zone + reasons. Order matters: identity/compliance problems beat damage, damage beats DG, DG beats size.
-    static func decideZone(known: Bool, weightLb: Double?, pkg: Pkg?, _ L: Layout = layout) -> (zone: Zone, why: [String]) {
+    /// `forceHold`: a reason that sends the parcel to compliance hold no matter what (a preliminary on-device check).
+    static func decideZone(known: Bool, weightLb: Double?, pkg: Pkg?, forceHold: String? = nil, _ L: Layout = layout) -> (zone: Zone, why: [String]) {
         let h = pkg?.handling ?? []
         var why: [String] = []
+        if let forceHold { why.append(forceHold) }
         if !known { why.append("suite not on file") }
         if pkg?.destinationVerdict == "prohibited" { why.append("prohibited at destination") }
         let desc = (pkg?.customsDescription.isEmpty == false ? pkg?.customsDescription : pkg?.contents) ?? ""
@@ -233,8 +235,8 @@ enum Warehouse {
     }
 
     /// Concrete location given what is already in the building (live from Firestore).
-    static func assignLocation(suite: String, known: Bool, weightLb: Double?, pkg: Pkg?, inStock: [Stock], _ L: Layout = layout) -> Decision {
-        let (zone, why) = decideZone(known: known, weightLb: weightLb, pkg: pkg, L)
+    static func assignLocation(suite: String, known: Bool, weightLb: Double?, pkg: Pkg?, inStock: [Stock], forceHold: String? = nil, _ L: Layout = layout) -> Decision {
+        let (zone, why) = decideZone(known: known, weightLb: weightLb, pkg: pkg, forceHold: forceHold, L)
         var used: [String: Int] = [:]
         for r in inStock where !r.code.isEmpty { used[r.code, default: 0] += 1 }
 
