@@ -10,7 +10,7 @@ import FirebaseAILogic
 /// so it still works on the dock with no network.
 enum Cloud {
     nonisolated(unsafe) static private(set) var enabled = false
-    static let modelName = "gemini-3.5-flash-lite"  // measured ~2 s per parcel photo vs 6-180 s for gemini-4-hydrogen
+    static let modelName = "gemini-3.1-flash-lite"  // own 500/day free quota; measured 1.8-3.9 s on the real shift photos, same answers as 3.5-flash-lite (3.5's 500/day ran out Nov 27)
 
     static func configure() {
         guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil else { return }
