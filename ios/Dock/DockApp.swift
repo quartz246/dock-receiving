@@ -529,6 +529,8 @@ final class Live {
     static let shared = Live()
     static let modelName = "gemini-3.1-flash-live-preview"   // measured: setup 680 ms, first audio 1.38 s
     static let silenceLimit: TimeInterval = 60
+    /// DOCK_DEMO_NOIDLE=1: keep the session open through long silences (demo recording).
+    static var noIdle = false
 
     private(set) var active = false
     private(set) var connecting = false
@@ -863,7 +865,7 @@ final class Live {
                         let t = Date()
                         var args: [String: String] = [:]
                         for (k, v) in fc.args { if case .string(let x) = v { args[k] = x } }
-                        let r = dock?.runTool(fc.name, args) ?? ToolResult(response: ["ok": false, "error": "no receiving state"], chip: "\(fc.name) unavailable", ok: false)
+                        let r = await dock?.runToolAsync(fc.name, args) ?? ToolResult(response: ["ok": false, "error": "no receiving state"], chip: "\(fc.name) unavailable", ok: false)
                         log.notice("[Dock] live tool \(fc.name, privacy: .public) ok=\(r.ok) in \(Engine.ms(since: t)) ms")
                         lines.append(LiveLine(role: r.ok ? .action : .failed, text: r.chip))
                         out.append(FunctionResponsePart(name: fc.name, response: Self.json(r.response), functionId: fc.functionId))
@@ -894,7 +896,7 @@ final class Live {
     private func watchSilence() async {
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(5))
-            if active && !speaking && Date().timeIntervalSince(lastActivity) > Self.silenceLimit {
+            if !Self.noIdle && active && !speaking && Date().timeIntervalSince(lastActivity) > Self.silenceLimit {
                 stop(reason: "Closed after a minute of silence")
                 return
             }
@@ -925,10 +927,15 @@ final class Live {
     Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL large box floor, DG dangerous goods, DC damage cage, HD compliance hold.
     When asked for the next shipment, call next_shipment and read the suite, the number of parcels, then every pick stop in order ("pick A 0 3 2, then F L 0 7").
     When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
+    When the worker asks to scan the sample label or inspect the sample package, call the tool (use_sample_label, use_sample_package), then say what it found.
+    When the worker asks where this box or parcel goes, call current_parcel and say the zone and the location code.
+    When the worker says to put it away, call confirm_put_away.
     You can show things on the warehouse map with show_on_map. When the worker asks to see, show or find something on the map, or where to pick, call it, then say the locations in order. Never say you cannot show the map.
     """
 
     static let declarations: [FunctionDeclaration] = [
+        FunctionDeclaration(name: "use_sample_label", description: "Scan the sample shipping label (same as tapping Sample on the Scan step): reads it on the phone and matches the customer.", parameters: [:]),
+        FunctionDeclaration(name: "use_sample_package", description: "Inspect the sample parcel photo (same as tapping Sample on the Inspect step): condition, goods, customs and where it goes.", parameters: [:]),
         FunctionDeclaration(name: "confirm_put_away", description: "Confirm the current parcel is put away at its assigned location and save the receipt.", parameters: [:]),
         FunctionDeclaration(name: "mark_damaged", description: "Mark the current parcel as major damage; it then goes to the damage cage unless it is on compliance hold.",
                             parameters: ["note": .string(description: "What the damage looks like, in the worker's words")], optionalParameters: ["note"]),

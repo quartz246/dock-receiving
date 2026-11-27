@@ -142,7 +142,7 @@ final class Dock {
 
     func readLabel(_ cg: CGImage, forceCloud: Bool = false) {
         busy = forceCloud ? "Re-reading label in the cloud…" : "Reading label on this phone…"; error = nil
-        Task {
+        work = Task {
             defer { busy = nil }
             do {
                 var r = try await Engine.readLabel(cg, forceCloud: forceCloud)
@@ -171,7 +171,7 @@ final class Dock {
 
     func inspect(_ cg: CGImage) {
         busy = "Inspecting in the cloud…"; error = nil; inspectFailed = false
-        Task {
+        work = Task {
             defer { busy = nil }
             do {
                 let r = try await Engine.inspect(cg, country: country)
@@ -544,6 +544,84 @@ final class Dock {
         return (cell, cell, nil)
     }
 
+    // MARK: Samples (Sample button, voice, Live tools)
+
+    /// The label read or inspection in flight, so a voice tool can wait for its result.
+    @ObservationIgnored var work: Task<Void, Never>?
+    @ObservationIgnored private var sampleLabel = 0
+    @ObservationIgnored private var samplePackage = 0
+
+    /// Same as tapping Sample: the bundled label photo in Scan, the bundled parcel photo in Inspect.
+    func useSample() {
+        let label = step == .scan
+        let names = label ? ["L03", "L05"] : ["pkg1", "pkg2"]
+        let n = label ? names[sampleLabel % 2] : names[samplePackage % 2]
+        if label { sampleLabel += 1 } else { samplePackage += 1 }
+        guard let url = Bundle.main.url(forResource: n, withExtension: "jpg"), let img = UIImage(contentsOfFile: url.path) else { return }
+        log.notice("[Dock] sample \(n, privacy: .public)")
+        take(img)
+    }
+
+    /// Wait for the label read / inspection in flight (at most `seconds`).
+    func waitForWork(_ seconds: Double) async {
+        let t0 = Date()
+        while busy != nil && Date().timeIntervalSince(t0) < seconds { try? await Task.sleep(for: .milliseconds(200)) }
+    }
+
+    func sampleLabelTool() async -> ToolResult {
+        tab = 0
+        await waitForWork(20)
+        if step != .scan { next() }   // a sample label always starts a new parcel
+        useSample()
+        await work?.value
+        guard let l = label?.read else {
+            return ToolResult(response: ["ok": false, "error": error ?? "Label unreadable."], chip: "Sample label: unreadable", ok: false)
+        }
+        let status: String
+        switch match { case .match: status = "customer on file"; case .corrected: status = "suite corrected, customer on file"; case .nameMismatch: status = "name does not match suite"; case .unknown: status = "suite not on file" }
+        var r: [String: Any] = ["ok": true, "suite": l.suite, "customer": shortName, "status": status, "checks": why,
+                                "read_on": label?.source == .onDevice ? "this phone (on-device model)" : "cloud", "seconds": Double(label?.ms ?? 0) / 1000,
+                                "next": step == .inspect ? "inspect the parcel" : "the label needs checking"]
+        if step == .scan { r["note"] = "Escalations need a decision on screen before inspection." }
+        return ToolResult(response: r, chip: "Label \(l.suite) · \(status)")
+    }
+
+    func samplePackageTool() async -> ToolResult {
+        tab = 0
+        await waitForWork(20)
+        if step == .scan && label != nil { step = .inspect }   // escalations: keep the read and continue, as "Keep, continue"
+        guard step == .inspect else {
+            return ToolResult(response: ["ok": false, "error": notReady], chip: "Sample package: \(notReady)", ok: false)
+        }
+        useSample()
+        await work?.value
+        guard let i = inspection?.inspection else {
+            return ToolResult(response: ["ok": false, "error": error ?? "Inspection failed."], chip: "Inspect: failed", ok: false)
+        }
+        var r: [String: Any] = ["ok": true, "condition": condition, "goods": i.customsDescription.isEmpty ? i.contents : i.customsDescription,
+                                "size": i.sizeClass, "lithium": i.lithium, "destination": countryName, "destination_verdict": i.destinationVerdict,
+                                "labels_to_apply": shipLabels.map(\.title), "checked_in": inspection?.source == .cloud ? "cloud" : "this phone",
+                                "seconds": Double(inspection?.ms ?? 0) / 1000]
+        if let h = htsPick { r["hts10"] = h.hts_code }
+        if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why }
+        return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (location.map { " → \($0.code)" } ?? ""))
+    }
+
+    /// Live tools that have to wait for real work; everything else is immediate.
+    func runToolAsync(_ name: String, _ args: [String: String]) async -> ToolResult {
+        switch name {
+        case "use_sample_label": return await sampleLabelTool()
+        case "use_sample_package": return await samplePackageTool()
+        case "confirm_put_away":
+            if step == .inspect && busy != nil { await waitForWork(20) }   // inspection still running: wait for it
+            return runTool(name, args)
+        case "current_parcel":
+            if busy != nil { await waitForWork(20) }
+            return runTool(name, args)
+        default: return runTool(name, args)
+        }
+    }
+
     // MARK: Talk to Dock tools (Gemini Live function calls, executed here)
 
     private var notReady: String {
@@ -685,6 +763,20 @@ final class Dock {
         if t.range(of: "^(picked|all picked|got (them|it all)|ready to pack)\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command picked"); voiceAnswer = "Picked · ready to pack"; markShipmentPicked(); return
         }
+        // Demo samples and "where does this box go" (deterministic).
+        if t.range(of: "\\b(scan|read|use)( the)? sample( label)?\\b|\\bsample label\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command sample label"); voiceAnswer = "Sample label"
+            Task { _ = await sampleLabelTool() }; return
+        }
+        if t.range(of: "\\b(inspect|check|use)( the)? sample( package| parcel| box)?\\b|\\bsample (package|parcel|box)\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command sample package"); voiceAnswer = "Sample package"
+            Task { _ = await samplePackageTool() }; return
+        }
+        if t.range(of: "\\bwhere (does|do|should) (this|the|it)( box| parcel| package| one)? go\\b|\\bwhere does it go\\b", options: .regularExpression) != nil {
+            log.notice("[Dock] voice command where does it go"); voiceAnswer = "Where it goes"
+            if location != nil { announceLocation() } else { speaker.announce(["show_parcel"], text: "Show me the parcel.") }
+            return
+        }
         // Map: "show me …", "where do I pick", "show on the map …", "where is …" (deterministic, before any model).
         if let q = Self.mapQuery(t) {
             log.notice("[Dock] voice command show on map q=\(q, privacy: .public)")
@@ -800,6 +892,25 @@ struct ContentView: View {
         .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
         .task { await Speaker.shared.prefetch() }
         .task { await dock.watchModel() }
+        .task { await Self.demoFlags(dock) }
+    }
+}
+
+extension ContentView {
+    /// Launch flags for the hands-free demo recording (inert unless set):
+    /// DOCK_DEMO_TAB=receive|ship|stock|today, DOCK_DEMO_LIVE=1 (Talk to Dock ~2 s after launch), DOCK_DEMO_NOIDLE=1 (no 60 s silence close).
+    static func demoFlags(_ dock: Dock) async {
+        let env = ProcessInfo.processInfo.environment
+        let tab = env["DOCK_DEMO_TAB"]?.lowercased(), live = env["DOCK_DEMO_LIVE"] == "1", noIdle = env["DOCK_DEMO_NOIDLE"] == "1"
+        guard tab != nil || live || noIdle else { return }
+        log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle)")
+        Live.noIdle = noIdle
+        if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
+        if live {
+            try? await Task.sleep(for: .seconds(2))
+            log.notice("[Dock] demo starting Talk to Dock")
+            Live.shared.start(dock)
+        }
     }
 }
 
@@ -1356,11 +1467,7 @@ struct ReceiveView: View {
     var matchIcon: String { switch dock.match { case .match: "checkmark.seal.fill"; case .corrected: "wand.and.stars"; default: "xmark.octagon.fill" } }
     var matchColor: Color { switch dock.match { case .match: .green; case .corrected: .orange; default: .red } }
 
-    func loadSample() {
-        let names = dock.step == .scan ? ["L03", "L05"] : ["pkg1", "pkg2"]
-        let n = names[sample % names.count]; sample += 1
-        if let url = Bundle.main.url(forResource: n, withExtension: "jpg"), let img = UIImage(contentsOfFile: url.path) { dock.take(img) }
-    }
+    func loadSample() { dock.useSample() }
 }
 
 /// Wrapping row of chips.
