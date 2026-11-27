@@ -176,4 +176,4 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .card.result .big-line { font:800 22px/1.25 system-ui; margin-top:4px; }
 .hs-line { font:800 26px ui-monospace,Menlo,monospace; color:var(--cloud); margin-top:6px; }
 #packBattery { background:#ff5d5d22; color:#ff9a9a; }
-.label-thumb { width:100%; max-height:150px; object-fit:contain; background:#000; border-radius:10px; margin:6px 0 8px; }
+.label-thumb { width:100%; max-height:42vh; cursor:zoom-in; object-fit:contain; background:#000; border-radius:10px; margin:6px 0 8px; }
