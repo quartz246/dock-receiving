@@ -12,3 +12,6 @@ ios/build/
 GoogleService-Info.plist
 .DS_Store
 .venv*
+video/build/
+video/clips/
+video/*.mp4
