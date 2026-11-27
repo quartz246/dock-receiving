@@ -393,6 +393,155 @@ final class Dock {
         return x
     }
 
+    // MARK: Show on map
+
+    /// What the Stock map highlights (the Ship map always shows the next shipment's stops).
+    struct MapFocus: Equatable {
+        let title: String
+        let codes: [String]       // pick order
+        var cells: Set<String> { Set(codes.map(Warehouse.cell)) }
+    }
+    var mapFocus: MapFocus?
+
+    struct MapShow {
+        let shown: Int
+        let codes: [String]
+        let response: [String: Any]
+        let chip: String
+        let clips: [String]
+        let spoken: String
+    }
+
+    /// Text after the command words, or nil if this is not a map request. "" means: the next shipment's pick stops.
+    static func mapQuery(_ t: String) -> String? {
+        let s = t.replacingOccurrences(of: "\u{2019}", with: "'").trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        let lead = "^(can you |please |dock,? )*(show( me)?( on( the)? map)?|where (do|should|can) i pick( from)?|where to pick( from)?|where('s| is| are)|find( me)?( on( the)? map)?)\\b"
+        guard let r = s.range(of: lead, options: .regularExpression) else { return nil }
+        var q = String(s[r.upperBound...])
+        // Drop filler so "show me where to pick from the map" -> "", "show me novak's parcels" -> "novak".
+        let filler = "\\b(me|it|them|the|a|an|on|in|of|map|where|to|from|is|are|please|all|parcels?|packages?|boxes?|stuff|location(s)?|what|that|those|for|customer|suite's)\\b"
+        q = q.replacingOccurrences(of: "'s\\b", with: "", options: .regularExpression)
+        q = q.replacingOccurrences(of: filler, with: " ", options: .regularExpression)
+        return q.split(separator: " ").joined(separator: " ")
+    }
+
+    /// Resolve a query to map cells: next shipment, a code, a suite, a customer name, a zone, or goods.
+    func showOnMap(_ raw: String) -> MapShow {
+        let q = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let nq = Rules.norm(q)
+        let items = inventory.items
+
+        // 1. Next shipment's pick stops (Ship tab map pulses them).
+        if q.isEmpty || q.range(of: "^(pick|picks|pick list|pick path|picking|next|next shipment|shipment|ship)( list| path| stops)?$", options: .regularExpression) != nil {
+            guard let x = shipments.first else {
+                return MapShow(shown: 0, codes: [], response: ["shown": 0, "message": "No shipments ready to pick."], chip: "Map: no shipments ready",
+                               clips: ["no_shipments"], spoken: "No shipments ready.")
+            }
+            tab = Self.shipTab
+            let stops = x.stops, codes = stops.map(\.code)
+            var clips = ["pick"]
+            for (i, st) in stops.enumerated() {
+                if i > 0 { clips.append("then") }
+                if st.zone == Zone.floor.rawValue { clips.append("z_floor") }
+                clips += Speaker.code(st.code)
+            }
+            log.notice("[Dock] map shipment \(x.suite, privacy: .public): \(codes.joined(separator: ","), privacy: .public)")
+            return MapShow(shown: codes.count, codes: codes,
+                           response: ["shown": codes.count, "codes": codes, "suite": x.suite, "what": "next shipment pick stops, in walking order",
+                                      "zones": stops.map { Zone(rawValue: $0.zone)?.name ?? $0.zone }],
+                           chip: "Map: " + codes.joined(separator: " · "), clips: clips,
+                           spoken: "Pick " + codes.map(Speaker.spell).joined(separator: ", then ") + ".")
+        }
+
+        var hits: [(rid: String, s: Warehouse.Stock)] = []
+        var title = raw
+        var single: String?
+
+        // 2. A location code: "FL-07", "fl 7", "A 03", "a-03-2".
+        if let c = Self.parseCode(nq) {
+            single = c.code
+            hits = items.filter { Warehouse.cell($0.value.code) == c.cell && (c.level == nil || $0.value.code == c.code) }.map { (rid: $0.key, s: $0.value) }
+            title = c.code
+        }
+        // 3. A suite ("VBX26952", "26952").
+        if single == nil, nq.count >= 3, nq.contains(where: \.isNumber) {
+            hits = items.filter { Rules.norm($0.value.suite).contains(nq) }.map { (rid: $0.key, s: $0.value) }
+            if let s = hits.first?.s.suite { title = s }
+        }
+        // 4. A customer name, resolved on the phone.
+        if single == nil && hits.isEmpty {
+            let tokens = q.split(separator: " ").map(String.init).filter { $0.count >= 3 }
+            let suites = Set(Rules.customers.filter { c in
+                let n = c.name.lowercased()
+                return n.contains(q) || tokens.contains { t in n.split(separator: " ").contains { $0 == t } }
+            }.map(\.suite))
+            if !suites.isEmpty {
+                hits = items.filter { suites.contains($0.value.suite) }.map { (rid: $0.key, s: $0.value) }
+                title = suites.count == 1 ? suites.first! : raw
+            }
+        }
+        // 5. A zone word.
+        if single == nil && hits.isEmpty {
+            let zone: Zone? =
+                q.contains("cage") || q.contains("damage") ? .cage :
+                q.contains("hold") || q.contains("compliance") ? .hold :
+                q.contains("dangerous") || q == "dg" || q.contains("hazmat") ? .dg :
+                q.contains("floor") || q.contains("large") ? .floor :
+                q.contains("shelf") || q.contains("shelves") ? .shelf : nil
+            if let zone {
+                hits = items.filter { $0.value.zone == zone.rawValue }.map { (rid: $0.key, s: $0.value) }
+                title = zone.name
+            }
+        }
+        // 6. Goods.
+        if single == nil && hits.isEmpty && !q.isEmpty {
+            let tokens = q.split(separator: " ").map(String.init).filter { $0.count >= 4 }
+            hits = items.filter { e in
+                guard let g = e.value.goods?.lowercased() else { return false }
+                return g.contains(q) || tokens.contains { g.contains($0) || g.contains(String($0.dropLast())) }
+            }.map { (rid: $0.key, s: $0.value) }
+            if !hits.isEmpty { title = raw }
+        }
+
+        var codes = Array(Set(hits.map(\.s.code))).sorted { Shipping.pickKey($0).lexicographicallyPrecedes(Shipping.pickKey($1)) }
+        if codes.isEmpty, let single { codes = [single] }   // an empty spot can still be shown
+        guard !codes.isEmpty else {
+            log.notice("[Dock] map nothing for q=\(raw, privacy: .public)")
+            return MapShow(shown: 0, codes: [], response: ["shown": 0, "message": "Nothing in stock matches \(raw)."],
+                           chip: "Map: nothing for “\(raw)”", clips: [], spoken: "Nothing in stock matches that.")
+        }
+        mapFocus = MapFocus(title: "Showing \(codes.count) location\(codes.count == 1 ? "" : "s") for \(title)", codes: codes)
+        tab = 1
+        var clips: [String] = []
+        for (i, c) in codes.prefix(12).enumerated() {
+            if i > 0 { clips += ["_pause", "_pause"] }
+            clips += Speaker.code(c)
+        }
+        let zones = Array(Set(hits.map { Zone(rawValue: $0.s.zone)?.name ?? $0.s.zone }))
+        log.notice("[Dock] map \(codes.count) for q=\(raw, privacy: .public): \(codes.joined(separator: ","), privacy: .public)")
+        return MapShow(shown: codes.count, codes: codes,
+                       response: ["shown": codes.count, "codes": codes, "parcels": hits.count, "zones": zones, "what": title],
+                       chip: "Map: " + codes.prefix(6).joined(separator: " · ") + (codes.count > 6 ? " +\(codes.count - 6)" : ""),
+                       clips: clips, spoken: codes.prefix(12).map(Speaker.spell).joined(separator: ", ") + ".")
+    }
+
+    /// "fl07" -> FL-07; "a03" -> cell A-03; "a032" -> A-03-2.
+    static func parseCode(_ nq: String) -> (code: String, cell: String, level: Int?)? {
+        let letters = String(nq.prefix { $0.isLetter }), digits = String(nq.dropFirst(letters.count))
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return nil }
+        if ["FL", "DG", "DC", "HD"].contains(letters), let n = Int(digits), n > 0, n < 100 {
+            let c = "\(letters)-\(Warehouse.pad(n))"; return (c, c, nil)
+        }
+        guard letters.count == 1, Warehouse.layout.aisles.contains(letters) else { return nil }
+        let bayDigits = digits.count >= 3 ? String(digits.prefix(2)) : digits
+        guard let bay = Int(bayDigits), (1...Warehouse.layout.bays).contains(bay) else { return nil }
+        let cell = "\(letters)-\(Warehouse.pad(bay))"
+        if digits.count >= 3, let lv = Int(String(digits.dropFirst(2))), (1...Warehouse.layout.levels).contains(lv) {
+            return ("\(cell)-\(lv)", cell, lv)
+        }
+        return (cell, cell, nil)
+    }
+
     // MARK: Talk to Dock tools (Gemini Live function calls, executed here)
 
     private var notReady: String {
@@ -499,6 +648,9 @@ final class Dock {
             }
             return ToolResult(response: ["ok": true, "suite": x.suite, "parcels": x.parcels.count, "status": "shipped"],
                               chip: "Picked \(x.suite) · \(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")")
+        case "show_on_map":
+            let r = showOnMap(args["query"] ?? "")
+            return ToolResult(response: r.response, chip: r.chip, ok: r.shown > 0)
         case "warehouse_summary":
             var zones: [String: Any] = [:]
             for z in Zone.allCases { zones[z.name] = inventory.count(z) }
@@ -530,6 +682,14 @@ final class Dock {
         }
         if t.range(of: "^(picked|all picked|got (them|it all)|ready to pack)\\b", options: .regularExpression) != nil {
             log.notice("[Dock] voice command picked"); voiceAnswer = "Picked · ready to pack"; markShipmentPicked(); return
+        }
+        // Map: "show me …", "where do I pick", "show on the map …", "where is …" (deterministic, before any model).
+        if let q = Self.mapQuery(t) {
+            log.notice("[Dock] voice command show on map q=\(q, privacy: .public)")
+            let r = showOnMap(q)
+            voiceAnswer = r.chip
+            speaker.announce(r.clips, text: r.spoken)
+            return
         }
         // Short utterances are commands; anything longer is a question.
         if words.count <= 4 {
@@ -606,6 +766,7 @@ final class Dock {
         let ctx: [String: Any] = [
             "in_stock_total": stock.count, "in_stock_listed": listed.count, "in_stock_by_zone": zones,
             "in_stock": Array(listed), "received_today": received.today.count, "current_parcel": cur,
+            "app_can_show_on_map": "Say 'show me' plus a suite, name, location code, zone or goods (or 'where do I pick') and Dock highlights it on the map.",
             "ready_to_ship_in_pick_order": shipments.prefix(10).map { x -> [String: Any] in
                 ["suite": x.suite, "name": Self.short(x.name), "to": x.country, "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
             },
@@ -630,7 +791,7 @@ struct ContentView: View {
             Tab("Receive", systemImage: "barcode.viewfinder", value: 0) { ReceiveView(dock: dock) }
             Tab("Ship", systemImage: "shippingbox.and.arrow.backward", value: 3) { ShipView(dock: dock) }
                 .badge(dock.shipments.count)
-            Tab("Warehouse", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
+            Tab("Stock", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
         }
         .tint(Color(hex: 0x5aa9ff))
@@ -1480,7 +1641,22 @@ struct WarehouseView: View {
         NavigationStack {
             List {
                 Section {
-                    WarehouseMap(occupancy: dock.inventory.perCell).listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 8, trailing: 12))
+                    if let f = dock.mapFocus {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "scope").foregroundStyle(Color(hex: 0x5aa9ff))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.title).font(.subheadline.bold())
+                                Text(f.codes.joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { dock.mapFocus = nil } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).frame(width: 44, height: 44)
+                            }.buttonStyle(.plain).accessibilityLabel("Clear highlight")
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    WarehouseMap(occupancy: dock.inventory.perCell, targets: dock.mapFocus?.cells ?? [])
+                        .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 8, trailing: 12))
                     MapLegend(inventory: dock.inventory)
                 } header: {
                     HStack {
@@ -1518,7 +1694,7 @@ struct WarehouseView: View {
                 }
             }
             .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
-            .navigationTitle("Warehouse")
+            .navigationTitle("Stock")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
         }
     }

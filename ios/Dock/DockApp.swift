@@ -908,6 +908,7 @@ final class Live {
     Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL large box floor, DG dangerous goods, DC damage cage, HD compliance hold.
     When asked for the next shipment, call next_shipment and read the suite, the number of parcels, then every pick stop in order ("pick A 0 3 2, then F L 0 7").
     When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
+    You can show things on the warehouse map with show_on_map. When the worker asks to see, show or find something on the map, or where to pick, call it, then say the locations in order. Never say you cannot show the map.
     """
 
     static let declarations: [FunctionDeclaration] = [
@@ -922,6 +923,9 @@ final class Live {
                             parameters: ["query": .string(description: "Suite like VBX-61750, a customer name, or goods like shoes")]),
         FunctionDeclaration(name: "next_shipment", description: "The next customer to ship (oldest waiting first) with the pick stops in walking order; also opens the Ship screen.", parameters: [:]),
         FunctionDeclaration(name: "mark_shipment_picked", description: "Mark every parcel of the next shipment as picked and shipped, ready to pack.", parameters: [:]),
+        FunctionDeclaration(name: "show_on_map", description: "Highlight locations on the warehouse map on the worker's screen. Empty query or 'pick' shows the next shipment's pick stops; otherwise a suite, customer name, location code, zone (shelf, floor, dangerous goods, cage, hold) or goods.",
+                            parameters: ["query": .string(description: "What to show: empty or 'pick' for the next shipment, or a suite like VBX-26952, a name, a code like FL-07, a zone, or goods")],
+                            optionalParameters: ["query"]),
         FunctionDeclaration(name: "warehouse_summary", description: "Parcels in stock per zone and parcels received today.", parameters: [:]),
     ]
 }
