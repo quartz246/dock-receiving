@@ -99,6 +99,7 @@ final class Speaker {
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var player: AVAudioPlayerNode?
+    @ObservationIgnored private var stream: PCMStream?
     @ObservationIgnored private var cache: [String: AVAudioPCMBuffer] = [:]
     @ObservationIgnored private var gen = 0
     @ObservationIgnored private var ttsSession: LiveSession?
@@ -236,16 +237,19 @@ final class Speaker {
             return nil
         }
         engine = e; player = p
+        stream = PCMStream(player: p, format: Self.format, label: "voice tts")
         return p
     }
 
     private func releaseEngine() {
+        stream?.reset()
         player?.stop(); engine?.stop()
-        player = nil; engine = nil
+        player = nil; engine = nil; stream = nil
     }
 
     func stop() {
         gen += 1
+        stream?.reset()
         player?.stop()
         synth.stopSpeaking(at: .immediate)
         if let s = ttsSession { ttsSession = nil; Task { await s.close() } }
@@ -320,17 +324,16 @@ final class Speaker {
                 guard g == gen, !ttsDone || ttsGotAudio else { break }
                 guard case .content(let c) = msg.payload else { continue }
                 for part in c.modelTurn?.parts ?? [] {
-                    guard let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio"), let b = Self.pcm(a.data) else { continue }
+                    guard let a = part as? InlineDataPart, a.mimeType.hasPrefix("audio"), !a.data.isEmpty else { continue }
                     if !ttsGotAudio {
                         if ttsDone { break }   // the system voice already took over
                         ttsGotAudio = true
                         log.notice("[Dock] voice tts first audio \(Engine.ms(since: t0)) ms")
                     }
-                    guard let p = ensurePlayer() else { continue }
-                    p.scheduleBuffer(b, completionHandler: nil)
-                    if !p.isPlaying { p.play() }
+                    guard ensurePlayer() != nil, let stream else { continue }
+                    stream.append(a.data)   // jitter-buffered, scheduled off the main actor
                 }
-                if c.isTurnComplete { break }
+                if c.isTurnComplete { stream?.endTurn(); break }
             }
             ttsDone = true
             if ttsSession === s { ttsSession = nil }
@@ -573,6 +576,7 @@ final class Live {
     @ObservationIgnored private var firstAudio = true
     @ObservationIgnored private var firstMessage = true
     @ObservationIgnored private var pendingBuffers = 0
+    @ObservationIgnored private var stream: PCMStream?
     @ObservationIgnored private var mic: AsyncStream<Data>.Continuation?
     @ObservationIgnored private var sendFormat: AVAudioFormat?
     @ObservationIgnored private var configObserver: NSObjectProtocol?
@@ -753,6 +757,10 @@ final class Live {
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
         try Self.tapMic(input, to: sendFormat, mic)   // resets the resampler phase
         self.engine = engine; self.player = player
+        let st = PCMStream(player: player, format: playFormat, label: "live")
+        st.onSpeakingUntil = { Live.speakingUntil = $0 }
+        st.onDrained = { [weak self] in Task { @MainActor in self?.speaking = false; self?.lastActivity = Date() } }
+        self.stream = st
         // The IO unit reconfigures right after start (iPhone 16 Pro Max: output went to 2 ch 44.1 kHz) and AVAudioEngine
         // stops itself; this notification then brings it back (see check()).
         if let o = configObserver { NotificationCenter.default.removeObserver(o) }
@@ -774,7 +782,8 @@ final class Live {
             player?.stop()
             engine.stop()
         }
-        engine = nil; player = nil; speaking = false; pendingBuffers = 0
+        stream?.reset()
+        engine = nil; player = nil; stream = nil; speaking = false; pendingBuffers = 0
     }
 
     /// While a start / restart / rebuild is in flight and 1 s after it, our own notifications are noise.
@@ -987,43 +996,22 @@ final class Live {
     }
 
     /// Model audio arrives as 24 kHz Int16 PCM; the player wants Float32.
+    /// Model audio (24 kHz Int16 PCM) goes to the jitter buffer; conversion and scheduling happen on its own queue.
     private func play(_ data: Data, mimeType: String) {
-        guard let player, let playFormat else { log.error("[Dock] live play skipped: no player"); return }
+        guard let stream else { log.error("[Dock] live play skipped: no player"); return }
         if !(engine?.isRunning ?? false) { log.error("[Dock] live play while engine stopped") }
-        let n = data.count / 2
-        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(n)) else { return }
-        buf.frameLength = AVAudioFrameCount(n)
-        let dst = buf.floatChannelData![0]
-        data.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: Int16.self)
-            for i in 0..<n { dst[i] = Float(Int16(littleEndian: src[i])) / 32768 }
-        }
-        let now = CFAbsoluteTimeGetCurrent()
-        Self.speakingUntil = max(Self.speakingUntil, now) + Double(n) / playFormat.sampleRate
         if firstAudio {
             firstAudio = false
             log.notice("[Dock] live first audio in \(Engine.ms(since: self.t0)) ms mime=\(mimeType, privacy: .public)")
         }
-        pendingBuffers += 1; speaking = true
-        Self.schedule(player, buf) { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.pendingBuffers = max(0, self.pendingBuffers - 1)
-                if self.pendingBuffers == 0 { self.speaking = false; self.lastActivity = Date() }
-            }
-        }
-        if !player.isPlaying { player.play() }
-    }
-
-    /// The completion runs on the audio render thread: keep it off the main actor.
-    nonisolated private static func schedule(_ p: AVAudioPlayerNode, _ b: AVAudioPCMBuffer, done: @escaping @Sendable () -> Void) {
-        p.scheduleBuffer(b) { done() }
+        speaking = true
+        stream.append(data)
     }
 
     private func stopPlayback() {
-        player?.stop(); pendingBuffers = 0; speaking = false
+        stream?.reset()
+        speaking = false
         Self.speakingUntil = 0
-        player?.play()
     }
 
     // MARK: messages
@@ -1044,6 +1032,7 @@ final class Live {
                         log.notice("[Dock] live msg audio=\(audioBytes)B said=\(c.outputAudioTranscription?.text ?? "", privacy: .public) turnComplete=\(c.isTurnComplete) interrupted=\(c.wasInterrupted)")
                     }
                     if c.wasInterrupted { stopPlayback(); log.notice("[Dock] live interrupted by worker") }
+                    defer { if c.isTurnComplete { stream?.endTurn() } }
                     if let t = c.inputAudioTranscription?.text, !t.isEmpty { append(.worker, t); lastActivity = Date(); log.notice("[Dock] live heard: \(t, privacy: .public)") }
                     if let t = c.outputAudioTranscription?.text, !t.isEmpty { append(.dock, t) }
                     for part in c.modelTurn?.parts ?? [] {
@@ -1117,7 +1106,7 @@ final class Live {
     Use the tools for every action and every lookup; never guess what is in the warehouse or what happened.
     After an action, confirm in a few words what you did. If a tool says it cannot do something, say why in one sentence.
     Location codes: shelf A-03-2 is aisle A, bay 3, level 2; FL large box floor, DG dangerous goods, DC damage cage, HD compliance hold.
-    When asked for the next shipment, call next_shipment and read the suite, the number of parcels, then every pick stop in order ("pick A 0 3 2, then F L 0 7").
+    When asked for the next shipment, call next_shipment and say the suite letter by letter, where it is going (destination_name), the number of parcels, then every pick stop in order, for example: "Next shipment is for suite V B X 7 0 1 1 4, going to the United Kingdom, two parcels. Pick A 0 3 2, then F L 0 7."
     When the worker says the shipment is picked or ready to pack, call mark_shipment_picked.
     When the worker asks to scan or read the label (the box label, the parcel label), call scan_label, then say what it found.
     When the worker asks to inspect or check the box, parcel or package, call inspect_box. Then say, in at most two sentences and in this order:
@@ -2282,4 +2271,116 @@ wh9CYTuCIcSQFuM1H/iD6pA15jhVIU8oqW/J90ENJMgoHM+VWJUAySqgxwpAM5VBD5EDaf8AhT1VgKp/
 WSek+1qnyFWVpaxSheBPCX2Y+gs6pFOpcFGchlW+mUrWMA1ACySs37WEsaJ4UjV9CP8AgrU9p9spf4a1j7ZEfkWgI+YIGAkvgoGOADsKxnIirhohUjH8NQns
 t2UaoHZZu6whCyAbeTyolVK59YUy9Lj7RJmeqqEVhmopk1gq1QBbgAchc56rU/uS3imk9F+wOANZ8iYarfaT0125215nqr9rVV73m3aC48qy62lncf/Z
 """, options: .ignoreUnknownCharacters) ?? Data()
+}
+
+// MARK: - Jitter-buffered streaming playback
+
+/// Streamed 24 kHz Int16 PCM from Gemini Live, played without stutter:
+///  - per turn, hold audio until ~300 ms is queued (or the turn completes), then schedule back to back;
+///  - coalesce small network chunks into buffers of at least 100 ms;
+///  - if the player is about to run dry mid-turn (< 40 ms ahead), wait for ~150 ms instead of playing fragments;
+///  - everything runs on a private serial queue, never waiting on the main actor (tool calls, UI, Firestore).
+final class PCMStream: @unchecked Sendable {
+    private let q: DispatchQueue
+    private let player: AVAudioPlayerNode
+    private let format: AVAudioFormat
+    private let rate: Double
+    private let label: String
+    // Queue-confined state.
+    private var pending: [Float] = []
+    private var started = false
+    private var scheduledEnd: CFAbsoluteTime = 0
+    private var outstanding = 0
+    private var turn = 0, chunks = 0, underruns = 0, prebufferMs = 0.0, maxGapMs = 0.0
+    private var firstChunk: CFAbsoluteTime = 0
+    /// Echo gate: when the scheduled audio really ends (plus what is still queued).
+    var onSpeakingUntil: (@Sendable (CFAbsoluteTime) -> Void)?
+    /// Everything scheduled has played.
+    var onDrained: (@Sendable () -> Void)?
+
+    static let prebuffer = 0.30, lowWater = 0.04, rebuffer = 0.15, minChunk = 0.10
+
+    init(player: AVAudioPlayerNode, format: AVAudioFormat, label: String) {
+        self.player = player; self.format = format; self.rate = format.sampleRate; self.label = label
+        q = DispatchQueue(label: "dock.pcm.\(label)", qos: .userInteractive)
+    }
+
+    func append(_ data: Data) {
+        q.async { [self] in
+            let n = data.count / 2
+            guard n > 0 else { return }
+            if chunks == 0 { firstChunk = CFAbsoluteTimeGetCurrent() }
+            chunks += 1
+            pending.reserveCapacity(pending.count + n)
+            data.withUnsafeBytes { raw in
+                for k in 0..<n { pending.append(Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: k * 2, as: Int16.self))) / 32768) }
+            }
+            pump(final: false)
+        }
+    }
+
+    /// The model finished its turn: flush whatever is left and log the turn.
+    func endTurn() {
+        q.async { [self] in
+            guard chunks > 0 || !pending.isEmpty else { return }
+            pump(final: true)
+            turn += 1
+            log.notice("[Dock] \(self.label, privacy: .public) play turn \(self.turn): chunks=\(self.chunks), prebuffer=\(Int(self.prebufferMs)) ms, underruns=\(self.underruns), max gap=\(Int(self.maxGapMs)) ms")
+            started = false; chunks = 0; underruns = 0; prebufferMs = 0; maxGapMs = 0
+        }
+    }
+
+    /// Barge-in / stop: drop everything now (synchronous so a following schedule cannot be wiped).
+    func reset() {
+        q.sync {
+            player.stop()
+            pending.removeAll(); started = false; scheduledEnd = 0; outstanding = 0
+            chunks = 0; underruns = 0; prebufferMs = 0; maxGapMs = 0
+            onSpeakingUntil?(0)
+        }
+    }
+
+    private var pendingSeconds: Double { Double(pending.count) / rate }
+
+    private func pump(final: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let ahead = scheduledEnd - now
+        if !started {
+            guard pendingSeconds >= Self.prebuffer || final else { report(now); return }
+            started = true
+            prebufferMs = pendingSeconds * 1000
+        } else if !final {
+            if ahead < Self.lowWater {
+                // About to run dry: re-buffer a little instead of playing fragments.
+                guard pendingSeconds >= Self.rebuffer else { report(now); return }
+            } else {
+                guard pendingSeconds >= Self.minChunk else { report(now); return }
+            }
+        }
+        guard !pending.isEmpty else { report(now); return }
+        if scheduledEnd > 0 && ahead < 0 {
+            underruns += 1
+            maxGapMs = max(maxGapMs, -ahead * 1000)
+        }
+        let n = pending.count
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n)) else { return }
+        buf.frameLength = AVAudioFrameCount(n)
+        pending.withUnsafeBufferPointer { src in buf.floatChannelData![0].update(from: src.baseAddress!, count: n) }
+        pending.removeAll(keepingCapacity: true)
+        scheduledEnd = max(scheduledEnd, now) + Double(n) / rate
+        outstanding += 1
+        player.scheduleBuffer(buf) { [weak self] in
+            guard let self else { return }
+            self.q.async {
+                self.outstanding = max(0, self.outstanding - 1)
+                if self.outstanding == 0 && self.pending.isEmpty { self.onDrained?() }
+            }
+        }
+        if !player.isPlaying { player.play() }
+        report(now)
+    }
+
+    private func report(_ now: CFAbsoluteTime) {
+        onSpeakingUntil?(max(scheduledEnd, now) + pendingSeconds)
+    }
 }

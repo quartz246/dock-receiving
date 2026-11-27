@@ -794,7 +794,8 @@ final class Dock {
             showNextShipment()
             let stops = x.stops
             return ToolResult(response: [
-                "ok": true, "suite": x.suite, "country": Self.countryFull(x.country), "parcels": x.parcels.count,
+                "ok": true, "suite": x.suite, "suite_spoken": Speaker.spell(x.suite), "country": Self.countryFull(x.country),
+                "destination_name": Self.countryFull(x.country), "parcels": x.parcels.count,
                 "lb": Int(x.lb.rounded()), "held_in_cage_or_hold": x.held,
                 "stops": stops.map { st -> [String: Any] in
                     ["code": st.code, "zone": Zone(rawValue: st.zone)?.name ?? st.zone, "goods": st.parcels.map { $0.stock.goods ?? $0.rid }]
