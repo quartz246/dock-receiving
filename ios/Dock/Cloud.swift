@@ -99,7 +99,7 @@ final class Inventory {
                                                       goods: (x["customs_description"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? x["contents"] as? String)
                 }
                 let n = m.count, pending = snap.metadata.hasPendingWrites
-                log.notice("[Dock] inventory snapshot n=\(n) pending=\(pending) after \(Engine.ms(since: t0)) ms")
+                log.notice("[Dock] inventory snapshot n=\(n) pending=\(pending) listening \(Engine.ms(since: t0) / 1000) s, fromCache=\(snap.metadata.isFromCache)")
                 Task { @MainActor in
                     guard let self else { return }
                     self.items = m; self.live = true; self.lastError = nil; self.persist()
