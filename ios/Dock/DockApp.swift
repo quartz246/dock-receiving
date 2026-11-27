@@ -404,33 +404,42 @@ final class Live {
     nonisolated(unsafe) static var micPeak: Int16 = 0
     nonisolated(unsafe) static var micTaps = 0
 
-    /// Mic -> 16 kHz mono Int16 PCM. Runs on the audio thread, outside the main actor.
+    /// Resampler phase carried across tap buffers (audio thread only).
+    nonisolated(unsafe) static var micPhase = 0.0
+
+    /// Mic -> 16 kHz mono Int16 PCM, converted by hand: channel 0 of whatever the hardware delivers (Float32 or Int16,
+    /// any rate, any channel count), linear-interpolated to 16 kHz. No AVAudioConverter: it can silently emit 0 frames.
     nonisolated private static func tapMic(_ input: AVAudioInputNode, to out: AVAudioFormat, _ cont: AsyncStream<Data>.Continuation) throws {
         let inFormat = input.outputFormat(forBus: 0)
-        log.notice("[Dock] live mic format \(inFormat.sampleRate, privacy: .public) Hz ch=\(inFormat.channelCount) common=\(inFormat.commonFormat.rawValue)")
-        guard let conv = AVAudioConverter(from: inFormat, to: out) else { log.error("[Dock] live mic converter failed"); throw DockError.noModel }
-        nonisolated(unsafe) let converter = conv
-        nonisolated(unsafe) let outFormat = out
-        let ratio = out.sampleRate / inFormat.sampleRate
+        log.notice("[Dock] live mic format \(inFormat.sampleRate, privacy: .public) Hz ch=\(inFormat.channelCount) common=\(inFormat.commonFormat.rawValue) interleaved=\(inFormat.isInterleaved)")
+        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else { log.error("[Dock] live mic has no input format"); throw DockError.noModel }
+        let step = inFormat.sampleRate / out.sampleRate   // input samples per output sample
+        micPhase = 0
         input.removeTap(onBus: 0)
-        input.installTap(onBus: 0, bufferSize: 2048, format: inFormat) { buf, _ in
-            nonisolated(unsafe) let input = buf
-            let cap = AVAudioFrameCount(Double(input.frameLength) * ratio) + 64
-            guard let o = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: cap) else { return }
-            nonisolated(unsafe) var fed = false
-            var err: NSError?
-            converter.convert(to: o, error: &err) { _, status in
-                if fed { status.pointee = .noDataNow; return nil }
-                fed = true; status.pointee = .haveData; return input
-            }
+        input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { buf, _ in
             micTaps += 1
-            let n = Int(o.frameLength)
-            guard err == nil, n > 0, let p = o.int16ChannelData else { return }
+            let n = Int(buf.frameLength); guard n > 1 else { return }
+            let stride = buf.format.isInterleaved ? Int(buf.format.channelCount) : 1
+            // Read channel 0 as Float in [-1, 1].
+            var x = [Float](repeating: 0, count: n)
+            if let f = buf.floatChannelData { for k in 0..<n { x[k] = f[0][k * stride] } }
+            else if let q = buf.int16ChannelData { for k in 0..<n { x[k] = Float(q[0][k * stride]) / 32768 } }
+            else { return }
+            var outS = [Int16](); outS.reserveCapacity(Int(Double(n) / step) + 2)
+            var pos = micPhase
             var pk: Int16 = 0
-            for i in 0..<n { let v = p[0][i]; let a = v == .min ? .max : abs(v); if a > pk { pk = a } }
+            while pos < Double(n - 1) {
+                let k = Int(pos), t = Float(pos - Double(k))
+                let v = max(-1, min(1, x[k] * (1 - t) + x[k + 1] * t))
+                let s16 = Int16(v * 32767); outS.append(s16)
+                let a = s16 == .min ? .max : abs(s16); if a > pk { pk = a }
+                pos += step
+            }
+            micPhase = pos - Double(n - 1)
+            guard !outS.isEmpty else { return }
             if pk > micPeak { micPeak = pk }
-            micBytes += n * MemoryLayout<Int16>.size
-            cont.yield(Data(bytes: p[0], count: n * MemoryLayout<Int16>.size))
+            micBytes += outS.count * 2
+            cont.yield(outS.withUnsafeBufferPointer { Data(buffer: $0) })
         }
     }
 
