@@ -29,7 +29,7 @@ await clip('c1_label', async () => {
   await wait(2500); await scrollTo('#custCard'); await wait(3000);
 });
 await clip('c2_parcel', async () => {
-  await scrollTo('main'); await wait(600); await upload('pkg3.jpg');
+  await scrollTo('main'); await wait(600); await upload('pkg4.jpg');
   await page.waitForFunction(() => document.querySelector('#stepper li.active')?.dataset.step === 'putaway', { timeout: 120000 });
   await page.waitForFunction(() => !/Looking up/.test(document.getElementById('htsList').innerText), { timeout: 30000 }).catch(() => {});
   await wait(800); await scrollTo('#pkgCard'); await wait(3200); await scrollTo('#customsCard'); await wait(4200);

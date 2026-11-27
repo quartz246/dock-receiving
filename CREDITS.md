@@ -6,6 +6,7 @@ Sample parcel photos (app/public/data/pkg1–3.jpg, used in the demo and the vid
 |---|---|---|
 | pkg1.jpg — [Damaged FedEx Box - Corner Smashed In Cardboard Shipping Container](https://commons.wikimedia.org/wiki/File:Damaged_FedEx_Box_-_Corner_Smashed_In_Cardboard_Shipping_Container_(53371562280).jpg) | Tony Webster | [CC BY 2.0](https://creativecommons.org/licenses/by/2.0) |
 | pkg2.jpg — [Eaton parcel with ruptured packaging](https://commons.wikimedia.org/wiki/File:Eaton_parcel_with_ruptured_packaging.jpg) | Sesamehoneytart | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0) |
+| pkg4.jpg — [Packing Kitchenware](https://www.flickr.com/photos/144459964@N06/30278123374) (demo package: ceramic dinnerware) | forrest.wheatey | [CC BY-SA 2.0](https://creativecommons.org/licenses/by-sa/2.0/) |
 | pkg3.jpg — [Flipper Zero electronic multitool unboxing kit contents](https://commons.wikimedia.org/wiki/File:Flipper_Zero_electronic_multitool_unboxing_kit_contents.jpg) | Siarhei V | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0) |
 
 Demo pick-list photos for seeded parcels (Firestore `photos/*` with `demo: true`, shown with a dashed border; real parcels get the photo taken at receiving):

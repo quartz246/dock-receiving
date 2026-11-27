@@ -26,6 +26,8 @@ const count = (source, ms, isLabel) => { source === 'on_device' ? stats.device++
 
 const known = () => S.match && ['match', 'corrected'].includes(S.match.status);
 const country = () => S.match?.customer?.country || 'unknown';
+const COUNTRY_NAME = { NG: 'Nigeria', DE: 'Germany', AU: 'Australia', AE: 'United Arab Emirates', BR: 'Brazil', JP: 'Japan', IN: 'India', FR: 'France', SA: 'Saudi Arabia', CA: 'Canada', MX: 'Mexico', KR: 'South Korea', ZA: 'South Africa', IL: 'Israel', GB: 'United Kingdom' };
+const countryName = c => COUNTRY_NAME[c] || c;
 const custName = () => S.match?.customer?.name || S.label?.recipient || '';
 
 // ---------- camera ----------
@@ -103,10 +105,11 @@ function applyLabel(res, barcode) {
 
 function renderCustomer(res) {
   const l = S.label || {}; $('custCard').hidden = false;
+  if (S.labelB64) { $('labelThumb').src = 'data:image/jpeg;base64,' + S.labelB64; $('labelThumb').hidden = false; }
   srcBadge($('labelSrc'), res.source, res.ms);
   $('custName').textContent = custName() || '—';
   $('custSuite').textContent = l.suite || '—';
-  $('custDest').textContent = known() ? '→ ' + country() : '';
+  $('custDest').textContent = known() ? '→ ' + countryName(country()) : '';
   const m = S.match;
   $('custStatus').className = 'tag ' + m.status;
   $('custStatus').textContent = { match: '✓ Customer on file', corrected: `✓ Suite corrected from ${m.from}`, unknown: '✗ Suite not on file', name_mismatch: '✗ Name does not match suite' }[m.status];
@@ -412,7 +415,7 @@ function renderVoiceToggle() { $('voiceToggle').innerHTML = SPEAKER(voiceEnabled
 
 $('shutter').onclick = () => take(frameToB64());
 $('file').onchange = async e => { const f = e.target.files[0]; if (f) take(await blobToB64(f)); e.target.value = ''; };
-const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg1', 'pkg2', 'pkg3'] };
+const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg4', 'pkg1', 'pkg2'] };
 const sampleI = { scan: 0, inspect: 0 };
 $('sample').onclick = async () => {
   const list = SAMPLES[S.step]; if (!list) return;
@@ -496,7 +499,7 @@ function renderShip() {
   $('shipEmpty').hidden = !!s; $('shipBody').hidden = !s;
   if (S.step && document.querySelector('.tabs button.active')?.dataset.tab === 'ship') setShipPrimary();
   if (!s) { $('shipQueue').innerHTML = ''; return; }
-  $('shipName').textContent = s.name || '—'; $('shipSuite').textContent = s.suite; $('shipDest').textContent = '→ ' + (s.country || '?');
+  $('shipName').textContent = s.name || '—'; $('shipSuite').textContent = s.suite; $('shipDest').textContent = '→ ' + countryName(s.country || '?');
   const days = Math.max(0, Math.round((Date.now() - new Date(s.oldest)) / 864e5));
   $('shipMeta').textContent = `${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''} · ${Math.round(s.lb)} lb · oldest waiting ${days} day${days === 1 ? '' : 's'}`;
   const stops = pickStops(s.parcels);

@@ -7,13 +7,13 @@ await page.goto('http://127.0.0.1:8181/'); await new Promise(r => setTimeout(r, 
 await page.click('#sample');
 await page.waitForFunction(() => document.querySelector('#stepper li.active')?.dataset.step !== 'scan' || !document.getElementById('consent').hidden, { timeout: 120000 });
 if (await page.$eval('#consent', e => !e.hidden)) await page.click('#consentNo');
-for (const f of ['pkg3.jpg', 'pkg2.jpg']) {
+for (const f of ['pkg4.jpg']) {
   const [ch] = await Promise.all([page.waitForFileChooser(), page.click('label.btn.ghost')]); await ch.accept(['/home/user/devpost/hybridai/app/public/data/' + f]);
   await page.waitForFunction(() => document.querySelector('#stepper li.active')?.dataset.step === 'putaway', { timeout: 120000 });
   await page.waitForFunction(() => !/Looking up/.test(document.getElementById('htsList').innerText), { timeout: 30000 }).catch(() => {});
   await new Promise(r => setTimeout(r, 800));
   for (const id of ['contentsCard', 'packCard']) console.log(f, id, await page.$eval('#' + id, e => e.innerText.replace(/\n+/g, ' | ')));
-  if (f === 'pkg3.jpg') await page.screenshot({ path: '/home/user/devpost/hybridai/bench/shots/pack.png', fullPage: true });
+  if (f === 'pkg4.jpg') await page.screenshot({ path: '/home/user/devpost/hybridai/bench/shots/pack.png', fullPage: true });
   await page.evaluate(() => { document.querySelector('#stepper li.active'); }); await page.evaluate(() => window.dockTest.utter('next')); await new Promise(r => setTimeout(r, 800));
   await page.click('#sample');
   await page.waitForFunction(() => document.querySelector('#stepper li.active')?.dataset.step !== 'scan' || !document.getElementById('consent').hidden, { timeout: 120000 });
