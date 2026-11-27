@@ -126,11 +126,16 @@ async function doParcel(b64) {
   if (!navigator.onLine || !cloudEnabled) {
     setBusy(true, 'Offline: quick look on this device…');
     r = await inspectDraftOnDevice(b64).catch(() => null);
-    if (r) { count(r.source, 0, false); r = { ...r, source: 'queued' }; queue.push({ b64, ridRef: () => S.rec?.rid }); }
+    if (r) { count(r.source, 0, false); r = { ...r, source: 'queued', data: { ...r.data, preliminary: true } }; queue.push({ b64, ridRef: () => S.rec?.rid }); }
   } else {
     setBusy(true, 'Inspecting in the cloud…');
     r = await inspectInCloud(b64, country()).catch(e => { console.error(e); return null; });
     if (r) count(r.source, 0, false);
+    else { // cloud down after a retry: quick on-device look, preliminary only, re-checked in the cloud later
+      setBusy(true, 'Cloud busy: quick look on this device…');
+      r = await inspectDraftOnDevice(b64).catch(() => null);
+      if (r) { count(r.source, 0, false); r = { ...r, source: 'queued', data: { ...r.data, preliminary: true } }; queue.push({ b64, ridRef: () => S.rec?.rid }); setTimeout(drainQueue, 30000); }
+    }
   }
   setBusy(false);
   if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
@@ -412,7 +417,7 @@ function askContext() {
 // ---------- ui plumbing ----------
 function srcBadge(el, source, ms) {
   el.className = 'src ' + source;
-  el.textContent = ({ on_device: 'ON DEVICE', in_cloud: 'CLOUD', queued: 'DRAFT · QUEUED' }[source] || 'ERROR') + (ms ? ` · ${(ms / 1000).toFixed(1)} s` : '');
+  el.textContent = ({ on_device: 'ON DEVICE', in_cloud: 'CLOUD', queued: 'ON DEVICE · PRELIMINARY' }[source] || 'ERROR') + (ms ? ` · ${(ms / 1000).toFixed(1)} s` : '');
 }
 function toast(t) { const el = $('toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2600); }
 const SPEAKER = on => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/>${on ? '<path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>' : '<path d="M17 9l5 6M22 9l-5 6"/>'}</svg>`;

@@ -40,6 +40,8 @@ export function decideZone({ known, weightLb, pkg }, layout = DEFAULT_LAYOUT) {
   if (pkg?.destination_verdict === 'prohibited') why.push('prohibited at destination');
   if (/^unknown$/i.test(pkg?.customs_description || pkg?.contents || '')) why.push('contents unknown');
   if (why.length) return { zone: 'hold', why: pkg?.condition === 'major_damage' ? [...why, 'also major damage'] : why };
+  // An on-device-only inspection (cloud unavailable) never routes by its damage grade: hold until the cloud re-checks.
+  if (pkg?.preliminary) return { zone: 'hold', why: ['preliminary on-device check; cloud re-check queued'] };
   if (pkg?.condition === 'major_damage') return { zone: 'cage', why: ['major damage: customer decides'] };
   if (pkg?.lithium === 'battery_only') why.push('lithium batteries shipped alone');
   if (h.includes('aerosol')) why.push('aerosol');

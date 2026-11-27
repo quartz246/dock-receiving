@@ -142,7 +142,16 @@ async function run(model, prompt, b64) {
 
 export const readLabel = b64 => run(labelModel, LABEL_PROMPT, b64);
 export const rereadLabelInCloud = b64 => run(cloudLabelModel, LABEL_PROMPT, b64);
-export const inspectInCloud = (b64, country = 'unknown') => run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64);
+// One retry on transient cloud errors (Gemini "high demand" 500/503, 429) before the caller falls back to the device.
+export const inspectInCloud = async (b64, country = 'unknown') => {
+  try { return await run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64); }
+  catch (e) {
+    if (!/\b(500|503|429)\b|INTERNAL|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|fetch/i.test(String(e?.message || e))) throw e;
+    console.warn('cloud retry 1 after', String(e?.message || e).slice(0, 80));
+    await new Promise(r => setTimeout(r, 1000));
+    return run(inspectModel, `${INSPECT_PROMPT}\nDestination country: ${country}.`, b64);
+  }
+};
 export const inspectDraftOnDevice = b64 => run(draftModel, 'Look at this parcel photo. condition: intact, minor_damage, major_damage or no_parcel. contents: likely item or unknown. handling: any of fragile, liquid, lithium_battery, heavy, oversize.', b64);
 
 const ASK_PROMPT = `You are Dock, the voice assistant of a package forwarding warehouse receiving station.
