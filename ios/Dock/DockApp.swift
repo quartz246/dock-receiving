@@ -85,7 +85,7 @@ enum Printer {
 @Observable
 final class Speaker {
     static let shared = Speaker()
-    static let bankURL = "https://firebase.viaboxwarehouse.com/voice/"
+    nonisolated static let bankURL = "https://firebase.viaboxwarehouse.com/voice/"
     static let voiceName = "Charon"
     static let rate = 24_000.0
 
@@ -108,7 +108,7 @@ final class Speaker {
 
     init() { on = UserDefaults.standard.object(forKey: "dock.voice.on") as? Bool ?? true }
 
-    static var dir: URL {
+    nonisolated static var dir: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("voice", isDirectory: true)
     }
 
