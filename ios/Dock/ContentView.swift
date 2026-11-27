@@ -293,7 +293,9 @@ final class Dock {
         let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
         let at = iso.string(from: Date())
         doc["at"] = at; doc["day"] = String(at.prefix(10))
+        doc["has_photo"] = packagePhoto != nil
         Cloud.saveReceipt(id: rid, doc)
+        if let photo = packagePhoto { Photos.shared.save(rid: rid, photo: photo, at: at) }
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
                                     goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription },
                                     status: loc.zone.status, destinationVerdict: p?.destinationVerdict, weightLb: weightLb as? Double,
@@ -1525,6 +1527,7 @@ struct MapLegend: View {
 
 struct ShipView: View {
     let dock: Dock
+    @State private var zoomRid: String?
     var body: some View {
         let all = dock.shipments
         NavigationStack {
@@ -1604,6 +1607,21 @@ struct ShipView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop \(i + 1), \(st.code.map(String.init).joined(separator: " ")), \(st.parcels.count) parcels\(done ? ", picked" : "")")
                 .accessibilityHint("Double tap to mark picked")
+                // What the boxes look like, so the picker grabs the right ones.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(st.parcels) { p in
+                            ParcelThumb(rid: p.rid, width: 96, height: 72)
+                                .onTapGesture { withAnimation(.snappy) { zoomRid = zoomRid == p.rid ? nil : p.rid } }
+                        }
+                    }.padding(.leading, 44)
+                }
+                .opacity(done ? 0.55 : 1)
+                if let z = zoomRid, st.parcels.contains(where: { $0.rid == z }) {
+                    ParcelThumb(rid: z, width: nil, height: nil)
+                        .onTapGesture { withAnimation(.snappy) { zoomRid = nil } }
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
             }
         }.card()
     }
@@ -1630,6 +1648,41 @@ struct ShipView: View {
         let g = ISO8601DateFormatter()
         guard let d = f.date(from: iso) ?? g.date(from: iso) else { return 0 }
         return max(0, Int((Date().timeIntervalSince(d) / 86_400).rounded()))
+    }
+}
+
+/// Parcel photo from Firestore photos/{rid}. Demo photos get a dashed border and their credit as the accessibility label.
+struct ParcelThumb: View {
+    let rid: String
+    let width: CGFloat?       // nil = full width (enlarged)
+    let height: CGFloat?
+    var placeholder = true
+    let photos = Photos.shared
+
+    var body: some View {
+        let e = photos.cache[rid]
+        Group {
+            if let e {
+                Image(uiImage: e.image).resizable().aspectRatio(4 / 3, contentMode: .fill)
+                    .frame(width: width, height: height)
+                    .frame(maxWidth: width == nil ? .infinity : nil)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        if e.demo {
+                            RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.7), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+                        }
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel(e.demo ? (e.credit ?? "Demo photo") : "Photo of parcel \(rid)")
+                    .accessibilityAddTraits(.isButton)
+            } else if placeholder && Cloud.enabled && !photos.missing.contains(rid) {
+                RoundedRectangle(cornerRadius: 8).fill(.white.opacity(0.06))
+                    .frame(width: width ?? 96, height: height ?? 72)
+                    .overlay(Image(systemName: "photo").foregroundStyle(.white.opacity(0.2)))
+                    .accessibilityHidden(true)
+            }
+        }
+        .task(id: rid) { photos.load(rid) }
     }
 }
 
@@ -1682,6 +1735,7 @@ struct WarehouseView: View {
                                     if s.condition == "major_damage" || s.condition == "minor_damage" {
                                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("Damaged")
                                     }
+                                    ParcelThumb(rid: id, width: 56, height: 42, placeholder: false)
                                 }.frame(minHeight: 44)
                             }
                         } header: {

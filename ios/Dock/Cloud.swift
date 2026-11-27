@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import FirebaseCore
 import FirebaseAppCheck
 import FirebaseAuth
@@ -169,5 +170,67 @@ final class ReceivedLog {
         let cutoff = Date().addingTimeInterval(-14 * 86_400)
         all.removeAll { $0.at < cutoff }
         if let d = try? JSONEncoder().encode(all) { UserDefaults.standard.set(d, forKey: key) }
+    }
+}
+
+// MARK: - Parcel photos (Firestore photos/{rid}: 320x240 JPEG thumbnails, same as the web)
+
+@MainActor
+@Observable
+final class Photos {
+    static let shared = Photos()
+    struct Entry { let image: UIImage; let demo: Bool; let credit: String? }
+    private(set) var cache: [String: Entry] = [:]
+    /// Receipts that have no photo document (or the read failed): no placeholder for these.
+    private(set) var missing: Set<String> = []
+    @ObservationIgnored private var requested: Set<String> = []
+
+    /// Fire-and-forget at put-away: encode off the main actor, then create photos/{rid} (rules: create only, jpg < 90,000 chars).
+    func save(rid: String, photo: UIImage, at: String) {
+        guard let cg = photo.uprightCG(maxSide: 960) else { return }
+        Task {
+            let t0 = Date()
+            guard let b64 = await Task.detached(priority: .utility, operation: { await Self.encode(cg) }).value else { log.error("[Dock] photo \(rid, privacy: .public) encode failed"); return }
+            if let d = Data(base64Encoded: b64), let img = UIImage(data: d) { cache[rid] = Entry(image: img, demo: false, credit: nil) }
+            guard Cloud.enabled else { return }
+            Firestore.firestore().collection("photos").document(rid).setData(["rid": rid, "jpg": b64, "at": at]) { err in
+                if let err { log.error("[Dock] photo \(rid, privacy: .public) write failed: \(String(reflecting: err), privacy: .public)") }
+                else { log.notice("[Dock] photo \(rid, privacy: .public) saved \(b64.count / 1024) KB in \(Engine.ms(since: t0)) ms") }
+            }
+        }
+    }
+
+    /// 320x240 aspect-fill JPEG, quality 0.6 (lower if it would break the 90,000-char rule), base64.
+    nonisolated static func encode(_ cg: CGImage) async -> String? {
+        let size = CGSize(width: 320, height: 240)
+        let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; fmt.opaque = true
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        guard w > 0, h > 0 else { return nil }
+        let s = max(size.width / w, size.height / h)
+        let rect = CGRect(x: (size.width - w * s) / 2, y: (size.height - h * s) / 2, width: w * s, height: h * s)
+        let img = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in UIImage(cgImage: cg).draw(in: rect) }
+        for q in [0.6, 0.45, 0.3] as [CGFloat] {
+            if let d = img.jpegData(compressionQuality: q) {
+                let b = d.base64EncodedString()
+                if b.count < 90_000 { return b }
+            }
+        }
+        return nil
+    }
+
+    /// One getDocument per receipt id, cached in memory for the session.
+    func load(_ rid: String) {
+        guard Cloud.enabled, cache[rid] == nil, !requested.contains(rid) else { return }
+        requested.insert(rid)
+        Firestore.firestore().collection("photos").document(rid).getDocument { [weak self] snap, err in
+            let x = snap?.data()
+            let jpg = x?["jpg"] as? String, demo = x?["demo"] as? Bool ?? false, credit = x?["credit"] as? String
+            if let err { log.error("[Dock] photo \(rid, privacy: .public) read failed: \(String(reflecting: err), privacy: .public)") }
+            Task { @MainActor in
+                guard let self else { return }
+                guard let jpg, let d = Data(base64Encoded: jpg), let img = UIImage(data: d) else { self.missing.insert(rid); return }
+                self.cache[rid] = Entry(image: img, demo: demo, credit: credit)
+            }
+        }
     }
 }
