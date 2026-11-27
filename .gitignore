@@ -11,3 +11,4 @@ ios/Dock.xcodeproj/xcuserdata/
 ios/build/
 GoogleService-Info.plist
 .DS_Store
+.venv*

@@ -126,7 +126,8 @@
     <div class="sheet-h"><b>Dock</b><button id="voiceClose" class="icon" aria-label="Close">✕</button></div>
     <p id="heard" class="heard"></p>
     <p id="answer" class="answer"></p>
-    <p class="muted small">Say “confirm”, “next”, “damaged”, “print label”, “repeat”, or ask “where are Ivan's parcels?”</p>
+    <form id="askForm" class="ask"><input id="askInput" autocomplete="off" placeholder="Type a question or command" aria-label="Ask Dock" /><button class="btn primary" aria-label="Send">Ask</button></form>
+    <p class="muted small">Say or type “confirm”, “next”, “damaged”, “print label”, “repeat” — or ask “anything going to Brazil?”</p>
   </div>
   <div id="toast" class="toast" hidden></div>
 

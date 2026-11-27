@@ -144,3 +144,6 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .spin { display:inline-block; width:14px; height:14px; border:2px solid currentColor; border-top-color:transparent; border-radius:50%; animation:sp 0.9s linear infinite; vertical-align:-2px; margin-right:6px; }
 @keyframes sp { to { transform:rotate(360deg); } }
 @media (min-width:700px) { .label-preview iframe { width:256px; height:384px; } }
+
+.ask { display:flex; gap:8px; margin-top:10px; } .ask input { flex:1; min-height:46px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--ink); padding:0 12px; font:inherit; }
+.ask .btn { min-height:46px; }

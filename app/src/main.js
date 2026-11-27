@@ -6,7 +6,7 @@ import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, i
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
-import { say, spell, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen } from './voice.js';
+import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -92,8 +92,11 @@ function applyLabel(res, barcode) {
   const offerCloud = S.why.length && res.source !== 'in_cloud' && cloudEnabled && settings.cloud_label_reread !== 'never';
   $('consent').hidden = !offerCloud; updatePrimary();
   if (offerCloud && settings.cloud_label_reread === 'always') return $('consentYes').click();
-  const spoken = `${shortName(custName()) || 'Unknown customer'}. Suite ${spell(l?.suite)}.` + (S.why.length ? ` Check: ${S.why.join(', ')}.` : '');
-  say(spoken);
+  // The suite, never the name, is spoken on the floor.
+  const status = { match: 'on_file', corrected: 'on_file', unknown: 'not_on_file', name_mismatch: 'name_mismatch' }[S.match.status];
+  const extra = S.why.some(w => /tracking|barcode/.test(w)) ? ['check_label'] : [];
+  if (!l || l._raw) announce(['unreadable'], 'Label unreadable. Try again.');
+  else announce(['suite', ...codeClips(l.suite), status, ...extra], `Suite ${l.suite}. ${S.why.length ? 'Check: ' + S.why.join(', ') : 'Customer on file'}.`);
   if (!offerCloud) setStep('inspect');
 }
 
@@ -126,13 +129,15 @@ async function doParcel(b64) {
     if (r) count(r.source, 0, false);
   }
   setBusy(false);
-  if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); say('Could not inspect. Try another photo.'); return; }
+  if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
   S.pkg = r.data; S.pkgSource = r.source; S.pkgMs = r.ms;
   renderParcel();
   computePutaway();
   setStep('putaway');
-  const marks = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: S.pkg }).filter(x => x.title !== 'CONTENTS').map(x => x.title.split(' ')[0].toLowerCase());
-  say(`${(S.pkg.condition || '').replace('_', ' ')}. ${marks.length ? marks.join(', ') + '. ' : ''}${ZONES[S.loc.zone].name}, ${spell(S.loc.code)}.`);
+  const MARK_CLIP = { HEAVY: 'heavy', LITHIUM: 'lithium', FRAGILE: 'fragile', THIS: 'this_side_up' };
+  const marks = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: S.pkg }).map(x => MARK_CLIP[x.title.split(' ')[0]]).filter(Boolean);
+  announce([S.pkg.condition, ...new Set(marks), 'z_' + S.loc.zone, ...codeClips(S.loc.code)],
+    `${(S.pkg.condition || '').replace('_', ' ')}. ${marks.join(', ')}. ${ZONES[S.loc.zone].name}, ${S.loc.code}.`);
   if (r.source !== 'queued') customs();
 }
 
@@ -219,7 +224,7 @@ async function confirmPutaway() {
   $('doneCard').hidden = false; $('doneText').textContent = `${rec.rid} → ${rec.location.code}`;
   $('doneSub').textContent = `${ZONES[rec.location.zone].name} · ${rec.suite || 'no suite'} · ${rec.condition.replace('_', ' ')}`;
   navigator.vibrate?.(60);
-  say(`Stored. ${spell(rec.location.code)}.`);
+  announce(['stored', ...codeClips(rec.location.code)], `Stored. ${rec.location.code}.`);
   clearTimeout(nextTimer); nextTimer = setTimeout(() => S.step === 'done' && nextParcel(), 3500);
 }
 let nextTimer;
@@ -231,10 +236,10 @@ function nextParcel() {
 function resetCards() { ['custCard', 'pkgCard', 'customsCard', 'putCard', 'doneCard'].forEach(id => $(id).hidden = true); $('consent').hidden = true; }
 
 function markDamaged() {
-  if (!S.pkg) return say('Inspect the parcel first.');
+  if (!S.pkg) return announce(['show_parcel'], 'Show me the parcel.');
   S.pkg = { ...S.pkg, condition: 'major_damage', photos_needed: true, damage_notes: S.pkg.damage_notes || 'Marked damaged by the worker' };
   renderParcel(); computePutaway(); if (S.step !== 'putaway') setStep('putaway');
-  say(`Marked damaged. Damage cage, ${spell(S.loc.code)}.`);
+  announce(['marked_damaged', 'z_' + S.loc.zone, ...codeClips(S.loc.code)], `Marked damaged. ${ZONES[S.loc.zone].name}, ${S.loc.code}.`);
 }
 
 async function printReceiving() { if (S.rec || todayList.length) printLabels([await receivingLabelHtml(S.rec || todayList[0])], 'Receiving label'); }
@@ -334,18 +339,23 @@ async function drainQueue() {
 
 // ---------- voice ----------
 async function talk() {
-  if (!canListen) return toast('Voice input is not supported in this browser');
   const mic = $('mic'); if (mic.classList.contains('live')) return;
-  mic.classList.add('live'); $('voicePanel').hidden = false; $('heard').textContent = ''; $('answer').textContent = 'Listening…';
+  $('voicePanel').hidden = false; $('heard').textContent = '';
+  if (!canListen) { $('answer').textContent = 'Type a question or command.'; $('askInput').focus(); return; }
+  mic.classList.add('live'); $('answer').textContent = 'Listening…';
   let heard = '';
   try { heard = await listen({ onPartial: t => $('heard').textContent = t }); }
-  catch (e) { $('answer').textContent = e.message === 'not-allowed' ? 'Microphone blocked: allow it in the browser.' : 'Did not catch that.'; }
+  catch (e) { $('answer').textContent = e.message === 'not-allowed' ? 'Microphone blocked: allow it, or type below.' : 'Did not catch that. Type below or try again.'; }
   mic.classList.remove('live');
   if (!heard) { if ($('answer').textContent === 'Listening…') $('answer').textContent = 'Did not catch that.'; return; }
-  $('heard').textContent = heard;
+  handleUtterance(heard);
+}
+
+async function handleUtterance(heard) {
+  $('voicePanel').hidden = false; $('heard').textContent = heard;
   const { cmd, text } = parseCommand(heard);
   const act = {
-    confirm: () => S.step === 'putaway' ? confirmPutaway() : say('Nothing to put away yet.'),
+    confirm: () => S.step === 'putaway' ? confirmPutaway() : announce(['nothing_to_put'], 'Nothing to put away yet.'),
     next: () => nextParcel(), repeat: () => repeat(), print: () => printReceiving(), print_contents: () => printContents(),
     damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
   }[cmd];
@@ -355,7 +365,7 @@ async function talk() {
     const r = await askDock(text, askContext());
     $('answer').textContent = r.text;
     $('answer').insertAdjacentHTML('beforeend', ` <span class="src ${r.source}">${r.source === 'on_device' ? 'ON DEVICE' : 'CLOUD'} · ${(r.ms / 1000).toFixed(1)} s</span>`);
-    count(r.source, 0, false); say(r.text, { force: true });
+    count(r.source, 0, false); speak(r.text, { force: true });
   } catch (e) { console.error(e); $('answer').textContent = 'Could not answer right now.'; }
 }
 function askContext() {
@@ -396,6 +406,8 @@ $('printReceiving').onclick = printReceiving;
 $('printContents').onclick = printContents;
 $('mic').onclick = talk;
 $('voiceClose').onclick = () => $('voicePanel').hidden = true;
+$('askForm').onsubmit = e => { e.preventDefault(); const q = $('askInput').value.trim(); if (q) { $('askInput').value = ''; handleUtterance(q); } };
+document.addEventListener('pointerdown', () => unlockAudio(), { once: true });
 $('voiceToggle').onclick = () => { setVoice(!voiceEnabled()); renderVoiceToggle(); toast(voiceEnabled() ? 'Spoken feedback on' : 'Spoken feedback off'); };
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
@@ -408,6 +420,7 @@ window.addEventListener('online', () => drainQueue());
 // ---------- boot ----------
 (async () => {
   renderVoiceToggle(); renderMeters(); setStep('scan');
+  loadBank().then(n => console.info('voice bank clips', n));
   await loadSettings(); buildModels();
   try { if (settings.warehouse_layout) layout = { ...DEFAULT_LAYOUT, ...JSON.parse(settings.warehouse_layout) }; } catch { /* keep defaults */ }
   if (cloudEnabled) {
@@ -427,7 +440,7 @@ window.addEventListener('online', () => drainQueue());
 })();
 
 // Dev-only test hook (stripped from production builds): lets the e2e test exercise Ask Dock without a microphone.
-if (import.meta.env.DEV) window.dockTest = { ask: q => askDock(q, askContext()), parse: parseCommand };
+if (import.meta.env.DEV) window.dockTest = { ask: q => askDock(q, askContext()), parse: parseCommand, utter: q => handleUtterance(q), announce, codeClips, loadBank };
 if (import.meta.env.DEV) window.dockTest.liveProbe = async model => {
   const { getLiveGenerativeModel, ResponseModality } = await import('firebase/ai');
   const { ai } = await import('./firebase.js');
