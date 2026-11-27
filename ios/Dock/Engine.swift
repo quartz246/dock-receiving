@@ -71,56 +71,101 @@ struct Inspection {
     var packSummary: String
 }
 
-/// One candidate from the Viabox HTS classifier (CBP rulings + US HTS schedule), hts.viaboxwarehouse.com.
-struct HtsCandidate: Decodable, Hashable, Sendable {
+/// One HTS line on the contents card: code, schedule text, US general duty, and the CBP rulings that support it.
+struct HtsCandidate: Hashable, Sendable {
     let hts_code: String
     let description: String
     let duty_rate: String?
     let confidence: String?
+    var rulings: [String] = []
     var digits: String { hts_code.filter(\.isNumber) }
 }
 
-/// Decodes only arrays of candidates; other JSON values in the response are ignored.
-struct AnyList: Decodable {
-    let items: [HtsCandidate]?
-    init(from d: Decoder) throws { items = try? d.singleValueContainer().decode([HtsCandidate].self) }
+/// The model's pick from the retrieved passages (cloud Gemini or Apple's on-device model, same schema).
+@Generable
+struct HtsPick {
+    @Guide(description: "Number of the passage picked, like 2 for [P2]")
+    var passage: Int
+    @Guide(description: "HTS code of the picked passage, exactly as written in that passage")
+    var htsCode: String
+    @Guide(description: "CBP ruling numbers from the passages that support the pick, like N123456; empty if none fits")
+    var rulings: [String]
+    @Guide(description: "One short sentence: why this line fits the goods")
+    var reason: String
+}
+
+/// What the RAG did, for the card, the Firebase feed and the logs.
+struct RagTrace: Sendable, Hashable {
+    let passages: Int
+    let retrieveMs: Int
+    var source: Source?           // nil: no model answered (or its code was not retrieved): retrieval top-1 is shown
+    var generateMs = 0
+    var pick = ""
+    var cited: [String] = []
+    var rejected = false
 }
 
 enum Hts {
-    static let base = "https://hts.viaboxwarehouse.com"
-    /// HTS-10 lines under Gemini's HS-6 first (exact schedule lines), then the rulings classifier's best
-    /// independent match as a second opinion. Nil on any failure: the app then falls back to Gemini's HS-6.
-    static func classify(_ description: String, hs6: String) async -> (lines: [HtsCandidate], agrees: Bool)? {
-        let g = String(hs6.filter(\.isNumber).prefix(6))
-        async let lines = g.count == 6 ? get("/api/lines", ["hs6": g, "q": description], key: "lines") : []
-        async let indep = get("/api/classify", ["q": description], key: "candidates")
-        guard let l = await lines, let i = await indep else { return nil }
-        let agrees = g.count == 6 && i.prefix(3).contains { $0.digits.hasPrefix(g) }
-        var out = Array(l.prefix(3))
-        if let top = i.first, !out.contains(where: { $0.digits == top.digits }) { out.append(top) }
-        return (out, agrees)
-    }
-
-    private static func get(_ path: String, _ q: [String: String], key: String) async -> [HtsCandidate]? {
-        if q["q"].map({ $0.isEmpty || $0.lowercased() == "unknown" }) == true && path == "/api/classify" { return [] }
-        guard var c = URLComponents(string: base + path) else { return nil }
-        c.queryItems = q.map { URLQueryItem(name: $0.key, value: $0.value) }
-        guard let url = c.url else { return nil }
-        var req = URLRequest(url: url, timeoutInterval: 8)
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let t0 = Date()
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard code == 200 else { log.error("[Dock] hts http \(code)"); return nil }
-            let all = try JSONDecoder().decode([String: AnyList].self, from: data)
-            let r = all[key]?.items ?? []
-            log.notice("[Dock] hts \(path, privacy: .public) ok in \(Engine.ms(since: t0)) ms top=\(r.first?.hts_code ?? "-", privacy: .public)")
-            return r
-        } catch {
-            log.error("[Dock] hts failed: \(String(reflecting: error), privacy: .public)")
-            return nil
+    /// HTS RAG, all on the phone or through Firebase AI Logic; no server of ours:
+    ///  1. retrieve (on device, HtsRag): HTS lines under Gemini's HS-6 + the CBP rulings classifier's candidates,
+    ///  2. generate: Gemini through Firebase AI Logic picks one passage and cites rulings from it; offline (or cloud
+    ///     failure) Apple's on-device model gets the same passages,
+    ///  3. the pick counts only if its code is one of the passages (else retrieval top-1 is shown).
+    /// `agrees`: the rulings classifier's top 3 contain Gemini's HS-6 (same rule as before).
+    static func classify(_ description: String, hs6: String) async -> (lines: [HtsCandidate], agrees: Bool, rag: RagTrace)? {
+        let headings = Rules.hs
+        let r: HtsRag.Retrieval? = await Task.detached(priority: .userInitiated) {
+            HtsRag.shared?.retrieve(description, hs6: hs6, headings: headings)
+        }.value
+        guard let r else { return nil }
+        let nP = r.passages.count, rMs = r.ms
+        log.notice("[Dock] rag retrieve n=\(nP) ms=\(rMs)")
+        var trace = RagTrace(passages: r.passages.count, retrieveMs: r.ms)
+        let lines = r.passages.map { p in
+            HtsCandidate(hts_code: p.htsno, description: p.description, duty_rate: p.duty.isEmpty ? nil : p.duty,
+                         confidence: p.from == "hs6" ? "hs6-match" : nil, rulings: p.rulings.map(\.number))
         }
+        guard !r.passages.isEmpty else { return (lines, r.agrees, trace) }
+        let prompt = "Goods: \(description)\n\nPassages:\n\(HtsRag.context(r.passages))"
+        let t0 = Date()
+        var pick: HtsPick?
+        if Cloud.enabled, CloudQuota.pausedUntil == nil {
+            do {
+                pick = try await Engine.withTimeout(8) {
+                    let session = LanguageModelSession(model: Cloud.gemini, instructions: HtsRag.instructions)
+                    return try await session.respond(to: prompt, generating: HtsPick.self, options: GenerationOptions(temperature: 0)).content
+                }
+                trace.source = .cloud
+            } catch {
+                if CloudQuota.isQuota(error) { CloudQuota.trip(error) }
+                log.error("[Dock] rag generate cloud failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+        if pick == nil, SystemLanguageModel.default.isAvailable {
+            do {
+                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: HtsRag.instructions)
+                pick = try await session.respond(to: prompt, generating: HtsPick.self).content
+                trace.source = .onDevice
+            } catch { log.error("[Dock] rag generate on-device failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        trace.generateMs = Engine.ms(since: t0)
+        var out = lines
+        let valid = pick.flatMap { k in HtsRag.validate(htsCode: k.htsCode, passage: k.passage, rulings: k.rulings, in: r.passages) }
+        if let valid, let k = out.firstIndex(where: { c in c.digits == valid.0.digits }) {
+            let p = valid.0, cited = valid.1
+            var c = out.remove(at: k)
+            if !cited.isEmpty { c.rulings = cited + c.rulings.filter { !cited.contains($0) } }
+            out.insert(c, at: 0)
+            trace.pick = p.htsno; trace.cited = cited
+        } else {
+            if pick != nil { trace.rejected = true }  // the model named a code that was not retrieved
+            trace.source = nil
+            trace.pick = out.first?.hts_code ?? ""
+        }
+        let src = trace.source == .cloud ? "cloud" : trace.source == .onDevice ? "device" : "none"
+        let citedList = trace.cited.joined(separator: ","), pickCode = trace.pick, genMs = trace.generateMs, rejected = trace.rejected
+        log.notice("[Dock] rag generate source=\(src, privacy: .public) ms=\(genMs) cited=\(citedList, privacy: .public) pick=\(pickCode, privacy: .public) rejected=\(rejected)")
+        return (Array(out.prefix(4)), r.agrees, trace)
     }
 }
 

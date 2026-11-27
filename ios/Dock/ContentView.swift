@@ -27,6 +27,7 @@ final class Dock {
     var htsPick: HtsCandidate?
     var htsTried = false
     var htsAgrees = false
+    var htsRag: RagTrace?         // what the HTS RAG did (retrieve on device, generate in the cloud or on device)
     var markedDamaged = false     // worker override ("damaged" by voice or button)
     var damageNote = ""
     var location: Warehouse.Decision?
@@ -188,6 +189,7 @@ final class Dock {
 
     func inspect(_ cg: CGImage, contents: Bool = false) {
         busy = contents ? "Checking the contents in the cloud…" : "Inspecting in the cloud…"; error = nil; inspectFailed = false
+        Task.detached(priority: .utility) { _ = HtsRag.shared }  // build the HTS RAG index while the cloud inspects
         work = Task {
             defer { busy = nil }
             do {
@@ -259,13 +261,33 @@ final class Dock {
         }
     }
 
-    /// HTS-10 from the Viabox classifier, cross-checked against Gemini's HS-6.
+    /// HTS-10 by RAG: passages retrieved on the phone (CBP rulings + US HTS schedule), Gemini through Firebase AI Logic
+    /// (or Apple's on-device model offline) picks one and cites rulings; cross-checked against Gemini's HS-6.
     func classify(_ i: Inspection) async {
         busy = "Looking up HTS code…"
         let q = i.customsDescription.isEmpty ? i.contents : i.customsDescription
         let r = await Hts.classify(q, hs6: i.hs6)
-        hts = r?.lines; htsAgrees = r?.agrees ?? false; htsTried = true
+        hts = r?.lines; htsAgrees = r?.agrees ?? false; htsTried = true; htsRag = r?.rag
         htsPick = r?.lines.first
+        if let t = r?.rag, t.passages > 0 {
+            FirebaseEvents.shared.add("RAG · retrieved \(t.passages) passages on device · \(t.retrieveMs) ms", icon: "doc.text.magnifyingglass")
+            if t.source == .cloud {
+                FirebaseEvents.shared.add("Gemini · Firebase AI Logic picked HTS \(t.pick)" + (t.cited.first.map { " citing \($0)" } ?? "") + " · \(String(format: "%.1f s", Double(t.generateMs) / 1000))", icon: "cloud.fill")
+            }
+        }
+    }
+
+    /// One line per RAG step, for the contents card.
+    var ragSteps: [String] {
+        guard let t = htsRag, t.passages > 0 else { return [] }
+        var out = ["Retrieved \(t.passages) passages on device in \(t.retrieveMs) ms"]
+        let cite = t.cited.isEmpty ? "" : " citing ruling " + t.cited.prefix(2).joined(separator: ", ")
+        switch t.source {
+        case .cloud?: out.append("Gemini · Firebase AI Logic picked HTS \(t.pick)\(cite)")
+        case .onDevice?: out.append("On-device model picked HTS \(t.pick)\(cite)")
+        case nil: out.append(t.rejected ? "Model's code was not in the passages: rulings classifier top pick \(t.pick)" : "No model: rulings classifier top pick \(t.pick)")
+        }
+        return out
     }
 
     /// Goods from the contents photo; damage grade, damage notes and size from the box photo (the box is what gets stored).
@@ -393,7 +415,7 @@ final class Dock {
             "condition": condition, "contents": p?.contents ?? "", "customs_description": p?.customsDescription ?? "",
             "quantity": p?.quantity ?? 0, "size_class": p?.sizeClass ?? "", "lithium": p?.lithium ?? "",
             "hs6": p?.hs6 ?? "", "handling": p?.handling ?? [],
-            "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "destination": country,
+            "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "hts_rulings": htsPick?.rulings ?? [], "destination": country,
             "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
             "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
         ]
@@ -435,7 +457,7 @@ final class Dock {
 
     func next() {
         step = .scan; labelPhoto = nil; packagePhoto = nil; label = nil; inspection = nil; inspectFailed = false
-        hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; why = []; match = .unknown; error = nil
+        hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; htsRag = nil; why = []; match = .unknown; error = nil
         markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
         boxPhoto = nil; boxCheck = nil; contentsMode = false; contentsCheck = false
     }
@@ -1814,9 +1836,12 @@ struct ReceiveView: View {
                       systemImage: dock.htsAgrees ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.caption.bold()).foregroundStyle(dock.htsAgrees ? .green : .orange)
             } else if dock.htsTried {
-                Label("HTS service unreachable: Gemini HS-6", systemImage: "exclamationmark.triangle.fill").font(.caption.bold()).foregroundStyle(.orange)
+                Label("No HTS line found: Gemini HS-6", systemImage: "exclamationmark.triangle.fill").font(.caption.bold()).foregroundStyle(.orange)
             } else if dock.busy != nil {
                 HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Looking up HTS…").font(.caption) }
+            }
+            ForEach(dock.ragSteps, id: \.self) { step in
+                Label(step, systemImage: step.hasPrefix("Retrieved") ? "doc.text.magnifyingglass" : "sparkles").font(.caption2).foregroundStyle(.secondary)
             }
         }
         .card()
@@ -2015,6 +2040,9 @@ struct ReceiveView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(h.hts_code).font(.callout.monospaced().bold())
                                 Text(h.description + (h.duty_rate.map { " · duty \($0)" } ?? "")).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                                if !h.rulings.isEmpty {
+                                    Text("CBP " + h.rulings.prefix(3).joined(separator: ", ")).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer(minLength: 0)
                         }.padding(.vertical, 6).contentShape(Rectangle())
@@ -2024,7 +2052,7 @@ struct ReceiveView: View {
                       systemImage: dock.htsAgrees ? "checkmark.circle" : "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
             } else if dock.htsTried {
-                Text("HTS service unreachable: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
+                Text("No HTS line found: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
             }
             let v = p.destinationVerdict
             Chip(text: v.uppercased() + " TO \(dock.countryName)", color: v == "allowed" ? .green : v == "restricted" ? .orange : .red)

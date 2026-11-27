@@ -1,3 +1,4 @@
+import { HtsRag, validatePick } from './htsRag.js';
 // Deterministic checks that decide when the cloud is needed. Pure functions, unit-tested.
 const norm = s => String(s ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 
@@ -76,22 +77,41 @@ export function shipLabels({ weight, fragile, pkg }) {
   return out;
 }
 
-// HTS-10 from the Viabox classifier: lines under Gemini's HS-6 first, then the CBP-rulings classifier as a second opinion.
-const HTS = import.meta.env?.VITE_HTS_BASE || 'https://hts.viaboxwarehouse.com';
-export async function htsClassify(description, hs6) {
-  const g = String(hs6 || '').replace(/\D/g, '').slice(0, 6);
-  const get = (path, q) => fetch(`${HTS}${path}?${new URLSearchParams(q)}`, { signal: AbortSignal.timeout(8000) }).then(r => r.ok ? r.json() : Promise.reject(r.status));
+// HTS-10 by RAG, no server: RETRIEVE on the device (htsRag.js, the Viabox HTS classifier ported: HTS lines under
+// Gemini's HS-6, then the CBP-rulings classifier's candidates, each with schedule text, duty and citing rulings),
+// then GENERATE: `pick(goods, passages)` (ai.js: Gemini through Firebase AI Logic, Gemini Nano as the hybrid fallback)
+// chooses one passage. A code that is not in the passages is rejected and the retrieval top-1 is shown instead.
+let ragLoad;
+export const loadHtsRag = (base = '') => ragLoad ??= Promise.all([
+  fetch(`${base}/data/hts_rag.json`).then(r => r.ok ? r.json() : Promise.reject(r.status)),
+  fetch(`${base}/data/hs6.json`).then(r => r.ok ? r.json() : {}),
+]).then(([pack, headings]) => ({ rag: new HtsRag(pack), headings })).catch(e => { ragLoad = null; throw e; });
+
+export async function htsClassify(description, hs6, pick) {
   try {
-    const unknown = !description || /^unknown$/i.test(description);
-    const [lines, indep] = await Promise.all([
-      g.length === 6 ? get('/api/lines', { hs6: g, q: description || '' }).then(d => d.lines) : [],
-      unknown ? [] : get('/api/classify', { q: description }).then(d => d.candidates),
-    ]);
-    const agrees = g.length === 6 && indep.slice(0, 3).some(c => c.hts_digits.startsWith(g));
-    const out = lines.slice(0, 3);
-    if (indep[0] && !out.some(c => c.hts_digits === indep[0].hts_digits)) out.push(indep[0]);
-    return { lines: out, agrees };
-  } catch (e) { console.warn('hts failed', e); return null; }
+    const { rag, headings } = await loadHtsRag();
+    const r = rag.retrieve(description, hs6, headings);
+    console.info(`[Dock] rag retrieve n=${r.passages.length} ms=${r.ms}`);
+    const lines = r.passages.map(p => ({ hts_code: p.hts_code, hts_digits: p.hts_digits, description: p.description, duty_rate: p.duty_rate,
+      confidence: p.from === 'hs6' ? 'hs6-match' : p.confidence, rulings: p.rulings.map(x => x.ruling_number) }));
+    const trace = { n: r.passages.length, retrieveMs: r.ms, source: null, generateMs: 0, pick: '', cited: [], rejected: false };
+    if (r.passages.length && pick) {
+      const t0 = performance.now();
+      const g = await pick(description, r.passages).catch(e => { console.warn('rag generate failed', e); return null; });
+      trace.generateMs = Math.round(performance.now() - t0);
+      const v = validatePick(g?.data, r.passages);
+      if (v) {
+        const k = lines.findIndex(c => c.hts_digits === v.passage.hts_digits);
+        const [c] = lines.splice(k, 1);
+        if (v.cited.length) c.rulings = [...v.cited, ...c.rulings.filter(x => !v.cited.includes(x))];
+        lines.unshift(c);
+        Object.assign(trace, { source: g.source, pick: c.hts_code, cited: v.cited });
+      } else trace.rejected = !!g;
+    }
+    if (!trace.pick) trace.pick = lines[0]?.hts_code || '';
+    console.info(`[Dock] rag generate source=${trace.source === 'in_cloud' ? 'cloud' : trace.source ? 'device' : 'none'} ms=${trace.generateMs} cited=${trace.cited.join(',')} pick=${trace.pick}`);
+    return { lines: lines.slice(0, 4), agrees: r.agrees, rag: trace };
+  } catch (e) { console.warn('hts rag failed', e); return null; }
 }
 
 /**

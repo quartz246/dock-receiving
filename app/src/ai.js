@@ -4,7 +4,8 @@
 // Escalation is rule-based (suite not on file, tracking fails check, barcode disagrees), never the
 // model's self-reported confidence, which Nano always puts at 0.7-0.95.
 import { getGenerativeModel, InferenceMode, Schema } from 'firebase/ai';
-import { ai, settings } from './firebase.js';
+import { ai, settings, cloudEnabled } from './firebase.js';
+import { ragContext, RAG_PROMPT } from './htsRag.js';
 
 const LABEL_PROMPT = `This is a photo of a shipping label on a parcel arriving at a package forwarding warehouse.
 Read the label exactly. recipient = the person name under SHIP TO. suite = the customer suite/locker code line (like VBX-12345).
@@ -182,4 +183,28 @@ export async function askDock(question, context) {
   const t0 = performance.now();
   const res = await askModel.generateContent(`${ASK_PROMPT}\n\nDATA:\n${JSON.stringify(context)}\n\nQUESTION: ${question}`);
   return { text: res.response.text().trim(), ms: Math.round(performance.now() - t0), source: res.response.inferenceSource || 'in_cloud' };
+}
+
+/**
+ * HTS RAG, generate step: the model sees the goods and ONLY the retrieved passages, and must pick one of their codes
+ * (schema enum) and cite rulings from them. Cloud Gemini through Firebase AI Logic first; Gemini Nano on the device
+ * gets the same passages when the cloud is unreachable (PREFER_IN_CLOUD), or always in the device-only demo.
+ */
+export async function htsPickRag(goods, passages) {
+  const codes = passages.map(p => p.hts_code);
+  const json = { type: 'object', properties: {
+    passage: { type: 'integer' }, hts_code: { type: 'string', enum: codes },
+    rulings: { type: 'array', items: { type: 'string' } }, reason: { type: 'string' } }, required: ['passage', 'hts_code', 'rulings', 'reason'] };
+  const model = getGenerativeModel(ai, {
+    mode: cloudEnabled && !quotaPaused() ? InferenceMode.PREFER_IN_CLOUD : InferenceMode.ONLY_ON_DEVICE,
+    onDeviceParams: { createOptions: { expectedInputs: [{ type: 'text' }], expectedOutputs: [{ type: 'text', languages: ['en'] }], temperature: 0.1, topK: 1 },
+      promptOptions: { responseConstraint: json } },
+    inCloudParams: { model: settings.cloud_model, generationConfig: { temperature: 0, responseMimeType: 'application/json', responseSchema: Schema.object({
+      properties: { passage: Schema.integer(), hts_code: Schema.enumString({ enum: codes }), rulings: Schema.array({ items: Schema.string() }), reason: Schema.string() } }) } },
+  });
+  const t0 = performance.now();
+  const res = await model.generateContent(`${RAG_PROMPT}\n\nGoods: ${goods}\n\nPassages:\n${ragContext(passages)}`)
+    .catch(e => { if (isQuotaError(e)) tripQuota(e); throw e; });
+  let data; try { data = JSON.parse(res.response.text()); } catch { data = null; }
+  return { data, ms: Math.round(performance.now() - t0), source: res.response.inferenceSource || 'in_cloud' };
 }

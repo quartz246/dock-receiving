@@ -2,8 +2,8 @@
 import { readBarcodes } from 'zxing-wasm/full';
 import { collection, doc, setDoc, getDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
 import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
-import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock, quotaPaused, cloudQuota } from './ai.js';
-import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, pounds, packingPlan } from './rules.js';
+import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock, htsPickRag, quotaPaused, cloudQuota } from './ai.js';
+import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, loadHtsRag, pounds, packingPlan } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
 import { readyShipments, pickStops, pickOrder } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
@@ -171,7 +171,7 @@ async function customs() {
   $('customsFields').innerHTML = [['Goods', p.customs_description], ['Qty', p.quantity], ['Lithium', (p.lithium || 'none').replace('_', ' ')]].map(([k, val]) => `<dt>${k}</dt><dd>${esc(val ?? '—')}</dd>`).join('');
   $('destNote').textContent = p.destination_note || '';
   $('htsList').innerHTML = '<span class="muted"><span class="spin"></span>Looking up HTS code…</span>'; $('htsNote').textContent = '';
-  S.hts = await htsClassify(p.customs_description || p.contents, p.hs6);
+  S.hts = await htsClassify(p.customs_description || p.contents, p.hs6, htsPickRag);
   S.htsPick = S.hts?.lines?.[0] || null;
   renderHts(); renderContents(); refreshPreview();
 }
@@ -179,12 +179,18 @@ function renderHts() {
   const h = S.hts;
   if (!h || !h.lines.length) {
     $('htsList').innerHTML = ''; $('htsNote').className = 'note warn';
-    $('htsNote').textContent = h ? 'No HTS lines found: classify by hand.' : `HTS service unreachable: using Gemini HS-6 ${S.pkg?.hs6 || '—'}`; return;
+    $('htsNote').textContent = h ? 'No HTS lines found: classify by hand.' : `HTS data not loaded: using Gemini HS-6 ${S.pkg?.hs6 || '—'}`; $('ragSteps').innerHTML = ''; return;
   }
-  $('htsList').innerHTML = h.lines.map((c, i) => `<button data-i="${i}" class="${c === S.htsPick ? 'on' : ''}"><span class="radio"></span><span><b>${esc(c.hts_code)}</b><small>${esc(c.description)}</small></span><i>${esc(c.duty_rate || '')}</i></button>`).join('');
+  $('htsList').innerHTML = h.lines.map((c, i) => `<button data-i="${i}" class="${c === S.htsPick ? 'on' : ''}"><span class="radio"></span><span><b>${esc(c.hts_code)}</b><small>${esc(c.description)}</small>${c.rulings?.length ? `<small class="mono">CBP ${esc(c.rulings.slice(0, 3).join(', '))}</small>` : ''}</span><i>${esc(c.duty_rate || '')}</i></button>`).join('');
   $('htsList').querySelectorAll('button').forEach(b => b.onclick = () => { S.htsPick = h.lines[+b.dataset.i]; renderHts(); refreshPreview(); });
   $('htsNote').className = 'note ' + (h.agrees ? 'ok' : 'warn');
   $('htsNote').textContent = h.agrees ? '✓ CBP rulings classifier agrees with Gemini' : '⚠ Rulings classifier disagrees with Gemini: confirm the code';
+  const t = h.rag, cite = t?.cited?.length ? ` citing ruling ${t.cited.slice(0, 2).join(', ')}` : '';
+  $('ragSteps').innerHTML = !t?.n ? '' : [`Retrieved ${t.n} passages on device in ${t.retrieveMs} ms`,
+    t.source === 'in_cloud' ? `Gemini · Firebase AI Logic picked HTS ${t.pick}${cite} · ${(t.generateMs / 1000).toFixed(1)} s`
+      : t.source ? `Gemini Nano on device picked HTS ${t.pick}${cite} · ${(t.generateMs / 1000).toFixed(1)} s`
+      : t.rejected ? `Model's code was not in the passages: rulings classifier top pick ${t.pick}` : `No model: rulings classifier top pick ${t.pick}`]
+    .map(x => `<div>${esc(x)}</div>`).join('');
 }
 
 // ---------- 3 · put away (rules + live inventory) ----------
@@ -208,7 +214,7 @@ function buildReceipt(rid = receiptId()) {
     carrier: l.carrier || '', tracking: l.tracking || '', weight: l.weight || '', weight_lb: pounds(l.weight), sender: l.sender || '',
     label_source: S.labelSource, package_source: S.pkgSource, condition: p.condition || '', damage_notes: p.damage_notes || '', contents: p.contents || '',
     customs_description: p.customs_description || '', quantity: p.quantity ?? 1, size_class: p.size_class || '', lithium: p.lithium || 'none', hs6: p.hs6 || '',
-    hts10: S.htsPick?.hts_code || '', hts_agrees_hs6: !!S.hts?.agrees, destination_verdict: p.destination_verdict || '', handling: p.handling || [],
+    hts10: S.htsPick?.hts_code || '', hts_agrees_hs6: !!S.hts?.agrees, hts_rulings: S.htsPick?.rulings || [], destination_verdict: p.destination_verdict || '', handling: p.handling || [],
     labels: shipLabels({ weight: l.weight, fragile: l.fragile, pkg: p }).map(x => x.title), pack_summary: S.pack?.summary || '', box_type: S.pack?.box || '', battery_handling: S.pack?.battery || '', location: { zone: S.loc.zone, code: S.loc.code }, status, platform: 'web',
     customer_name: custName(), // printed on the label only; stripped before saving
   };
@@ -475,7 +481,7 @@ window.addEventListener('online', () => drainQueue());
   loadBank().then(n => console.info('voice bank clips', n));
   // Local-only demo photo (git-ignored, never uploaded): used first when present.
   fetch('/data/pkg5.jpg', { method: 'HEAD' }).then(r => { if (r.ok && (r.headers.get('content-type') || '').startsWith('image')) SAMPLES.inspect.unshift('pkg5'); }).catch(() => {});
-  await loadSettings(); buildModels();
+  await loadSettings(); buildModels(); loadHtsRag().catch(e => console.warn("hts rag pack", e));
   try { if (settings.warehouse_layout) layout = { ...DEFAULT_LAYOUT, ...JSON.parse(settings.warehouse_layout) }; } catch { /* keep defaults */ }
   if (cloudEnabled) {
     await signIn().catch(e => console.error('auth', e));
