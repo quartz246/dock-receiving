@@ -4,7 +4,7 @@ import puppeteer from 'puppeteer-core';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 const V = '/home/user/devpost/hybridai/video/', FF = process.env.FFMPEG, TMP = V + 'build/'; fs.mkdirSync(TMP, { recursive: true });
-const PLAN = [['s1', ['n01']], ['s2', ['n02']], ['s3', ['n03', 'n04']], ['s4', ['n05', 'n06']], ['s5', ['n07', 'n08']], ['s6', ['n09']], ['s7', ['n10', '@announce']], ['s8', ['n11']], ['s9', ['n12']]];
+const PLAN = [['s1', ['n01']], ['s2', ['n02']], ['s3', ['n03', 'n04']], ['s4', ['n05', 'n06']], ['s5', ['n07', 'n08']], ['s6', ['n09']], ['s10', ['n13', '@ship', 'n14']], ['s7', ['n10', '@announce']], ['s8', ['n11']], ['s9', ['n12']]];
 const RATE = 24000, LEAD = 0.5, GAP = 0.35, TAIL = 0.8;
 const readPcm = f => { const b = fs.readFileSync(f); return b.subarray(44); };
 const silence = s => Buffer.alloc(Math.round(s * RATE) * 2);
@@ -12,13 +12,18 @@ const wav = pcm => { const h = Buffer.alloc(44); h.write('RIFF', 0); h.writeUInt
 // The app's own announcement, chained from the phrase bank exactly as the app does.
 const bank = id => readPcm(`/home/user/devpost/hybridai/app/public/voice/${id}.wav`);
 const announce = Buffer.concat(['major_damage', 'heavy', 'z_cage', 'c_D', 'c_C', '_p', 'c_0', 'c_2'].flatMap(id => id === '_p' ? [silence(0.12)] : [bank(id), silence(0.06)]));
+// The app's real spoken pick list for the recorded shipment (video/clips/ship.json from the recorder).
+const shipRec = JSON.parse(fs.readFileSync(V + 'clips/ship.json', 'utf8'));
+const code = c => c.toUpperCase().split('').flatMap(ch => /[A-Z0-9]/.test(ch) ? ['c_' + ch] : ch === '-' ? ['_p'] : []);
+const shipIds = ['next_shipment', 'suite', ...code(shipRec.suite), 'pick', ...shipRec.stops.flatMap((st, i) => [...(i ? ['then'] : []), ...(st.startsWith('FL') ? ['z_floor'] : []), ...code(st)])];
+const shipAudio = Buffer.concat(shipIds.flatMap(id => id === '_p' ? [silence(0.12)] : [bank(id), silence(0.06)]));
 const browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', args: ['--headless=new', '--no-sandbox', '--allow-file-access-from-files', '--autoplay-policy=no-user-gesture-required', '--hide-scrollbars'] });
 const parts = [];
 const ONLY = process.env.SCENES ? process.env.SCENES.split(',') : null;
 for (const [scene, lines] of PLAN) {
   if (ONLY && !ONLY.includes(scene)) { parts.push(`file '${TMP}${scene}.mp4'`); continue; }
   const pcm = [silence(LEAD)];
-  lines.forEach((l, i) => { pcm.push(l === '@announce' ? announce : readPcm(`${V}voice/${l}.wav`)); if (i < lines.length - 1) pcm.push(silence(l === 'n10' ? 0.5 : GAP)); });
+  lines.forEach((l, i) => { pcm.push(l === '@announce' ? announce : l === '@ship' ? shipAudio : readPcm(`${V}voice/${l}.wav`)); if (i < lines.length - 1) pcm.push(silence(l === 'n10' || l === 'n13' || l === '@ship' ? 0.6 : GAP)); });
   pcm.push(silence(TAIL));
   const audio = Buffer.concat(pcm), dur = audio.length / 2 / RATE;
   fs.writeFileSync(`${TMP}${scene}.wav`, wav(audio));

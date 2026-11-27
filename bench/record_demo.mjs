@@ -60,7 +60,6 @@ await clip('c5_ship', async () => {
   await page.evaluate(() => { document.getElementById('voicePanel').hidden = false; });
   await page.type('#askInput', 'Show me the damage cage', { delay: 55 }); await page.keyboard.press('Enter'); await wait(3200);
   await page.evaluate(() => { document.getElementById('voicePanel').hidden = true; scrollTo(0, 0); }); await wait(2500);
-  await page.click('.tabs button[data-tab="ship"]'); await wait(1500);
-  await page.click('#primary'); await wait(3000);
+  await page.click('.tabs button[data-tab="ship"]'); await wait(3000);
 });
 await browser.close();
