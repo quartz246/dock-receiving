@@ -53,7 +53,7 @@ final class Dock {
     var country: String { customer?.country ?? "unknown" }
     var countryName: String {
         guard let c = customer?.country else { return "UNKNOWN" }
-        return (Locale.current.localizedString(forRegionCode: c) ?? c).uppercased()
+        return Self.countryFull(c).uppercased()
     }
     /// "Marco O." — first name + last initial, never the full name or street.
     var shortName: String {
@@ -174,13 +174,13 @@ final class Dock {
         work = Task {
             defer { busy = nil }
             do {
-                let r = try await Engine.inspect(cg, country: country)
+                let r = try await Engine.inspect(cg, country: countryFull)
                 inspection = r; bump(.cloud, label: false); announceInspection(); await classify(r.inspection)
             } catch {
                 let cloudErr = error.localizedDescription
                 queued.append(cg)
                 busy = "Cloud unavailable · checking on this phone…"
-                if let r = try? await Engine.inspectOnDevice(cg, country: country) {
+                if let r = try? await Engine.inspectOnDevice(cg, country: countryFull) {
                     inspection = r; bump(.onDevice, label: false)
                     self.error = "Preliminary on-device check. Cloud check queued: \(cloudErr)"
                     announceInspection(offline: true)
@@ -594,9 +594,24 @@ final class Dock {
     /// HTS-10 when picked, else HS-6.
     var hsCode: String? { htsPick?.hts_code ?? hs6Dotted }
     /// "8517.62.00.90" -> "8 5 1 7 point 6 2 point 0 0 point 9 0" (read digit by digit).
+    /// Only the 6-digit HS, as chapter + heading, subheading: 6911.10 -> "H S sixty-nine eleven, ten"; 6912.00 -> "H S sixty-nine twelve, zero zero".
     static func spokenHS(_ code: String) -> String {
-        "H S " + code.split(separator: ".").map { $0.map(String.init).joined(separator: " ") }.joined(separator: " point ")
+        let d = Array(code.filter(\.isNumber).prefix(6))
+        guard d.count == 6 else { return "H S " + code }
+        let f = NumberFormatter(); f.numberStyle = .spellOut; f.locale = Locale(identifier: "en_US")
+        func pair(_ a: Character, _ b: Character) -> String {
+            if a == "0" { return [a, b].map { f.string(from: NSNumber(value: Int(String($0)) ?? 0)) ?? String($0) }.joined(separator: " ") }
+            return f.string(from: NSNumber(value: Int(String([a, b])) ?? 0)) ?? String([a, b])
+        }
+        return "H S \(pair(d[0], d[1])) \(pair(d[2], d[3])), \(pair(d[4], d[5]))"
     }
+
+    /// Full English country name for speech and cards ("IN" -> "India", "GB" -> "United Kingdom").
+    static func countryFull(_ iso: String?) -> String {
+        guard let iso, !iso.isEmpty else { return "unknown" }
+        return Locale(identifier: "en_US").localizedString(forRegionCode: iso) ?? iso
+    }
+    var countryFull: String { Self.countryFull(customer?.country) }
 
     // MARK: Samples (Sample button, voice, Live tools)
 
@@ -606,17 +621,17 @@ final class Dock {
     @ObservationIgnored private var samplePackage = 0
 
     /// Same as tapping Sample: the bundled label photo in Scan, the bundled parcel photo in Inspect.
-    /// DOCK_DEMO_PACKAGE=pkg1|pkg2|pkg3: the first package photo (the reshoot uses pkg3, a Flipper Zero with a lithium battery).
+    /// DOCK_DEMO_PACKAGE=pkg4|pkg1|pkg2: the first package photo. Without the flag the cycle starts at pkg4 (ceramic dinnerware).
     static var demoPackage: String?
 
     func useSample() {
         let label = step == .scan
-        let packages = ["pkg1", "pkg2", "pkg3"]
+        let packages = ["pkg4", "pkg1", "pkg2"]
         var n = label ? ["L03", "L05"][sampleLabel % 2] : packages[samplePackage % packages.count]
         if !label, samplePackage == 0, let d = Self.demoPackage, packages.contains(d) { n = d }
         if label { sampleLabel += 1 } else { samplePackage += 1 }
         let img: UIImage?
-        if n == "pkg3" { img = UIImage(data: DemoPhotos.pkg3) }
+        if n == "pkg4" { img = UIImage(data: DemoPhotos.pkg4) }
         else { img = Bundle.main.url(forResource: n, withExtension: "jpg").flatMap { UIImage(contentsOfFile: $0.path) } }
         guard let img else { return }
         log.notice("[Dock] sample \(n, privacy: .public)")
@@ -640,7 +655,7 @@ final class Dock {
         }
         let status: String
         switch match { case .match: status = "customer on file"; case .corrected: status = "suite corrected, customer on file"; case .nameMismatch: status = "name does not match suite"; case .unknown: status = "suite not on file" }
-        var r: [String: Any] = ["ok": true, "suite": l.suite, "destination": countryName, "status": status, "checks": why,
+        var r: [String: Any] = ["ok": true, "suite": l.suite, "destination": countryFull, "status": status, "checks": why,
                                 "read_on": label?.source == .onDevice ? "this phone (on-device model)" : "cloud", "seconds": Double(label?.ms ?? 0) / 1000,
                                 "next": step == .inspect ? "inspect the parcel" : "the label needs checking"]
         if step == .scan { r["note"] = "Escalations need a decision on screen before inspection." }
@@ -660,12 +675,12 @@ final class Dock {
             return ToolResult(response: ["ok": false, "error": error ?? "Inspection failed."], chip: "Inspect: failed", ok: false)
         }
         var r: [String: Any] = ["ok": true, "condition": condition, "goods": i.customsDescription.isEmpty ? i.contents : i.customsDescription,
-                                "size": i.sizeClass, "lithium": i.lithium, "destination": countryName, "destination_verdict": i.destinationVerdict,
+                                "size": i.sizeClass, "lithium": i.lithium, "destination": countryFull, "destination_verdict": i.destinationVerdict,
                                 "labels_to_apply": shipLabels.map(\.title), "checked_in": inspection?.source == .cloud ? "cloud" : "this phone",
                                 "seconds": Double(inspection?.ms ?? 0) / 1000]
-        if let h = htsPick { r["hts10"] = h.hts_code }
         r["contents"] = contentsLine
-        if let hs = hsCode { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
+        // Speech gets the HS-6 only; the HTS-10 stays on the card.
+        if let hs = hs6Dotted { r["hs"] = hs; r["hs_spoken"] = Self.spokenHS(hs) }
         if let p = packPlan { r["pack"] = p.summary }
         if let loc = location { r["location"] = loc.code; r["zone"] = loc.zone.name; r["why"] = loc.why; r["goes_to"] = "\(loc.zone.name), \(loc.code)" }
         return ToolResult(response: r, chip: "Inspected: \(conditionText(condition))" + (hsCode.map { " · HS \($0)" } ?? "") + (location.map { " → \($0.code)" } ?? ""))
@@ -742,7 +757,7 @@ final class Dock {
             guard let l = label?.read else {
                 r["parcel"] = "none"; return ToolResult(response: r, chip: "Current parcel: none")
             }
-            r["suite"] = l.suite; r["destination"] = countryName; r["condition"] = condition
+            r["suite"] = l.suite; r["destination"] = countryFull; r["condition"] = condition
             r["carrier"] = l.carrier; r["weight"] = l.weight; r["checks"] = why
             if let i = inspection?.inspection {
                 r["goods"] = i.customsDescription.isEmpty ? i.contents : i.customsDescription
@@ -767,7 +782,7 @@ final class Dock {
             let list: [[String: Any]] = hits.prefix(10).map { id, s in
                 var d: [String: Any] = ["receipt": id, "suite": s.suite, "location": s.code, "zone": Zone(rawValue: s.zone)?.name ?? s.zone, "condition": s.condition]
                 if let g = s.goods { d["goods"] = g }
-                if let c = Rules.customers.first(where: { $0.suite == s.suite })?.country { d["destination"] = c }
+                if let c = Rules.customers.first(where: { $0.suite == s.suite })?.country { d["destination"] = Self.countryFull(c) }
                 return d
             }
             return ToolResult(response: ["ok": true, "total": hits.count, "parcels": list],
@@ -779,7 +794,7 @@ final class Dock {
             showNextShipment()
             let stops = x.stops
             return ToolResult(response: [
-                "ok": true, "suite": x.suite, "country": x.country, "parcels": x.parcels.count,
+                "ok": true, "suite": x.suite, "country": Self.countryFull(x.country), "parcels": x.parcels.count,
                 "lb": Int(x.lb.rounded()), "held_in_cage_or_hold": x.held,
                 "stops": stops.map { st -> [String: Any] in
                     ["code": st.code, "zone": Zone(rawValue: st.zone)?.name ?? st.zone, "goods": st.parcels.map { $0.stock.goods ?? $0.rid }]
@@ -924,7 +939,7 @@ final class Dock {
         // The on-device model has a small context window: list at most 150 parcels and say so.
         let listed = stock.prefix(150).map { ["suite": $0.suite, "zone": $0.zone, "code": $0.code, "condition": $0.condition] }
         var cur: [String: Any] = ["step": step.title]
-        if let l = label?.read { cur["suite"] = l.suite; cur["carrier"] = l.carrier; cur["weight"] = l.weight; cur["destination"] = country }
+        if let l = label?.read { cur["suite"] = l.suite; cur["carrier"] = l.carrier; cur["weight"] = l.weight; cur["destination"] = countryFull }
         if !why.isEmpty { cur["escalations"] = why }
         if let i = inspection?.inspection {
             cur["condition"] = condition; cur["contents"] = i.contents; cur["size_class"] = i.sizeClass; cur["lithium"] = i.lithium
@@ -937,7 +952,7 @@ final class Dock {
             "in_stock": Array(listed), "received_today": received.today.count, "current_parcel": cur,
             "app_can_show_on_map": "Say 'show me' plus a suite, name, location code, zone or goods (or 'where do I pick') and Dock highlights it on the map.",
             "ready_to_ship_in_pick_order": shipments.prefix(10).map { x -> [String: Any] in
-                var d: [String: Any] = ["suite": x.suite, "to": x.country, "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
+                var d: [String: Any] = ["suite": x.suite, "to": Self.countryFull(x.country), "parcels": x.parcels.count, "pick": x.stops.map(\.code)]
                 if deviceReady { d["name"] = Self.short(x.name) }   // on-device only; never spoken (see askInstructions)
                 return d
             },
@@ -1599,6 +1614,12 @@ struct ReceiveView: View {
 
     func customerSummary(_ l: LabelResult) -> some View {
         HStack(spacing: 12) {
+            if let p = dock.labelPhoto {
+                Image(uiImage: p).resizable().scaledToFill().frame(width: 84, height: 63)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.12)))
+                    .accessibilityLabel("Scanned label")
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(dock.shortName.isEmpty ? "Unknown customer" : dock.shortName).font(.headline)
                 Text(l.read.suite).font(.subheadline.monospaced()).foregroundStyle(.green)
@@ -2094,7 +2115,7 @@ struct ShipView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(x.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
-                Text("→ \((Locale.current.localizedString(forRegionCode: x.country) ?? x.country).uppercased())").font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                Text("→ \(Dock.countryFull(x.country).uppercased())").font(.headline).lineLimit(1).minimumScaleFactor(0.7)
                 Spacer()
                 Text("\(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")").font(.headline.monospacedDigit())
             }
@@ -2153,7 +2174,7 @@ struct ShipView: View {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack { Text(x.suite).font(.body.monospaced().bold()); Text(x.name).font(.subheadline).foregroundStyle(.secondary) }
-                        Text("→ \(x.country) · " + x.stops.map(\.code).joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        Text("→ \(Dock.countryFull(x.country)) · " + x.stops.map(\.code).joined(separator: " · ")).font(.caption.monospaced()).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Text("\(x.parcels.count)").font(.callout.monospacedDigit().bold()).padding(.horizontal, 10).padding(.vertical, 5)
