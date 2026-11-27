@@ -108,8 +108,8 @@
         <div id="shipBody">
           <div class="cust"><div><div id="shipName" class="name"></div><div id="shipSuite" class="code"></div></div><div id="shipDest" class="dest"></div></div>
           <div id="shipMeta" class="muted"></div>
-          <ol id="pickList" class="picks"></ol>
           <div class="map-wrap"><svg id="shipMap" class="map" role="img" aria-label="Pick path"></svg></div>
+          <ol id="pickList" class="picks"></ol>
           <div id="shipHeld" class="alert" hidden></div>
         </div>
       </article>
@@ -149,6 +149,14 @@
     <p id="answer" class="answer"></p>
     <form id="askForm" class="ask"><input id="askInput" autocomplete="off" placeholder="Type a question or command" aria-label="Ask Dock" /><button class="btn primary" aria-label="Send">Ask</button></form>
     <p class="muted small">Say or type “confirm”, “next”, “damaged”, “next shipment”, “picked” — or ask “anything going to Brazil?”</p>
+  </div>
+  <div id="detail" class="modal" hidden role="dialog" aria-modal="true" aria-label="Parcel details">
+    <div class="modal-card">
+      <div class="sheet-h"><b id="dTitle">Parcel</b><button id="dClose" class="icon" aria-label="Close">✕</button></div>
+      <img id="dPhoto" alt="Parcel photo" hidden />
+      <div id="dLoc" class="loc"></div>
+      <dl id="dFields" class="kv"></dl>
+    </div>
   </div>
   <div id="toast" class="toast" hidden></div>
 

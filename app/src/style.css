@@ -161,3 +161,14 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .picks .thumbs img { width:96px; height:72px; object-fit:cover; border-radius:8px; border:1px solid var(--line); cursor:zoom-in; transition:width .2s, height .2s; }
 .picks .thumbs img.zoom { width:100%; height:auto; max-height:260px; cursor:zoom-out; }
 .picks .thumbs img.demo { border:1px dashed var(--dim); }
+
+/* compact voice panel: latest exchange only, never covers the app */
+.sheet { padding:10px 12px; max-height:38vh; overflow:auto; }
+.sheet .heard { margin-top:4px; font-size:14px; } .sheet .answer { font-size:16px; margin-top:4px; }
+.sheet > p.muted.small { display:none; }
+/* parcel detail */
+.modal { position:fixed; inset:0; z-index:20; background:#000a; display:grid; place-items:end center; padding:12px; animation:in .15s ease; }
+.modal-card { width:100%; max-width:560px; max-height:88vh; overflow:auto; background:var(--panel); border:1px solid var(--line); border-radius:var(--r); padding:14px; }
+.modal-card img { width:100%; max-height:240px; object-fit:cover; border-radius:12px; margin-top:10px; }
+.modal-card .loc { margin-top:10px; } .modal-card .loc b { font-size:44px; }
+.list li { cursor:pointer; }

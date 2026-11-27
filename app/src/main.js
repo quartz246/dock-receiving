@@ -292,6 +292,7 @@ function renderWarehouse() {
   $('legend').innerHTML = Object.entries(ZONES).map(([z, v]) => `<span><i style="background:${v.color}"></i>${v.name} · ${byZone[z].length}</span>`).join('');
   drawMap($('bigMap'), null, { targets: mapFocus?.codes, onCell: key => {
     const here = inStock.filter(r => r.location?.code === key || r.location?.code?.startsWith(key + '-'));
+    if (here.length === 1) return openDetail(here[0].rid);
     $('cellInfo').hidden = false;
     $('cellInfo').innerHTML = `<header><h2>${esc(key)}</h2><span class="muted small">${here.length} parcel${here.length === 1 ? '' : 's'}</span></header>` + (here.length ? `<ul class="list">${here.map(row).join('')}</ul>` : '<p class="muted">Empty</p>');
   } });
@@ -300,7 +301,7 @@ function renderWarehouse() {
   renderShip();
   if (S.step === 'putaway' && S.loc) drawMap($('miniMap'), S.loc.code);
 }
-const row = r => `<li><div class="l1"><code>${esc(r.suite || '—')}</code>${esc(r.customs_description || r.contents || '')}</div>
+const row = r => `<li data-rid="${esc(r.rid)}"><div class="l1"><code>${esc(r.suite || '—')}</code>${esc(r.customs_description || r.contents || '')}</div>
   <span class="loccode" style="background:${ZONES[r.location?.zone]?.color || '#888'}">${esc(r.location?.code || '')}</span>
   <div class="l2">${esc(r.rid)} · ${esc((r.condition || '').replace('_', ' '))} · ${esc(r.destination || '')}${r.at ? ' · ' + new Date(r.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}</div></li>`;
 
@@ -591,3 +592,32 @@ function loadThumbs(root) {
     el.onclick = e => { e.stopPropagation(); el.classList.toggle('zoom'); };
   });
 }
+
+// ---------- parcel detail (tap any received parcel) ----------
+async function openDetail(rid) {
+  let r = [...inStock, ...todayList].find(x => x.rid === rid);
+  if (cloudEnabled) { const d = await getDoc(doc(db, 'receipts', rid)).catch(() => null); if (d?.exists()) r = { ...r, ...d.data() }; }
+  if (!r) return;
+  const z = ZONES[r.location?.zone] || { name: '', color: '#888' };
+  $('dTitle').textContent = `${r.rid} · ${r.suite || 'no suite'}`;
+  $('dLoc').style.background = z.color; $('dLoc').innerHTML = `<small>${esc(z.name)}</small><b>${esc(r.location?.code || '')}</b>`;
+  const at = r.at ? new Date(r.at) : null, ago = at ? Math.round((Date.now() - at) / 6e4) : null;
+  const rel = ago == null ? '' : ago < 60 ? `${ago} min ago` : ago < 1440 ? `${Math.round(ago / 60)} h ago` : `${Math.round(ago / 1440)} d ago`;
+  // No customer name here: the suite identifies the customer.
+  $('dFields').innerHTML = [
+    ['Received', at ? `${at.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${rel}` : ''],
+    ['Status', r.status], ['Weight', r.weight || (r.weight_lb ? r.weight_lb + ' lb' : '')], ['Carrier', r.carrier], ['Tracking', r.tracking],
+    ['Condition', (r.condition || '').replace('_', ' ') + (r.damage_notes && !/^(none|n\/a|no damage\.?)$/i.test(r.damage_notes.trim()) ? ` — ${r.damage_notes}` : '')], ['Goods', r.customs_description || r.contents],
+    ['Size', r.size_class], ['Lithium', r.lithium && r.lithium !== 'none' ? r.lithium.replace('_', ' ') : ''], ['HS-6', r.hs6], ['HTS-10', r.hts10],
+    ['Destination', [r.destination, r.destination_verdict].filter(Boolean).join(' · ')], ['Labels', (r.labels || []).join(', ')],
+    ['Read by', [r.label_source, r.package_source].filter(Boolean).map(x => x.replace('_', ' ')).join(' / ')],
+  ].filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
+  $('dPhoto').hidden = true;
+  thumb(rid).then(p => { if (p) { $('dPhoto').src = 'data:image/jpeg;base64,' + p.jpg; $('dPhoto').hidden = false; $('dPhoto').title = p.demo ? p.credit : 'Photo taken at receiving'; } });
+  $('detail').hidden = false;
+}
+document.addEventListener('click', e => {
+  const li = e.target.closest('li[data-rid]'); if (li && !e.target.closest('img')) return openDetail(li.dataset.rid);
+});
+$('dClose').onclick = () => $('detail').hidden = true;
+$('detail').onclick = e => { if (e.target.id === 'detail') $('detail').hidden = true; };

@@ -1,0 +1,13 @@
+import puppeteer from 'puppeteer-core';
+const browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', args: ['--headless=new', '--no-sandbox', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
+const page = await browser.newPage(); await page.setViewport({ width: 430, height: 932, deviceScaleFactor: 2 });
+page.on('pageerror', e => console.log('PAGEERR', e.message)); page.on('console', m => { if (m.type()==='error') console.log('PAGE', m.text().slice(0,200)); });
+await page.goto('http://127.0.0.1:8181/'); await new Promise(r => setTimeout(r, 5000));
+await page.click('.tabs button[data-tab="warehouse"]'); await new Promise(r => setTimeout(r, 1000));
+console.log('rows', await page.$$eval('#zoneLists li', e => e.length), await page.$eval('#legend', e => e.innerText.slice(0,80))); await page.click('#zoneLists li[data-rid]'); await new Promise(r => setTimeout(r, 2000));
+console.log('DETAIL', await page.$eval('#detail', e => e.hidden ? 'hidden' : e.innerText.replace(/\n+/g, ' | ').slice(0, 500)));
+console.log('photo shown', await page.$eval('#dPhoto', e => !e.hidden));
+await page.screenshot({ path: '/home/user/devpost/hybridai/bench/shots/detail.png' });
+await page.click('#dClose'); await page.click('.tabs button[data-tab="ship"]'); await new Promise(r => setTimeout(r, 1500));
+await page.screenshot({ path: '/home/user/devpost/hybridai/bench/shots/ship_mapfirst.png' });
+await browser.close();
