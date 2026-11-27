@@ -460,6 +460,8 @@ window.addEventListener('online', () => drainQueue());
 (async () => {
   renderVoiceToggle(); renderMeters(); setStep('scan');
   loadBank().then(n => console.info('voice bank clips', n));
+  // Local-only demo photo (git-ignored, never uploaded): used first when present.
+  fetch('/data/pkg5.jpg', { method: 'HEAD' }).then(r => { if (r.ok && (r.headers.get('content-type') || '').startsWith('image')) SAMPLES.inspect.unshift('pkg5'); }).catch(() => {});
   await loadSettings(); buildModels();
   try { if (settings.warehouse_layout) layout = { ...DEFAULT_LAYOUT, ...JSON.parse(settings.warehouse_layout) }; } catch { /* keep defaults */ }
   if (cloudEnabled) {
