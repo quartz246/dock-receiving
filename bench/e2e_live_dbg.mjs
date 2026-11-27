@@ -1,0 +1,15 @@
+import puppeteer from 'puppeteer-core';
+const browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', args: ['--headless=new', '--no-sandbox'] });
+const page = await browser.newPage();
+const cdp = await page.createCDPSession(); await cdp.send('Network.enable');
+cdp.on('Network.webSocketCreated', e => console.log('WS created', e.url.replace(/key=[^&]+/, 'key=…')));
+cdp.on('Network.webSocketFrameReceived', e => console.log('WS recv', e.response.payloadData.slice(0, 300)));
+cdp.on('Network.webSocketFrameSent', e => console.log('WS sent', e.response.payloadData.slice(0, 200)));
+cdp.on('Network.webSocketClosed', e => console.log('WS closed'));
+cdp.on('Network.webSocketFrameError', e => console.log('WS error', e.errorMessage));
+cdp.on('Network.webSocketHandshakeResponseReceived', e => console.log('WS handshake', e.response.status, e.response.statusText));
+await page.evaluateOnNewDocument(() => { const W = window.WebSocket; window.WebSocket = function (...a) { const w = new W(...a); w.addEventListener('close', e => console.error('WSCLOSE', e.code, e.reason)); return w; }; window.WebSocket.prototype = W.prototype; Object.assign(window.WebSocket, W); });
+page.on('console', m => { if (m.type() === 'error') console.log('PAGE', m.text().slice(0, 200)); });
+await page.goto('http://127.0.0.1:8181/'); await new Promise(r => setTimeout(r, 5000));
+console.log(JSON.stringify(await page.evaluate(m => window.dockTest.liveProbe(m), process.argv[2] || 'gemini-live-2.5-flash-native-audio')));
+await browser.close();

@@ -428,3 +428,21 @@ window.addEventListener('online', () => drainQueue());
 
 // Dev-only test hook (stripped from production builds): lets the e2e test exercise Ask Dock without a microphone.
 if (import.meta.env.DEV) window.dockTest = { ask: q => askDock(q, askContext()), parse: parseCommand };
+if (import.meta.env.DEV) window.dockTest.liveProbe = async model => {
+  const { getLiveGenerativeModel, ResponseModality } = await import('firebase/ai');
+  const { ai } = await import('./firebase.js');
+  const t0 = performance.now();
+  try {
+    const m = getLiveGenerativeModel(ai, { model, generationConfig: { responseModalities: [ResponseModality.AUDIO] } });
+    const s = await m.connect(); const tc = performance.now();
+    await s.send('Say: parcel stored.');
+    let first = 0, audio = 0, text = '';
+    for await (const msg of s.receive()) {
+      for (const p of msg.modelTurn?.parts || []) { if (p.inlineData) { audio += p.inlineData.data.length; first ||= performance.now(); } if (p.text) text += p.text; }
+      if (msg.outputTranscription?.text) text += msg.outputTranscription.text;
+      if (msg.turnComplete) break;
+    }
+    await s.close();
+    return { model, ok: true, connectMs: Math.round(tc - t0), firstAudioMs: Math.round(first - tc), audioB64: audio, text };
+  } catch (e) { return { model, ok: false, err: String(e.message || e).slice(0, 200) }; }
+};
