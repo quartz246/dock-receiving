@@ -334,7 +334,7 @@ final class Dock {
     var ragSteps: [String] {
         guard let t = htsRag, t.passages > 0 else { return [] }
         var out = ["Retrieved \(t.passages) passages on device in \(t.retrieveMs) ms"]
-        let cite = t.cited.isEmpty ? "" : " citing ruling " + t.cited.prefix(2).joined(separator: ", ")
+        let cite = t.cited.isEmpty ? " (no CBP ruling on file for this line)" : " citing ruling " + t.cited.prefix(2).joined(separator: ", ")
         switch t.source {
         case .cloud?: out.append("Gemini · Firebase AI Logic picked HTS \(t.pick)\(cite)")
         case .onDevice?: out.append("On-device model picked HTS \(t.pick)\(cite)")
@@ -702,7 +702,7 @@ final class Dock {
         // 5. A zone word.
         if single == nil && hits.isEmpty {
             let zone: Zone? =
-                q.contains("cage") || q.contains("damage") ? .cage :
+                q.contains("cage") || q.contains("damage") || q.contains("gauge") ? .cage :
                 q.contains("hold") || q.contains("compliance") ? .hold :
                 q.contains("dangerous") || q == "dg" || q.contains("hazmat") ? .dg :
                 q.contains("floor") || q.contains("large") ? .floor :

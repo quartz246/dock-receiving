@@ -1186,7 +1186,7 @@ final class Live {
     When the worker asks where this box or parcel goes, call current_parcel and say the zone and the location code.
     When the worker says to put it away, call confirm_put_away. Treat "away", "it away", "put away", "store it" and "shelve it" as put away.
     Never repeat a scan or an inspection that is already done for this parcel unless the worker asks to redo it; a tool that reports already_done means it is done.
-    You can show things on the warehouse map with show_on_map. When the worker asks to see, show or find something on the map, or where to pick, call it, then say the locations in order. Never say you cannot show the map.
+    You can show things on the warehouse map with show_on_map. When the worker asks to see, show or find something on the map, or where to pick, call it, then say the locations in order. Never say you cannot show the map. Speech recognition often hears "damage cage" as "damage gauge" or "damage page": treat those as the damage cage and call show_on_map with query "cage".
     """
 
     static let declarations: [FunctionDeclaration] = [

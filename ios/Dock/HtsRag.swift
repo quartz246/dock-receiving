@@ -299,6 +299,8 @@ final class HtsRag: @unchecked Sendable {
             let u = r.trimmingCharacters(in: .whitespaces).uppercased()
             if inCtx.contains(u), !cited.contains(u) { cited.append(u) }
         }
+        // The model cited nothing: show the CBP rulings that cite the picked line itself (from the retrieved passage).
+        if cited.isEmpty { cited = Array(p.rulings.prefix(2).map { r in r.number.uppercased() }) }
         return (p, cited)
     }
 }
