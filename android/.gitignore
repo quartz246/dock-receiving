@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+local.properties
+.kotlin/
+# Firebase client config: fetch with `firebase apps:sdkconfig` (see README). Never commit.
+app/google-services.json
+*.apk
+captures/
