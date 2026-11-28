@@ -2676,7 +2676,7 @@ struct WarehouseMap: View {
         }
         y += u * 0.3
         // DG · cage · hold
-        let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, Zone.dg.name.uppercased()), (.cage, "DC", L.cageSpots, Zone.cage.name.uppercased()), (.hold, "HD", L.holdSpots, "HOLD")]
+        let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, "DANGEROUS"), (.cage, "DC", L.cageSpots, "DAMAGED"), (.hold, "HD", L.holdSpots, "HOLD")]
         let blockW = u * 4
         let top = y
         for (k, b) in blocks.enumerated() {

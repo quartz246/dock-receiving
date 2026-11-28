@@ -221,6 +221,8 @@ final class Station {
     }
     /// Demo: prepare this customer's shipment instead of the one that has waited longest.
     var focusSuite: String?
+    /// The shipment that just left, shown until the worker moves on.
+    var shipped: String?
     func shipment(_ dock: Dock) -> Shipping.Shipment? { dock.shipments.first { $0.suite == focusSuite } ?? dock.shipments.first }
     var prep: [String: Prep] = [:]
     var prepping = false
@@ -249,6 +251,7 @@ final class Station {
     func ship(_ x: Shipping.Shipment, dock: Dock) {
         dock.inventory.markShipped(x.parcels.map(\.rid), suite: x.suite)
         dock.shippedCount += 1
+        shipped = "\(x.suite) → \(Dock.countryFull(x.country)) · \(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s")"
         if focusSuite == x.suite { focusSuite = nil }
         log.notice("[Dock] shipment \(x.suite, privacy: .public) picked and shipped, \(x.parcels.count) parcels")
     }
@@ -437,7 +440,7 @@ struct StationView: View {
                 Spacer()
             }.padding(16)
         }
-        .aspectRatio(4 / 3, contentMode: .fit)
+        .aspectRatio(16 / 10, contentMode: .fit)
     }
 
     func stage<V: View>(_ n: Int, _ title: String, done: Bool, active: Bool, @ViewBuilder _ content: () -> V) -> some View {
@@ -531,7 +534,15 @@ struct PrepView: View {
                 ScrollView {
                     VStack(spacing: 12) {
                         header.id("top")
-                        if let x = st.shipment(dock) {
+                        if let done = st.shipped {
+                            VStack(spacing: 10) {
+                                Image(systemName: "checkmark.seal.fill").font(.system(size: 64)).foregroundStyle(.green)
+                                Text("Shipped").font(.title2.weight(.heavy))
+                                Text(done).font(.headline.monospaced())
+                                Text("Receipts marked shipped in Firestore").font(.caption).foregroundStyle(.secondary)
+                                Button { st.shipped = nil } label: { Label("Next shipment", systemImage: "arrow.right") }.buttonStyle(BigButton())
+                            }.frame(maxWidth: .infinity).padding(.vertical, 20).card().id("shipped")
+                        } else if let x = st.shipment(dock) {
                             shipmentCard(x)
                             ForEach(x.parcels) { p in parcelRow(p).id(p.rid) }
                             if let d = st.declarations[x.suite] { declarationCard(d, x).id("paper") }
@@ -639,7 +650,7 @@ struct PrepView: View {
     func pickCard(_ x: Shipping.Shipment) -> some View {
         let stops = dock.stops(x), choice = dock.pathChoice(x)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("PICK PATH").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+            Text(stops.count > 1 ? "PICK PATH" : "PICK").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
             WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }))
             HStack(spacing: 6) {
                 ForEach(Array(stops.enumerated()), id: \.element.id) { i, s in
@@ -746,7 +757,8 @@ extension Station {
             dock.scrollTo = "paper"; await pause(hold + 2)
             dock.scrollTo = "pick"; await pause(hold + 2)
             if let y = shipment(dock) { ship(y, dock: dock) }
-            await pause(hold)
+            dock.scrollTo = "top"
+            await pause(hold + 2)
         }
         log.notice("[Dock] station auto shift done")
     }
