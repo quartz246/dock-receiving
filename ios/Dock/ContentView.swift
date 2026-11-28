@@ -1521,6 +1521,7 @@ struct ContentView: View {
                 .badge(dock.shipments.count)
             Tab("Stock", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
+            Tab("Settings", systemImage: "gearshape.fill", value: 4) { SettingsView(dock: dock) }
         }
         .tint(Color(hex: 0x5aa9ff))
         .id(dock.business)     // area names and wording come from the business profile

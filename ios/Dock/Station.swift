@@ -426,6 +426,15 @@ extension Station {
         info.outputType = .grayscale
         c.printInfo = info
         c.printingItems = list.compactMap { DocPrint.image($0) }
+        // A printer chosen in Settings: straight to it, no sheet.
+        if let url = PrinterChoice.shared.url {
+            log.notice("[Dock] print to the chosen printer suite=\(suite, privacy: .public) docs=\(list.count)")
+            c.print(to: UIPrinter(url: url)) { [weak self] _, done, err in
+                log.notice("[Dock] print to printer completed=\(done) error=\(err?.localizedDescription ?? "none", privacy: .public)")
+                self?.printNote[suite] = done ? "Sent to \(PrinterChoice.shared.name ?? "the printer") on the warehouse network" : "The printer did not take the job: \(err?.localizedDescription ?? "not reachable")"
+            }
+            return
+        }
         log.notice("[Dock] print sheet opened suite=\(suite, privacy: .public) docs=\(list.count)")
         c.present(animated: true) { [weak self] _, done, err in
             log.notice("[Dock] print sheet closed completed=\(done) error=\(err?.localizedDescription ?? "none", privacy: .public)")
@@ -441,7 +450,10 @@ extension Station {
         let at = iso.string(from: Date())
         for (i, p) in x.parcels.enumerated() {
             var f: [String: Any] = ["print_status": "queued", "print_queued_at": at, "print_docs": list.map(\.title)]
-            if i == 0 { f["shipment_docs"] = list.map { ["title": $0.title, "text": $0.text] } }
+            if i == 0 {
+                let name = Rules.customers.first { $0.suite == x.suite }?.name ?? ""
+                f["shipment_docs"] = list.map { ["title": $0.title, "text": name.isEmpty ? $0.text : $0.text.replacingOccurrences(of: name, with: "(name on file)")] }
+            }
             Cloud.updateReceipt(id: p.rid, f)
         }
         printNote[x.suite] = Cloud.enabled ? "Queued in Firestore for the print station · \(list.count) documents" : "Kept on this device: no Firebase configured"
@@ -625,7 +637,7 @@ struct StationView: View {
         HStack(spacing: 10) {
             Image(systemName: "video.fill").font(.title3).foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 1) {
-                Text("STATION 01 · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
+                Text("\(StationSettings.name) · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
                 Text("On device only · Firebase AI Logic").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
