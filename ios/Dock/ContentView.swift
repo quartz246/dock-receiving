@@ -45,6 +45,8 @@ final class Dock {
     /// The kind of small business this phone is set up for: its own area names, wording, and whether customs applies.
     var business: Business = Business.current { didSet { Business.current = business; aiPlace = nil; placeAsked = "" } }
     var pickingBusiness = false
+    /// Demo: scroll the Receive screen to a card ("customs", "paper", "labels", "claim", "top").
+    var scrollTo: String?
     /// The delivery is expected here: a forwarder needs the customer's suite on file; any other business owns its deliveries.
     var known: Bool { business.usesSuites ? customer != nil : true }
     /// Damage claim Firebase AI wrote for the current delivery.
@@ -1558,6 +1560,13 @@ extension Dock {
                 let c = await samplePackageTool(contents: true); voiceAnswer = c.chip
                 await pause(hold + 1)
             }
+            if business.customs, inspection != nil, !noParcel, (inspection?.inspection.contents.lowercased() ?? "unknown") != "unknown" {
+                // walk down the customs work so each card is readable on camera
+                worker("Show me the customs paperwork.")
+                try? await Task.sleep(for: .seconds(2))     // the HTS pick lands a moment after the card
+                for id in ["customs", "paper", "labels"] { scrollTo = id; await pause(hold * 0.75) }
+                scrollTo = "top"; await pause(1)
+            }
             if isDamaged {
                 worker("Write the damage claim.")
                 await draftClaim(); voiceAnswer = claim.map { "Claim to \($0.to) · asks for \($0.ask)" }
@@ -1985,6 +1994,7 @@ struct ReceiveView: View {
                     }.padding()
                 }
                 .onChange(of: dock.step) { withAnimation { proxy.scrollTo("top", anchor: .top) } }
+                .onChange(of: dock.scrollTo) { _, id in if let id { withAnimation(.easeInOut(duration: 0.6)) { proxy.scrollTo(id, anchor: .top) }; dock.scrollTo = nil } }
             }
             .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Receive")
@@ -2096,10 +2106,10 @@ struct ReceiveView: View {
             .disabled(!dock.canPutAway)
         }
         if let p = dock.inspection, !dock.noParcel {
-            if dock.isDamaged { claimCard }
-            if dock.business.customs { customsCard(p.inspection) }
-            if let d = dock.declaration { declarationCard(d) }
-            labelsCard
+            if dock.isDamaged { claimCard.id("claim") }
+            if dock.business.customs { customsCard(p.inspection).id("customs") }
+            if let d = dock.declaration { declarationCard(d).id("paper") }
+            labelsCard.id("labels")
         }
     }
 
