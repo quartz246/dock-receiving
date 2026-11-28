@@ -1640,7 +1640,13 @@ enum Shift {
     static func steps() -> [Step]? {
         if let cached { return cached }
         let custom = try? String(contentsOf: folder.appendingPathComponent("shift.txt"), encoding: .utf8)
-        let s = parse(custom ?? defaultPlan)
+        var s = parse(custom ?? defaultPlan)
+        // DOCK_DEMO_PARCELS="1,4": only these parcels of the plan (1-based), in plan order.
+        if let want = ProcessInfo.processInfo.environment["DOCK_DEMO_PARCELS"], !want.isEmpty {
+            let keep = Set(want.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            var n = 0
+            s = s.filter { st in if st.kind == .label { n += 1 }; return keep.contains(n) }
+        }
         log.notice("[Dock] shift plan \(custom == nil ? "default" : "Documents/demo/shift.txt", privacy: .public): \(s.count) steps")
         cached = s
         return s

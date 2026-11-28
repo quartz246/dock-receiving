@@ -200,6 +200,9 @@ enum Warehouse {
         let zone: Zone
         let code: String
         let why: [String]
+        /// Who chose the zone: Gemini through Firebase AI Logic, the on-device model, or nil = the safety rules alone.
+        var by: Source? = nil
+        var ms: Int? = nil
     }
 
     static func pad(_ n: Int) -> String { n < 10 ? "0\(n)" : "\(n)" }
@@ -240,9 +243,26 @@ enum Warehouse {
         return (.shelf, ["regular parcel"])
     }
 
+    /// Safety limits for the AI's choice: the zones a parcel with these facts may go to. The model picks inside them.
+    static func allowedZones(known: Bool, pkg: Pkg?, forceHold: Bool) -> Set<Zone> {
+        let h = pkg?.handling ?? []
+        let desc = (pkg?.customsDescription.isEmpty == false ? pkg?.customsDescription : pkg?.contents) ?? ""
+        let unknownContents = desc.lowercased() == "unknown"
+        if forceHold || !known || pkg?.destinationVerdict == "prohibited" { return [.hold] }
+        if pkg?.condition == "major_damage" { return [.cage, .hold] }
+        if unknownContents { return [.hold] }
+        if pkg?.lithium == "battery_only" || h.contains("aerosol") || h.contains("perfume") { return [.dg, .hold] }
+        return [.shelf, .floor]
+    }
+
     /// Concrete location given what is already in the building (live from Firestore).
     static func assignLocation(suite: String, known: Bool, weightLb: Double?, pkg: Pkg?, inStock: [Stock], forceHold: String? = nil, _ L: Layout = layout) -> Decision {
         let (zone, why) = decideZone(known: known, weightLb: weightLb, pkg: pkg, forceHold: forceHold, L)
+        return assign(zone: zone, why: why, suite: suite, inStock: inStock, L)
+    }
+
+    /// The free cell in a zone, given what is already in the building.
+    static func assign(zone: Zone, why: [String], suite: String, inStock: [Stock], _ L: Layout = layout) -> Decision {
         var used: [String: Int] = [:]
         for r in inStock where !r.code.isEmpty { used[r.code, default: 0] += 1 }
 

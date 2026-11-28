@@ -634,3 +634,134 @@ enum Engine {
         return (text, .cloud, ms(since: t0))
     }
 }
+
+
+// MARK: - Firebase AI decides the put-away zone and the pick path (Gemini online, the on-device model offline)
+
+@Generable
+struct PlacePick {
+    @Guide(description: "The zone for this parcel", .anyOf(["shelf", "floor", "dg", "cage", "hold"]))
+    var zone: String
+    @Guide(description: "One short reason, under 10 words, from the facts given")
+    var reason: String
+}
+
+@Generable
+struct PathPick {
+    @Guide(description: "Every stop code exactly once, in walking order")
+    var order: [String]
+    @Guide(description: "One short reason, under 12 words")
+    var reason: String
+}
+
+struct PlaceChoice: Sendable, Hashable {
+    let key: String
+    let zone: Zone
+    let reason: String
+    let source: Source
+    let ms: Int
+}
+
+struct PathChoice: Sendable, Hashable {
+    let order: [String]
+    let reason: String
+    let source: Source
+    let ms: Int
+}
+
+enum Placer {
+    static let instructions = """
+    You decide where a received parcel is stored in a package forwarding warehouse. Pick one zone.
+    shelf: regular parcels of a known customer, on that customer's shelf.
+    floor: large, oversize or heavy boxes (50 lb or more) of a known customer.
+    dg: dangerous goods: loose lithium batteries, aerosols, perfume.
+    cage: major damage; the customer decides what happens.
+    hold: unknown customer, contents unknown, prohibited at the destination, or a check that is not final.
+    Use only the facts given. The reason is at most 8 words, like "oversize, 80 lb" or "major damage".
+    """
+
+    private struct Answer: Decodable { let zone: String; let reason: String }
+
+    static func decide(key: String, facts: String) async -> PlaceChoice? {
+        let t0 = Date()
+        if Cloud.enabled, CloudQuota.pausedUntil == nil {
+            do {
+                let schema: Schema = .object(properties: [
+                    "zone": .enumeration(values: ["shelf", "floor", "dg", "cage", "hold"]),
+                    "reason": .string(description: "One short reason, under 10 words, from the facts given"),
+                ], propertyOrdering: ["zone", "reason"])
+                let model = Cloud.ai.generativeModel(
+                    modelName: Cloud.modelName,
+                    generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 80, responseMIMEType: "application/json", responseSchema: schema),
+                    systemInstruction: ModelContent(role: "system", parts: instructions))
+                let a: Answer = try await Engine.cloudOnce("placement") {
+                    let resp = try await model.generateContent(facts)
+                    guard let t = resp.text, let d = t.data(using: .utf8) else { throw DockError.emptyReply }
+                    return try JSONDecoder().decode(Answer.self, from: d)
+                }
+                if let z = Zone(rawValue: a.zone) { return PlaceChoice(key: key, zone: z, reason: a.reason, source: .cloud, ms: Engine.ms(since: t0)) }
+            } catch {
+                log.error("[Dock] placement cloud failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+        if SystemLanguageModel.default.isAvailable {
+            do {
+                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+                let k = try await session.respond(to: facts, generating: PlacePick.self).content
+                if let z = Zone(rawValue: k.zone) { return PlaceChoice(key: key, zone: z, reason: k.reason, source: .onDevice, ms: Engine.ms(since: t0)) }
+            } catch { log.error("[Dock] placement on-device failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        return nil
+    }
+}
+
+enum PathPlanner {
+    static let instructions = """
+    You order the pick stops for one outbound shipment in a warehouse, as the shortest sensible walk.
+    Shelf codes are AISLE-BAY-LEVEL like C-07-1: aisles A to F side by side, bays 01 to 12 along each aisle.
+    Walk the aisles in order, bays ascending inside an aisle. FL codes are the large box floor: pick those last, they need the cart.
+    Return every stop exactly once. The reason is at most 10 words.
+    """
+
+    private struct Answer: Decodable { let order: [String]; let reason: String }
+
+    static func decide(stops: [String]) async -> PathChoice? {
+        let t0 = Date()
+        let prompt = "Stops to pick: " + stops.shuffled().joined(separator: ", ")
+        var got: (order: [String], reason: String, source: Source)?
+        if Cloud.enabled, CloudQuota.pausedUntil == nil {
+            do {
+                let schema: Schema = .object(properties: [
+                    "order": .array(items: .enumeration(values: stops), description: "Every stop exactly once, in walking order"),
+                    "reason": .string(description: "One short reason, under 12 words"),
+                ], propertyOrdering: ["order", "reason"])
+                let model = Cloud.ai.generativeModel(
+                    modelName: Cloud.modelName,
+                    generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 160, responseMIMEType: "application/json", responseSchema: schema),
+                    systemInstruction: ModelContent(role: "system", parts: instructions))
+                let a: Answer = try await Engine.cloudOnce("pick path") {
+                    let resp = try await model.generateContent(prompt)
+                    guard let t = resp.text, let d = t.data(using: .utf8) else { throw DockError.emptyReply }
+                    return try JSONDecoder().decode(Answer.self, from: d)
+                }
+                got = (a.order, a.reason, .cloud)
+            } catch {
+                log.error("[Dock] pick path cloud failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+        if got == nil, SystemLanguageModel.default.isAvailable {
+            do {
+                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+                let k = try await session.respond(to: prompt, generating: PathPick.self).content
+                got = (k.order, k.reason, .onDevice)
+            } catch { log.error("[Dock] pick path on-device failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        guard let got else { return nil }
+        // Counts only if it is exactly the same stops, each once.
+        guard got.order.count == stops.count, Set(got.order) == Set(stops) else {
+            log.error("[Dock] pick path rejected: not the same stops (\(got.order.joined(separator: ","), privacy: .public))")
+            return nil
+        }
+        return PathChoice(order: got.order, reason: got.reason, source: got.source, ms: Engine.ms(since: t0))
+    }
+}

@@ -42,6 +42,12 @@ final class Dock {
     var contentsMode = false         // the next Inspect photo shows the goods out of the box
     var contentsCheck = false        // the current inspection came from a contents photo
 
+    // Firebase AI's put-away choice for the current parcel facts, and its pick path per shipment
+    var aiPlace: PlaceChoice?
+    var aiPath: [String: PathChoice] = [:]
+    @ObservationIgnored var placeTask: Task<Void, Never>?
+    @ObservationIgnored var pathAsked: Set<String> = []
+
     // voice panel
     var voiceHeard: String?
     var voiceAnswer: String?
@@ -268,6 +274,7 @@ final class Dock {
             return
         }
         place()   // preview of the put-away location over the live inventory
+        requestPlacement()
         let t = shipLabels.map(\.title)
         var marks: [String] = []
         if t.contains("HEAVY") { marks.append("heavy") }
@@ -425,6 +432,11 @@ final class Dock {
 
     func goPutAway() {
         guard label != nil, !noParcel else { return }
+        if let t = placeTask {   // Firebase AI is still choosing: wait for it (a few seconds at most), then continue
+            busy = "Firebase AI is choosing the spot…"
+            Task { await t.value; placeTask = nil; busy = nil; goPutAway() }
+            return
+        }
         if rid.isEmpty { rid = Warehouse.receiptId() }
         place()
         step = .putAway
@@ -432,11 +444,77 @@ final class Dock {
     }
 
     /// Deterministic rules over the live inventory decide the location.
+    /// The facts the placement depends on: a new key means a new decision.
+    var placeKey: String {
+        let p = pkg
+        return [String(parcelGen), customer != nil ? "known" : "unknown", p?.condition ?? "", p?.lithium ?? "", (p?.handling ?? []).joined(separator: ","),
+                p?.destinationVerdict ?? "", p?.customsDescription ?? "", p?.contents ?? "", p?.sizeClass ?? "", label?.read.weight ?? "",
+                markedDamaged ? "damaged" : "", preliminary ? "preliminary" : ""].joined(separator: "|")
+    }
+    var placeAllowed: Set<Zone> { Warehouse.allowedZones(known: customer != nil, pkg: pkg, forceHold: preliminary && !markedDamaged) }
+
+    /// Ask Firebase AI (Gemini online, the on-device model offline) which zone this parcel goes to.
+    func requestPlacement() {
+        guard label != nil, pkg != nil, !noParcel else { return }
+        let key = placeKey
+        if aiPlace?.key == key || placeTask != nil && placeAsked == key { return }
+        placeTask?.cancel()
+        placeAsked = key
+        let p = pkg, w = Rules.pounds(label?.read.weight ?? "")
+        let desc = (p?.customsDescription.isEmpty == false ? p?.customsDescription : p?.contents) ?? "unknown"
+        let verdict = (p?.destinationVerdict ?? "").isEmpty ? "allowed" : (p?.destinationVerdict ?? "")
+        let cond = (p?.condition ?? "").replacingOccurrences(of: "_", with: " ") + (markedDamaged ? " (marked damaged by the worker)" : "")
+        let weight = w.map { " · \(Int($0.rounded())) lb" } ?? ""
+        let lith = (p?.lithium ?? "").isEmpty || p?.lithium == "none" ? "" : " · lithium: " + (p?.lithium ?? "")
+        let handling = (p?.handling ?? []).joined(separator: ", ")
+        let facts = [
+            "Customer on file: " + (customer != nil ? "yes" : "no"),
+            "Destination: " + countryFull + " (" + verdict + ")",
+            "Condition: " + cond,
+            "Contents: " + desc,
+            "Size: " + (p?.sizeClass ?? "") + weight,
+            "Handling: " + handling + lith,
+            "Check: " + (preliminary ? "preliminary, not final" : "final"),
+        ].joined(separator: "\n")
+        placeToken += 1
+        let token = placeToken
+        placeTask = Task {
+            let a = await Placer.decide(key: key, facts: facts)
+            guard !Task.isCancelled else { return }
+            if placeToken == token { placeTask = nil }
+            guard key == placeKey, let a else { return }
+            let allowed = placeAllowed
+            if allowed.contains(a.zone) {
+                aiPlace = a
+            } else {
+                let list = allowed.map(\.rawValue).sorted().joined(separator: ",")
+                log.error("[Dock] placement rejected by the safety limits: zone=\(a.zone.rawValue, privacy: .public) allowed=\(list, privacy: .public)")
+            }
+            if step == .inspect || step == .putAway {
+                let old = location?.code
+                place()
+                if step == .putAway, location?.code != old { announceLocation() }
+            }
+        }
+    }
+    @ObservationIgnored private var placeToken = 0
+    @ObservationIgnored private var placeLogged = ""
+    @ObservationIgnored private var placeAsked = ""
+
     private func place() {
         if rid.isEmpty { rid = Warehouse.receiptId() }
-        location = Warehouse.assignLocation(suite: label?.read.suite ?? "", known: customer != nil,
+        let suite = label?.read.suite ?? ""
+        if let a = aiPlace, a.key == placeKey, placeAllowed.contains(a.zone) {
+            var d = Warehouse.assign(zone: a.zone, why: [a.reason], suite: suite, inStock: inventory.stock)
+            d.by = a.source; d.ms = a.ms
+            location = d
+            let src = a.source == .cloud ? "cloud" : "on-device", reason = a.reason
+            if placeLogged != placeKey + d.code { placeLogged = placeKey + d.code; log.notice("[Dock] placement source=\(src, privacy: .public) zone=\(d.zone.rawValue, privacy: .public) cell=\(d.code, privacy: .public) ms=\(a.ms) reason=\(reason, privacy: .public)") }
+        } else {
+        location = Warehouse.assignLocation(suite: suite, known: customer != nil,
                                             weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock,
                                             forceHold: preliminary && !markedDamaged ? Self.preliminaryReason : nil)
+        }
         receivingImage = renderReceivingLabel()
         if let l = location { log.notice("[Dock] put away \(self.rid, privacy: .public) -> \(l.code, privacy: .public) (\(l.why.joined(separator: "; "), privacy: .public))") }
     }
@@ -451,6 +529,7 @@ final class Dock {
         guard step == .inspect || step == .putAway, label != nil else { speaker.announce(["show_parcel"], text: "Show me the parcel."); return }
         markedDamaged = true
         place()
+        requestPlacement()
         guard let l = location else { return }
         announcedCode = l.code
         speaker.announce(["marked_damaged", "z_" + l.zone.rawValue] + Speaker.code(l.code),
@@ -471,6 +550,7 @@ final class Dock {
             "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "hts_rulings": htsPick?.rulings ?? [], "destination": country,
             "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
             "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
+            "placed_by": loc.by?.stored ?? "rules",
         ]
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
@@ -515,6 +595,7 @@ final class Dock {
         hts = nil; htsPick = nil; htsTried = false; htsAgrees = false; htsRag = nil; why = []; match = .unknown; error = nil
         markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
         boxPhoto = nil; boxCheck = nil; contentsMode = false; contentsCheck = false
+        aiPlace = nil; placeTask?.cancel(); placeTask = nil; placeAsked = ""
     }
 
     func cancel() {
@@ -551,6 +632,29 @@ final class Dock {
     var shippedCount = 0          // haptic trigger
     var shipments: [Shipping.Shipment] { Shipping.readyShipments(inventory.items) }
 
+    /// Pick stops in the order Firebase AI chose (when it answered with exactly these stops), else walking order.
+    func stops(_ x: Shipping.Shipment) -> [Shipping.Stop] {
+        let base = x.stops
+        guard let p = aiPath[Self.pathKey(base)] else { return base }
+        return p.order.compactMap { c in base.first { $0.code == c } }
+    }
+    func pathChoice(_ x: Shipping.Shipment) -> PathChoice? { aiPath[Self.pathKey(x.stops)] }
+    static func pathKey(_ stops: [Shipping.Stop]) -> String { stops.map(\.code).sorted().joined(separator: ",") }
+
+    /// Ask Firebase AI (Gemini online, the on-device model offline) to order the next shipment's stops.
+    func requestPath() {
+        guard let x = shipments.first else { return }
+        let base = x.stops, key = Self.pathKey(base)
+        guard base.count >= 2, aiPath[key] == nil, !pathAsked.contains(key) else { return }
+        pathAsked.insert(key)
+        let codes = base.map(\.code)
+        Task {
+            guard let p = await PathPlanner.decide(stops: codes) else { pathAsked.remove(key); return }
+            aiPath[key] = p
+            log.notice("[Dock] pick path source=\(p.source == .cloud ? "cloud" : "on-device", privacy: .public) stops=\(p.order.joined(separator: ">"), privacy: .public) ms=\(p.ms) reason=\(p.reason, privacy: .public)")
+        }
+    }
+
     /// Ship tab, or the "next shipment" command: show it and read the pick path.
     func showNextShipment() {
         mapSheet = false; detail = nil; shipFocus += 1
@@ -560,7 +664,8 @@ final class Dock {
     /// ['next_shipment','suite', …suite, c_n, 'parcels', 'pick', stop, 'then', stop …] as on the web.
     func announceShipment() {
         guard let x = shipments.first else { speaker.announce(["no_shipments"], text: "No shipments ready."); return }
-        let stops = x.stops
+        requestPath()
+        let stops = self.stops(x)
         var ids = ["next_shipment", "suite"] + Speaker.code(x.suite)
         if x.parcels.count < 10 { ids += ["c_\(x.parcels.count)", "parcels"] }
         ids.append("pick")
@@ -584,6 +689,7 @@ final class Dock {
         inventory.markShipped(x.parcels.map(\.rid), suite: x.suite)
         pickedRids = []
         shippedCount += 1
+        requestPath()
         speaker.announce(["picked"], text: "Picked. Ready to pack.")
         return x
     }
@@ -655,7 +761,7 @@ final class Dock {
             }
             tab = Self.shipTab
             mapSheet = false; detail = nil; shipFocus += 1
-            let stops = x.stops, codes = stops.map(\.code)
+            let stops = self.stops(x), codes = stops.map(\.code)
             var clips = ["pick"]
             for (i, st) in stops.enumerated() {
                 if i > 0 { clips.append("then") }
@@ -1121,7 +1227,7 @@ final class Dock {
                 return ToolResult(response: ["ok": false, "message": "No shipments ready."], chip: "No shipments ready", ok: false)
             }
             showNextShipment()
-            let stops = x.stops
+            let stops = self.stops(x)
             return ToolResult(response: [
                 "ok": true, "suite": x.suite, "suite_spoken": Speaker.spell(x.suite), "country": Self.countryFull(x.country),
                 "destination_name": Self.countryFull(x.country), "parcels": x.parcels.count,
@@ -1317,6 +1423,7 @@ struct ContentView: View {
         }
         .tint(Color(hex: 0x5aa9ff))
         .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
+        .onChange(of: dock.shipments.first?.suite) { _, _ in if dock.tab == Dock.shipTab { dock.requestPath() } }
         .sheet(isPresented: Bindable(dock).mapSheet) { MapSheet(dock: dock) }
         // Detail from the tabs; when the map sheet is up it presents the detail itself.
         .sheet(item: Binding(get: { dock.mapSheet ? nil : dock.detail }, set: { dock.detail = $0 })) { d in ParcelDetail(rid: d.id, dock: dock) }
@@ -1371,7 +1478,7 @@ extension Dock {
             await pause(hold + 2)
             worker("All picked.")
             handleVoice("All picked.")
-            await pause(hold)
+            await pause(hold + 4)    // the next shipment appears, with the pick path Firebase AI chose
         }
         log.notice("[Dock] auto shift done in \(Engine.ms(since: t0)) ms")
     }
@@ -1776,7 +1883,6 @@ struct ReceiveView: View {
                 }
                 .onChange(of: dock.step) { withAnimation { proxy.scrollTo("top", anchor: .top) } }
             }
-            .overlay(alignment: .bottom) { FirebaseFeed().padding(.horizontal).padding(.bottom, 6) }
             .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Receive")
             .navigationBarTitleDisplayMode(.inline)
@@ -2287,6 +2393,12 @@ struct LocationTile: View {
                 .minimumScaleFactor(0.4).lineLimit(1)
                 .contentTransition(.numericText())
             ForEach(location.why, id: \.self) { w in Label(w, systemImage: "arrow.turn.down.right").font(.subheadline.weight(.medium)) }
+            if let by = location.by {
+                Label((by == .cloud ? "Gemini · Firebase AI Logic" : "On device · Firebase AI Logic") + " chose this" + (location.ms.map { String(format: " · %.1f s", Double($0) / 1000) } ?? ""),
+                      systemImage: by == .cloud ? "cloud" : "iphone")
+                    .font(.caption.bold()).foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 5).background(.black.opacity(0.75), in: Capsule())
+            }
         }
         .foregroundStyle(.black)
         .padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -2607,7 +2719,7 @@ struct ShipView: View {
             ScrollView {
                 VStack(spacing: 12) {
                     if let x = all.first {
-                        let stops = x.stops
+                        let stops = dock.stops(x)
                         // The map is the answer: compact header, then the pulsing pick path, then the list.
                         header(x, ready: all.count).id("shipTop")
                         WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }), onTapCell: { dock.openCell($0) })
@@ -2617,6 +2729,12 @@ struct ShipView: View {
                             Label("\(x.held) more parcel\(x.held > 1 ? "s" : "") for \(x.suite) wait in the cage or on hold: not in this shipment.",
                                   systemImage: "exclamationmark.triangle.fill")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(.orange).card()
+                        }
+                        if let p = dock.pathChoice(x) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                SourceBadge(source: p.source, text: (p.source == .cloud ? "Gemini · Firebase AI Logic" : "On device · Firebase AI Logic") + " chose the pick path · " + String(format: "%.1f s", Double(p.ms) / 1000))
+                                Text(p.reason).font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4)
                         }
                         pickList(stops)
                         if all.count > 1 { queue(Array(all.dropFirst().prefix(7))) }
