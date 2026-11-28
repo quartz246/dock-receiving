@@ -670,15 +670,8 @@ struct PathChoice: Sendable, Hashable {
 }
 
 enum Placer {
-    static let instructions = """
-    You decide where a received parcel is stored in a package forwarding warehouse. Pick one zone.
-    shelf: regular parcels of a known customer, on that customer's shelf.
-    floor: large, oversize or heavy boxes (50 lb or more) of a known customer.
-    dg: dangerous goods: loose lithium batteries, aerosols, perfume.
-    cage: major damage; the customer decides what happens.
-    hold: unknown customer, contents unknown, prohibited at the destination, or a check that is not final.
-    Use only the facts given. The reason is at most 8 words, like "oversize, 80 lb" or "major damage".
-    """
+    /// From the business profile: its own areas and what each is for.
+    static var instructions: String { Business.current.placerInstructions }
 
     private struct Answer: Decodable { let zone: String; let reason: String }
 
@@ -763,5 +756,67 @@ enum PathPlanner {
             return nil
         }
         return PathChoice(order: got.order, reason: got.reason, source: got.source, ms: Engine.ms(since: t0))
+    }
+}
+
+
+// MARK: - Damage claim: Firebase AI writes it from the inspection (Gemini online, the on-device model offline)
+
+@Generable
+struct ClaimDraft {
+    @Guide(description: "Who the claim goes to: the carrier or the sender, by name")
+    var to: String
+    @Guide(description: "Subject line with the tracking number")
+    var subject: String
+    @Guide(description: "The claim, 3 to 5 short sentences: what arrived, the damage seen, what is asked for. Facts only.")
+    var message: String
+    @Guide(description: "What is asked for", .anyOf(["refund", "replacement", "inspection by the carrier"]))
+    var ask: String
+}
+
+struct ClaimResult: Sendable, Hashable {
+    let to: String, subject: String, message: String, ask: String
+    let source: Source
+    let ms: Int
+    var text: String { "To: \(to)\nSubject: \(subject)\n\n\(message)" }
+}
+
+enum Claims {
+    static let instructions = "You write short, factual damage claims for a small business that received a damaged delivery. Use only the facts given. No threats, no invented amounts, no invented dates. Plain, polite, firm."
+
+    private struct Answer: Decodable { let to: String; let subject: String; let message: String; let ask: String }
+
+    static func draft(facts: String) async -> ClaimResult? {
+        let t0 = Date()
+        if Cloud.enabled, CloudQuota.pausedUntil == nil {
+            do {
+                let schema: Schema = .object(properties: [
+                    "to": .string(description: "Who the claim goes to: the carrier or the sender, by name"),
+                    "subject": .string(description: "Subject line with the tracking number"),
+                    "message": .string(description: "The claim, 3 to 5 short sentences: what arrived, the damage seen, what is asked for. Facts only."),
+                    "ask": .enumeration(values: ["refund", "replacement", "inspection by the carrier"]),
+                ], propertyOrdering: ["to", "subject", "message", "ask"])
+                let model = Cloud.ai.generativeModel(
+                    modelName: Cloud.modelName,
+                    generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 300, responseMIMEType: "application/json", responseSchema: schema),
+                    systemInstruction: ModelContent(role: "system", parts: instructions))
+                let a: Answer = try await Engine.cloudOnce("claim") {
+                    let resp = try await model.generateContent(facts)
+                    guard let t = resp.text, let d = t.data(using: .utf8) else { throw DockError.emptyReply }
+                    return try JSONDecoder().decode(Answer.self, from: d)
+                }
+                return ClaimResult(to: a.to, subject: a.subject, message: a.message, ask: a.ask, source: .cloud, ms: Engine.ms(since: t0))
+            } catch {
+                log.error("[Dock] claim cloud failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+        if SystemLanguageModel.default.isAvailable {
+            do {
+                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+                let k = try await session.respond(to: facts, generating: ClaimDraft.self).content
+                return ClaimResult(to: k.to, subject: k.subject, message: k.message, ask: k.ask, source: .onDevice, ms: Engine.ms(since: t0))
+            } catch { log.error("[Dock] claim on-device failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        return nil
     }
 }

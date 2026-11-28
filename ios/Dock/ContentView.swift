@@ -42,6 +42,37 @@ final class Dock {
     var contentsMode = false         // the next Inspect photo shows the goods out of the box
     var contentsCheck = false        // the current inspection came from a contents photo
 
+    /// The kind of small business this phone is set up for: its own area names, wording, and whether customs applies.
+    var business: Business = Business.current { didSet { Business.current = business; aiPlace = nil; placeAsked = "" } }
+    var pickingBusiness = false
+    /// The delivery is expected here: a forwarder needs the customer's suite on file; any other business owns its deliveries.
+    var known: Bool { business.usesSuites ? customer != nil : true }
+    /// Damage claim Firebase AI wrote for the current delivery.
+    var claim: ClaimResult?
+    var claimBusy = false
+
+    var isDamaged: Bool { ["minor_damage", "major_damage"].contains(condition) }
+
+    /// Firebase AI writes the damage claim from the label and the inspection (Gemini online, on-device model offline).
+    func draftClaim() async {
+        guard let l = label?.read, let i = inspection?.inspection, !claimBusy else { return }
+        claimBusy = true
+        defer { claimBusy = false }
+        let facts = [
+            "We are: a small business (" + business.title.lowercased() + ") that received this delivery today.",
+            "Carrier: " + l.carrier, "Tracking: " + l.tracking, "Sender: " + l.sender, "Weight on label: " + l.weight,
+            "Condition on arrival: " + conditionText(condition).lowercased(),
+            "Damage seen in the photo: " + (i.damageNotes.isEmpty ? "see photo" : i.damageNotes),
+            "Contents: " + i.contents,
+            "Evidence: photo of the box taken at receiving, receipt " + (rid.isEmpty ? lastSavedRid : rid),
+        ].joined(separator: "\n")
+        if let c = await Claims.draft(facts: facts) {
+            claim = c
+            log.notice("[Dock] claim source=\(c.source == .cloud ? "cloud" : "on-device", privacy: .public) to=\(c.to, privacy: .public) ask=\(c.ask, privacy: .public) chars=\(c.message.count) ms=\(c.ms)")
+            if !rid.isEmpty || !lastSavedRid.isEmpty { Cloud.updateReceipt(id: rid.isEmpty ? lastSavedRid : rid, ["claim": c.text, "claim_source": c.source.stored]) }
+        } else { error = "Could not write the claim right now." }
+    }
+
     // Firebase AI's put-away choice for the current parcel facts, and its pick path per shipment
     var aiPlace: PlaceChoice?
     var aiPath: [String: PathChoice] = [:]
@@ -187,6 +218,8 @@ final class Dock {
                 r = LabelResult(read: read, ms: r.ms, source: r.source, ocr: r.ocr, barcodes: r.barcodes)
                 label = r; labelMsSum += r.ms; labelMsCount += 1; bump(r.source, label: true)
                 why = Rules.escalations(label: read, match: match, barcodes: r.barcodes)
+                // Only a forwarder matches a suite to its customer file; any other business owns what is addressed to it.
+                if !business.usesSuites { why.removeAll { $0.contains("suite") } }
                 // The suite, never the name, is spoken on the floor.
                 let status: String
                 switch match { case .match, .corrected: status = "on_file"; case .unknown: status = "not_on_file"; case .nameMismatch: status = "name_mismatch" }
@@ -249,6 +282,7 @@ final class Dock {
     /// The HTS line fills in after the card: the RAG never holds up the inspection, the Live reply or put-away.
     func classifyLater(_ i: Inspection) {
         htsWork?.cancel()
+        guard business.customs else { return }    // goods stay in the country: no customs code
         let gen = parcelGen
         htsWork = Task {
             let p = await classify(i)
@@ -447,11 +481,11 @@ final class Dock {
     /// The facts the placement depends on: a new key means a new decision.
     var placeKey: String {
         let p = pkg
-        return [String(parcelGen), customer != nil ? "known" : "unknown", p?.condition ?? "", p?.lithium ?? "", (p?.handling ?? []).joined(separator: ","),
+        return [String(parcelGen), business.rawValue, known ? "known" : "unknown", p?.condition ?? "", p?.lithium ?? "", (p?.handling ?? []).joined(separator: ","),
                 p?.destinationVerdict ?? "", p?.customsDescription ?? "", p?.contents ?? "", p?.sizeClass ?? "", label?.read.weight ?? "",
                 markedDamaged ? "damaged" : "", preliminary ? "preliminary" : ""].joined(separator: "|")
     }
-    var placeAllowed: Set<Zone> { Warehouse.allowedZones(known: customer != nil, pkg: pkg, forceHold: preliminary && !markedDamaged) }
+    var placeAllowed: Set<Zone> { Warehouse.allowedZones(known: known, pkg: pkg, forceHold: preliminary && !markedDamaged) }
 
     /// Ask Firebase AI (Gemini online, the on-device model offline) which zone this parcel goes to.
     func requestPlacement() {
@@ -468,8 +502,8 @@ final class Dock {
         let lith = (p?.lithium ?? "").isEmpty || p?.lithium == "none" ? "" : " · lithium: " + (p?.lithium ?? "")
         let handling = (p?.handling ?? []).joined(separator: ", ")
         let facts = [
-            "Customer on file: " + (customer != nil ? "yes" : "no"),
-            "Destination: " + countryFull + " (" + verdict + ")",
+            business.usesSuites ? "Customer on file: " + (customer != nil ? "yes" : "no") : "Delivery addressed to this business: yes · from " + (label?.read.sender ?? "unknown sender"),
+            business.customs ? "Destination: " + countryFull + " (" + verdict + ")" : "Destination: stays here",
             "Condition: " + cond,
             "Contents: " + desc,
             "Size: " + (p?.sizeClass ?? "") + weight,
@@ -511,7 +545,7 @@ final class Dock {
             let src = a.source == .cloud ? "cloud" : "on-device", reason = a.reason
             if placeLogged != placeKey + d.code { placeLogged = placeKey + d.code; log.notice("[Dock] placement source=\(src, privacy: .public) zone=\(d.zone.rawValue, privacy: .public) cell=\(d.code, privacy: .public) ms=\(a.ms) reason=\(reason, privacy: .public)") }
         } else {
-        location = Warehouse.assignLocation(suite: suite, known: customer != nil,
+        location = Warehouse.assignLocation(suite: suite, known: known,
                                             weightLb: Rules.pounds(label?.read.weight ?? ""), pkg: pkg, inStock: inventory.stock,
                                             forceHold: preliminary && !markedDamaged ? Self.preliminaryReason : nil)
         }
@@ -550,7 +584,7 @@ final class Dock {
             "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "hts_rulings": htsPick?.rulings ?? [], "destination": country,
             "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
             "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
-            "placed_by": loc.by?.stored ?? "rules",
+            "placed_by": loc.by?.stored ?? "rules", "business": business.rawValue,
         ]
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
@@ -565,6 +599,7 @@ final class Dock {
         if contentsCheck { doc["contents_photo"] = true; if let b = boxCheck { doc["box_condition"] = b.inspection.condition } }
         Cloud.saveReceipt(id: rid, doc)
         lastSavedRid = rid; savedGen = parcelGen
+        if let c = claim { doc["claim"] = c.text; doc["claim_source"] = c.source.stored }
         if let photo = packagePhoto { Photos.shared.save(rid: rid, photo: photo, at: at) }
         inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: condition,
                                     goods: p.map { $0.customsDescription.isEmpty ? $0.contents : $0.customsDescription },
@@ -596,6 +631,7 @@ final class Dock {
         markedDamaged = false; damageNote = ""; location = nil; rid = ""; receivingImage = nil; announcedCode = nil
         boxPhoto = nil; boxCheck = nil; contentsMode = false; contentsCheck = false
         aiPlace = nil; placeTask?.cancel(); placeTask = nil; placeAsked = ""
+        claim = nil
     }
 
     func cancel() {
@@ -1410,6 +1446,38 @@ extension Color {
 }
 extension Zone { var color: Color { Color(hex: hex) } }
 
+/// First launch (and Today → Business): what kind of small business is this? Sets the area names and wording.
+struct BusinessPicker: View {
+    let dock: Dock
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Business.allCases) { b in
+                        Button { dock.business = b; log.notice("[Dock] business set to \(b.rawValue, privacy: .public)"); dismiss() } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: b.symbol).font(.title2).frame(width: 36).foregroundStyle(Color(hex: 0xffca28))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(b.title).font(.headline).foregroundStyle(.primary)
+                                    Text(b.about).font(.caption).foregroundStyle(.secondary)
+                                    Text(Zone.allCases.map { b.area($0).name }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if Business.chosen, dock.business == b { Image(systemName: "checkmark").foregroundStyle(.green) }
+                            }.padding(.vertical, 4)
+                        }
+                    }
+                } header: { Text("What do you run?") } footer: {
+                    Text("FireDock uses your own areas when Firebase AI decides where a delivery goes.")
+                }
+            }
+            .navigationTitle("Set up FireDock")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
 struct ContentView: View {
     @State private var dock = Dock()
 
@@ -1422,6 +1490,9 @@ struct ContentView: View {
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
         }
         .tint(Color(hex: 0x5aa9ff))
+        .id(dock.business)     // area names and wording come from the business profile
+        .sheet(isPresented: Bindable(dock).pickingBusiness) { BusinessPicker(dock: dock) }
+        .task { if !Business.chosen, !ProcessInfo.processInfo.environment.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_") }) { dock.pickingBusiness = true } }
         .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
         .onChange(of: dock.shipments.first?.suite) { _, _ in if dock.tab == Dock.shipTab { dock.requestPath() } }
         .sheet(isPresented: Bindable(dock).mapSheet) { MapSheet(dock: dock) }
@@ -1462,6 +1533,11 @@ extension Dock {
                 let c = await samplePackageTool(contents: true); voiceAnswer = c.chip
                 await pause(hold + 1)
             }
+            if isDamaged {
+                worker("Write the damage claim.")
+                await draftClaim(); voiceAnswer = claim.map { "Claim to \($0.to) · asks for \($0.ask)" }
+                await pause(hold + 2)
+            }
             worker("Put it away.")
             if step == .inspect && canPutAway { goPutAway() }
             voiceAnswer = location.map { "\($0.zone.name) · \($0.code)" }
@@ -1491,9 +1567,10 @@ extension ContentView {
         let env = ProcessInfo.processInfo.environment
         let tab = env["DOCK_DEMO_TAB"]?.lowercased(), live = env["DOCK_DEMO_LIVE"] == "1", noIdle = env["DOCK_DEMO_NOIDLE"] == "1"
         let pkg = env["DOCK_DEMO_PACKAGE"]?.lowercased()
-        guard tab != nil || live || noIdle || pkg != nil else { return }
+        guard tab != nil || live || noIdle || pkg != nil || env["DOCK_DEMO_BUSINESS"] != nil else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
+        if let b = env["DOCK_DEMO_BUSINESS"].flatMap({ Business(rawValue: $0.lowercased()) }) { dock.business = b; log.notice("[Dock] demo business=\(b.rawValue, privacy: .public)") }
         if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
@@ -1892,6 +1969,8 @@ struct ReceiveView: View {
                         .labelStyle(.titleAndIcon).font(.caption2).foregroundStyle(dock.deviceReady ? .green : .orange)
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { dock.pickingBusiness = true } label: { Label(dock.business.title, systemImage: dock.business.symbol).labelStyle(.iconOnly) }
+                        .accessibilityLabel("Business: \(dock.business.title). Change")
                     VoiceToggle()
                     if dock.step != .scan && dock.step != .done {
                         Button { dock.cancel() } label: { Image(systemName: "arrow.counterclockwise").frame(minWidth: 44, minHeight: 44) }
@@ -1991,7 +2070,8 @@ struct ReceiveView: View {
             .disabled(!dock.canPutAway)
         }
         if let p = dock.inspection, !dock.noParcel {
-            customsCard(p.inspection)
+            if dock.isDamaged { claimCard }
+            if dock.business.customs { customsCard(p.inspection) }
             labelsCard
         }
     }
@@ -2206,10 +2286,15 @@ struct ReceiveView: View {
 
     func customerCard(_ l: LabelResult) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            CardHeader(title: "CUSTOMER", source: l.source, ms: l.ms)
-            Text(customerName(l)).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
-            Text(l.read.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
-            Label(matchText, systemImage: matchIcon).font(.subheadline.weight(.semibold)).foregroundStyle(matchColor)
+            CardHeader(title: dock.business.usesSuites ? "CUSTOMER" : "DELIVERY", source: l.source, ms: l.ms)
+            if dock.business.usesSuites {
+                Text(customerName(l)).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
+                Text(l.read.suite).font(.title2.monospaced().bold()).foregroundStyle(.green)
+                Label(matchText, systemImage: matchIcon).font(.subheadline.weight(.semibold)).foregroundStyle(matchColor)
+            } else {
+                Text(l.read.sender.isEmpty ? "Sender not printed" : l.read.sender).font(.largeTitle.bold()).minimumScaleFactor(0.6).lineLimit(1)
+                Label("Delivery for this " + dock.business.title.lowercased(), systemImage: "checkmark.seal.fill").font(.subheadline.weight(.semibold)).foregroundStyle(.green)
+            }
             Divider().padding(.vertical, 2)
             Row(key: "Carrier", value: l.read.carrier)
             Row(key: "Tracking", value: l.read.tracking)
@@ -2251,11 +2336,17 @@ struct ReceiveView: View {
                     .accessibilityAddTraits(.isButton)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(dock.shortName.isEmpty ? "Unknown customer" : dock.shortName).font(.headline)
-                Text(l.read.suite).font(.title3.monospaced().bold()).foregroundStyle(.green).minimumScaleFactor(0.7).lineLimit(1)
-                Text("→ \(dock.countryName)").font(.subheadline.bold()).lineLimit(2).minimumScaleFactor(0.7)
+                if dock.business.usesSuites {
+                    Text(dock.shortName.isEmpty ? "Unknown customer" : dock.shortName).font(.headline)
+                    Text(l.read.suite).font(.title3.monospaced().bold()).foregroundStyle(.green).minimumScaleFactor(0.7).lineLimit(1)
+                    Text("→ \(dock.countryName)").font(.subheadline.bold()).lineLimit(2).minimumScaleFactor(0.7)
+                } else {
+                    Text(l.read.sender.isEmpty ? "Delivery" : l.read.sender).font(.headline).lineLimit(2).minimumScaleFactor(0.7)
+                    Text(l.read.carrier).font(.title3.bold()).foregroundStyle(.green).lineLimit(1)
+                    Text(l.read.weight).font(.subheadline.bold())
+                }
                 if !dock.why.isEmpty { Label("\(dock.why.count) to check", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
-                else { Label("on file", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green) }
+                else { Label(dock.business.usesSuites ? "on file" : "label read", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }.card()
@@ -2291,10 +2382,36 @@ struct ReceiveView: View {
             .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
             .accessibilityElement(children: .combine)
             Row(key: "Contents", value: p.contents)
-            Row(key: "HS code", value: hs.map { "\($0.0) — \($0.1)" } ?? (p.hs6.isEmpty ? "—" : "\(p.hs6) (not a valid HS-6 code)"))
+            if dock.business.customs { Row(key: "HS code", value: hs.map { "\($0.0) — \($0.1)" } ?? (p.hs6.isEmpty ? "—" : "\(p.hs6) (not a valid HS-6 code)")) }
+            else if p.quantity > 0 { Row(key: "Count", value: "\(p.quantity)") }
             if !p.damageNotes.isEmpty { Row(key: "Damage", value: p.damageNotes) }
             if !chips.isEmpty { FlowChips(items: chips) }
             if !p.packing.isEmpty { Label(p.packing, systemImage: "shippingbox").font(.footnote) }
+        }.card()
+    }
+
+    /// Damaged delivery: Firebase AI writes the claim to the carrier, ready to send with the photo.
+    @ViewBuilder var claimCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let c = dock.claim {
+                CardHeader(title: "DAMAGE CLAIM", source: c.source, ms: c.ms)
+                Text("To: \(c.to)").font(.subheadline.bold())
+                Text(c.subject).font(.subheadline.weight(.semibold))
+                Text(c.message).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                HStack(spacing: 10) {
+                    Chip(text: "ASKS FOR: " + c.ask.uppercased(), color: .orange)
+                    Spacer()
+                    ShareLink(item: c.text) { Label("Send", systemImage: "square.and.arrow.up").font(.subheadline.bold()) }
+                }
+            } else {
+                CardHeader(title: "DAMAGE CLAIM")
+                Text("Damaged on arrival. Have the claim written from this photo and the label.").font(.footnote).foregroundStyle(.secondary)
+                Button { Task { await dock.draftClaim() } } label: {
+                    if dock.claimBusy { HStack(spacing: 8) { ProgressView(); Text("Firebase AI is writing the claim…") } }
+                    else { Label("Write the damage claim", systemImage: "doc.text.fill") }
+                }
+                .buttonStyle(BigButton(color: .orange)).disabled(dock.claimBusy)
+            }
         }.card()
     }
 
@@ -2461,7 +2578,7 @@ struct WarehouseMap: View {
             caps.append(Caption(text: s, at: CGPoint(x: x, y: y + u * 0.35), size: max(8, u * 0.42), color: color, leading: true, mono: false))
         }
         // Shelf
-        header("CUSTOMER SHELF", x: u, color: Zone.shelf.color)
+        header(Zone.shelf.name.uppercased(), x: u, color: Zone.shelf.color)
         y += u * 0.8
         let rowH = u * 0.68
         for a in L.aisles {
@@ -2474,7 +2591,7 @@ struct WarehouseMap: View {
         }
         y += u * 0.3
         // Floor
-        header("LARGE BOX FLOOR", x: u, color: Zone.floor.color)
+        header(Zone.floor.name.uppercased(), x: u, color: Zone.floor.color)
         y += u * 0.8
         let perRow = 12
         let floorRows = Int((Double(L.floorSpots) / Double(perRow)).rounded(.up))
@@ -2492,7 +2609,7 @@ struct WarehouseMap: View {
         }
         y += u * 0.3
         // DG · cage · hold
-        let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, "DANGEROUS"), (.cage, "DC", L.cageSpots, "DAMAGE CAGE"), (.hold, "HD", L.holdSpots, "HOLD")]
+        let blocks: [(Zone, String, Int, String)] = [(.dg, "DG", L.dgSpots, Zone.dg.name.uppercased()), (.cage, "DC", L.cageSpots, Zone.cage.name.uppercased()), (.hold, "HD", L.holdSpots, "HOLD")]
         let blockW = u * 4
         let top = y
         for (k, b) in blocks.enumerated() {

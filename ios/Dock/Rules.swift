@@ -102,15 +102,8 @@ enum Rules {
 
 enum Zone: String, CaseIterable, Codable, Hashable, Sendable {
     case shelf, floor, dg, cage, hold
-    var name: String {
-        switch self {
-        case .shelf: "Customer shelf"
-        case .floor: "Large box floor"
-        case .dg: "Dangerous goods"
-        case .cage: "Damage cage"
-        case .hold: "Compliance hold"
-        }
-    }
+    /// The area's name in the business that is set up (a shop's "Back room" is a forwarder's "Large box floor").
+    var name: String { Business.current.area(self).name }
     /// ZONES[zone].color in warehouse.js.
     var hex: UInt32 {
         switch self {
@@ -138,6 +131,83 @@ enum Zone: String, CaseIterable, Codable, Hashable, Sendable {
         case .cage: "exclamationmark.triangle.fill"
         case .hold: "hand.raised.fill"
         }
+    }
+}
+
+// MARK: - Business profile: the same five kinds of place, named and described for each kind of small business
+
+enum Business: String, CaseIterable, Identifiable, Sendable {
+    case shop, cafe, seller, forwarder
+    var id: String { rawValue }
+
+    static let key = "dock.business"
+    static var chosen: Bool { UserDefaults.standard.string(forKey: key) != nil }
+    static var current: Business {
+        get { UserDefaults.standard.string(forKey: key).flatMap(Business.init(rawValue:)) ?? .forwarder }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    }
+
+    var title: String {
+        switch self {
+        case .shop: "Shop"
+        case .cafe: "Café or restaurant"
+        case .seller: "Online seller"
+        case .forwarder: "Forwarding warehouse"
+        }
+    }
+    var about: String {
+        switch self {
+        case .shop: "Stock deliveries for the sales floor and the back room"
+        case .cafe: "Food and supplies: dry store, cold storage, returns"
+        case .seller: "Inbound stock, pick shelves, orders shipped abroad"
+        case .forwarder: "Customers' parcels by suite, customs, outbound shipments"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .shop: "bag.fill"
+        case .cafe: "cup.and.saucer.fill"
+        case .seller: "shippingbox.fill"
+        case .forwarder: "airplane"
+        }
+    }
+    /// Deliveries carry a customer suite to match against the customer file (forwarding only).
+    var usesSuites: Bool { self == .forwarder }
+    /// Goods cross a border, so a customs code is worked out.
+    var customs: Bool { self == .forwarder || self == .seller }
+
+    /// What each kind of place is called here, and what it is for (the text the AI decides from).
+    func area(_ z: Zone) -> (name: String, about: String) {
+        switch (self, z) {
+        case (.shop, .shelf): ("Sales floor", "regular stock that can go straight out for sale")
+        case (.shop, .floor): ("Back room", "large, heavy or bulky boxes and overstock")
+        case (.shop, .dg): ("Locked cabinet", "hazardous goods: loose lithium batteries, aerosols, perfume")
+        case (.shop, .cage): ("Returns shelf", "badly damaged deliveries waiting for a claim or a return")
+        case (.shop, .hold): ("Check desk", "anything not understood yet: contents unknown, or a check that is not final")
+        case (.cafe, .shelf): ("Dry store", "ambient food and supplies: tins, flour, coffee, packaging")
+        case (.cafe, .floor): ("Cold room", "chilled or frozen food, and large or heavy boxes")
+        case (.cafe, .dg): ("Chemicals cupboard", "cleaning chemicals, aerosols, gas canisters")
+        case (.cafe, .cage): ("Returns", "badly damaged deliveries waiting for a claim or a return")
+        case (.cafe, .hold): ("Check desk", "anything not understood yet: contents unknown, or a check that is not final")
+        case (.seller, .shelf): ("Pick shelves", "regular stock ready to pick for orders")
+        case (.seller, .floor): ("Bulk storage", "large, heavy or oversize boxes and pallets")
+        case (.seller, .dg): ("Hazmat cabinet", "dangerous goods: loose lithium batteries, aerosols, perfume")
+        case (.seller, .cage): ("Damaged stock", "badly damaged deliveries waiting for a claim or a return")
+        case (.seller, .hold): ("Check desk", "contents unknown, prohibited for export, or a check that is not final")
+        case (.forwarder, .shelf): ("Customer shelf", "regular parcels of a known customer, on that customer's shelf")
+        case (.forwarder, .floor): ("Large box floor", "large, oversize or heavy boxes (50 lb or more) of a known customer")
+        case (.forwarder, .dg): ("Dangerous goods", "loose lithium batteries, aerosols, perfume")
+        case (.forwarder, .cage): ("Damage cage", "major damage; the customer decides what happens")
+        case (.forwarder, .hold): ("Compliance hold", "unknown customer, contents unknown, prohibited at the destination, or a check that is not final")
+        }
+    }
+
+    /// Instructions for the put-away decision, written from this business's own areas.
+    var placerInstructions: String {
+        let lines = Zone.allCases.map { z in "\(z.rawValue) = \(area(z).name): \(area(z).about)." }
+        return "You decide where a delivery is put away at a small business (\(title.lowercased())). Pick one zone.\n"
+            + lines.joined(separator: "\n")
+            + "\nUse only the facts given. The reason is at most 8 words, like \"oversize, 80 lb\" or \"major damage\"."
     }
 }
 
