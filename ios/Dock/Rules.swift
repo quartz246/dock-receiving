@@ -137,13 +137,13 @@ enum Zone: String, CaseIterable, Codable, Hashable, Sendable {
 // MARK: - Business profile: the same five kinds of place, named and described for each kind of small business
 
 enum Business: String, CaseIterable, Identifiable, Sendable {
-    case shop, cafe, seller, forwarder
+    case seller, shop, cafe, forwarder
     var id: String { rawValue }
 
     static let key = "dock.business"
     static var chosen: Bool { UserDefaults.standard.string(forKey: key) != nil }
     static var current: Business {
-        get { UserDefaults.standard.string(forKey: key).flatMap(Business.init(rawValue:)) ?? .forwarder }
+        get { UserDefaults.standard.string(forKey: key).flatMap(Business.init(rawValue:)) ?? .seller }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
     }
 
@@ -151,7 +151,7 @@ enum Business: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .shop: "Shop"
         case .cafe: "Café or restaurant"
-        case .seller: "Online seller"
+        case .seller: "Small business shipping abroad"
         case .forwarder: "Forwarding warehouse"
         }
     }
@@ -159,7 +159,7 @@ enum Business: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .shop: "Stock deliveries for the sales floor and the back room"
         case .cafe: "Food and supplies: dry store, cold storage, returns"
-        case .seller: "Inbound stock, pick shelves, orders shipped abroad"
+        case .seller: "Customs code, paperwork, packaging and labels for every item you ship"
         case .forwarder: "Customers' parcels by suite, customs, outbound shipments"
         }
     }
@@ -173,6 +173,12 @@ enum Business: String, CaseIterable, Identifiable, Sendable {
     }
     /// Deliveries carry a customer suite to match against the customer file (forwarding only).
     var usesSuites: Bool { self == .forwarder }
+    /// Destinations offered when the business itself chooses where an item ships (ISO codes).
+    static let destinations = ["CA", "MX", "GB", "DE", "FR", "IN", "AE", "BR", "JP", "AU", "NG", "MA"]
+    static var shipTo: String {
+        get { UserDefaults.standard.string(forKey: "dock.shipto") ?? "DE" }
+        set { UserDefaults.standard.set(newValue, forKey: "dock.shipto") }
+    }
     /// Goods cross a border, so a customs code is worked out.
     var customs: Bool { self == .forwarder || self == .seller }
 

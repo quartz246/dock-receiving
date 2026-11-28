@@ -93,9 +93,12 @@ final class Dock {
     var customer: Rules.Customer? {
         switch match { case .match(let c), .corrected(let c, _), .nameMismatch(let c): c; case .unknown: nil }
     }
-    var country: String { customer?.country ?? "unknown" }
+    /// Where the item ships: a forwarder reads it from the customer file; any other business picks it.
+    var shipTo: String = Business.shipTo { didSet { Business.shipTo = shipTo } }
+    var destination: String? { business.usesSuites ? customer?.country : (business.customs ? shipTo : nil) }
+    var country: String { destination ?? "unknown" }
     var countryName: String {
-        guard let c = customer?.country else { return "UNKNOWN" }
+        guard let c = destination else { return "UNKNOWN" }
         return Self.countryFull(c).uppercased()
     }
     /// "Marco O." — first name + last initial, never the full name or street.
@@ -584,7 +587,7 @@ final class Dock {
             "hts10": htsPick?.hts_code ?? "", "hts_agrees_hs6": htsAgrees, "hts_rulings": htsPick?.rulings ?? [], "destination": country,
             "destination_verdict": p?.destinationVerdict ?? "", "labels": shipLabels.map(\.title),
             "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
-            "placed_by": loc.by?.stored ?? "rules", "business": business.rawValue,
+            "placed_by": loc.by?.stored ?? "rules", "business": business.rawValue, "declaration": declaration ?? "",
         ]
         if markedDamaged { doc["damage_marked_by_worker"] = true }
         if !damageNote.isEmpty { doc["damage_note_worker"] = damageNote }
@@ -956,7 +959,29 @@ final class Dock {
         guard let iso, !iso.isEmpty else { return "unknown" }
         return Locale(identifier: "en_US").localizedString(forRegionCode: iso) ?? iso
     }
-    var countryFull: String { Self.countryFull(customer?.country) }
+    var countryFull: String { Self.countryFull(destination) }
+
+    /// The customs paperwork for this item as text, built from what Firebase AI found (code, rulings, verdict, packing, labels).
+    var declaration: String? {
+        guard business.customs, let i = inspection?.inspection, let l = label?.read else { return nil }
+        let code = htsPick?.hts_code ?? i.hs6
+        var lines = [
+            "CUSTOMS DECLARATION (draft)",
+            "Ship to: " + countryFull,
+            "Goods: " + (i.customsDescription.isEmpty ? i.contents : i.customsDescription),
+            "Quantity: \(max(i.quantity, 1))",
+            "Tariff code (HTS): " + (code.isEmpty ? "to be confirmed" : code),
+        ]
+        if let r = htsPick?.rulings, !r.isEmpty { lines.append("Supporting CBP rulings: " + r.prefix(3).joined(separator: ", ")) }
+        lines.append("Gross weight: " + (l.weight.isEmpty ? "to be weighed" : l.weight))
+        lines.append("Destination check: " + (i.destinationVerdict.isEmpty ? "not checked" : i.destinationVerdict) + (i.destinationNote.isEmpty ? "" : " · " + i.destinationNote))
+        if let p = packPlan { lines.append("Packaging: " + p.summary) }
+        let marks = shipLabels.map(\.title)
+        if !marks.isEmpty { lines.append("Labels on the box: " + marks.joined(separator: ", ")) }
+        lines.append("Carrier / tracking: " + l.carrier + " " + l.tracking)
+        lines.append("Value and country of origin: to be filled in by the shipper")
+        return lines.joined(separator: "\n")
+    }
 
     /// HS-6 to be read by the app (clips) right after Live's inspect reply.
     @ObservationIgnored var pendingHS: String?
@@ -1570,6 +1595,7 @@ extension ContentView {
         guard tab != nil || live || noIdle || pkg != nil || env["DOCK_DEMO_BUSINESS"] != nil else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
+        if let c = env["DOCK_DEMO_SHIPTO"], !c.isEmpty { dock.shipTo = c.uppercased() }
         if let b = env["DOCK_DEMO_BUSINESS"].flatMap({ Business(rawValue: $0.lowercased()) }) { dock.business = b; log.notice("[Dock] demo business=\(b.rawValue, privacy: .public)") }
         if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
@@ -2072,6 +2098,7 @@ struct ReceiveView: View {
         if let p = dock.inspection, !dock.noParcel {
             if dock.isDamaged { claimCard }
             if dock.business.customs { customsCard(p.inspection) }
+            if let d = dock.declaration { declarationCard(d) }
             labelsCard
         }
     }
@@ -2342,8 +2369,15 @@ struct ReceiveView: View {
                     Text("→ \(dock.countryName)").font(.subheadline.bold()).lineLimit(2).minimumScaleFactor(0.7)
                 } else {
                     Text(l.read.sender.isEmpty ? "Delivery" : l.read.sender).font(.headline).lineLimit(2).minimumScaleFactor(0.7)
-                    Text(l.read.carrier).font(.title3.bold()).foregroundStyle(.green).lineLimit(1)
-                    Text(l.read.weight).font(.subheadline.bold())
+                    Text(l.read.carrier + " · " + l.read.weight).font(.subheadline.bold()).foregroundStyle(.green).lineLimit(1)
+                    if dock.business.customs {
+                        Menu {
+                            ForEach(Business.destinations, id: \.self) { c in Button(Dock.countryFull(c)) { dock.shipTo = c } }
+                        } label: {
+                            Label("Ship to " + dock.countryFull, systemImage: "globe").font(.subheadline.bold())
+                                .padding(.horizontal, 10).padding(.vertical, 6).background(Color(hex: 0x5aa9ff).opacity(0.2), in: Capsule())
+                        }.disabled(dock.inspection != nil || dock.busy != nil)
+                    }
                 }
                 if !dock.why.isEmpty { Label("\(dock.why.count) to check", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange) }
                 else { Label(dock.business.usesSuites ? "on file" : "label read", systemImage: "checkmark.seal.fill").font(.caption).foregroundStyle(.green) }
@@ -2387,6 +2421,15 @@ struct ReceiveView: View {
             if !p.damageNotes.isEmpty { Row(key: "Damage", value: p.damageNotes) }
             if !chips.isEmpty { FlowChips(items: chips) }
             if !p.packing.isEmpty { Label(p.packing, systemImage: "shippingbox").font(.footnote) }
+        }.card()
+    }
+
+    /// The paperwork, ready to send or paste into the carrier's form.
+    func declarationCard(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            CardHeader(title: "CUSTOMS PAPERWORK", trailing: "→ \(dock.countryName)")
+            Text(text).font(.footnote.monospaced()).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            ShareLink(item: text) { Label("Send the declaration", systemImage: "square.and.arrow.up").font(.subheadline.bold()) }
         }.card()
     }
 
