@@ -1,6 +1,6 @@
 # FireDock: Devpost submission text (#BuildHybridAI)
 
-**Tagline:** FireDock: on-premise warehouse AI. No server required. The phone at the dock is the AI: it reads the label and picks the shelf, with zero uploads. Gemini comes in later, at shipping, only for photos of the goods.
+**Tagline:** FireDock: on-premise AI and a cloud back office to run your warehouse from first label to last customs form. Powered by Firebase hybrid AI.
 
 ## Inspiration
 A forwarding warehouse takes in thousands of parcels a day for customers abroad. Each one raises two questions:
