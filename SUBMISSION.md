@@ -1,6 +1,6 @@
 # FireDock: Devpost submission text (#BuildHybridAI)
 
-**Tagline:** The label stays on the floor. The paperwork writes itself. At the receiving station FireDock runs on the device only: it reads the label and picks the location. Later, in the cloud, Gemini reads the saved contents photos and prepares the customs paperwork. One Firebase AI Logic app, two models, each where it belongs.
+**Tagline:** FireDock: on-premise AI for the warehouse. The AI runs on the phone at the dock: no server room, no upload at receiving. Gemini comes in later, at shipping, only for photos of the goods.
 
 ## Inspiration
 A forwarding warehouse takes in thousands of parcels a day for customers abroad. Each one raises two questions:
@@ -19,7 +19,9 @@ The first has to be fast and private: the label carries a customer's name and ad
 **2 · Shipment prep (cloud, later).** When a customer's parcels are ready to leave:
 - **Gemini reads each saved contents photo** through Firebase AI Logic (multimodal, JSON schema): the goods, the quantity, the condition, and whether they can go to that country.
 - **Harmonized code:** BM25 on the device retrieves 10 passages from 22,729 U.S. CBP ruling subjects in about 25 ms. Gemini must pick from those passages and cite the rulings; a pick that was not retrieved is rejected. The declaration carries the international 6-digit code.
-- **Paperwork:** one customs declaration for the shipment, with packing and labels per item, then the pick path through the shelves and the receipts marked shipped.
+- **Documents:** the app fills in a commercial invoice, a packing list (how to pack each parcel, which labels), a customs declaration and an export filing check, laid out as forms. Value, origin and signature are left for the shipper.
+- **Print:** one tap prints them on the warehouse network (AirPrint, no internet needed), or queues them in Firestore for a print station. The demo has no print-station program consuming that queue.
+- Then the shipment is picked and the receipts are marked shipped.
 
 ## How we built it (Firebase)
 - **Firebase AI Logic:**
