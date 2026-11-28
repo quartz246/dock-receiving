@@ -1327,6 +1327,56 @@ struct ContentView: View {
     }
 }
 
+extension Dock {
+    /// DOCK_DEMO_SHIFT_AUTO=1: the whole shift with no sound. Each worker line appears as text in the voice bar and runs
+    /// the same tool the spoken command runs (scan_label, inspect_box, inspect_contents, put away), then waits for the
+    /// result and holds it on screen. With DOCK_DEMO_PACKAGE=real the photos come from the Shift plan.
+    func autoShift(hold: Double, outbound: Bool) async {
+        let plan = Dock.demoPackage == "real" ? (Shift.steps() ?? []) : []
+        var parcels: [Bool] = []   // per parcel: has a contents photo
+        for st in plan { if st.kind == .label { parcels.append(false) } else if st.kind == .contents, !parcels.isEmpty { parcels[parcels.count - 1] = true } }
+        if parcels.isEmpty { parcels = [false, false] }
+        let t0 = Date()
+        log.notice("[Dock] auto shift start parcels=\(parcels.count) hold=\(hold)")
+        func worker(_ line: String) {
+            voiceHeard = line; voiceAnswer = nil; voiceSource = nil; voiceMs = nil
+            log.notice("[Dock] auto worker t=\(Engine.ms(since: t0)) ms line=\(line, privacy: .public)")
+        }
+        func pause(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        for (i, opened) in parcels.enumerated() {
+            worker(i == 0 ? "Scan the box label." : "Next one. Scan the label.")
+            let a = await sampleLabelTool(); voiceAnswer = a.chip
+            await pause(hold)
+            worker("Inspect the box.")
+            let b = await samplePackageTool(); voiceAnswer = b.chip
+            await pause(hold + 1)
+            if opened {
+                worker("I opened it. What's inside?")
+                let c = await samplePackageTool(contents: true); voiceAnswer = c.chip
+                await pause(hold + 1)
+            }
+            worker("Put it away.")
+            if step == .inspect && canPutAway { goPutAway() }
+            voiceAnswer = location.map { "\($0.zone.name) · \($0.code)" }
+            await pause(hold)
+            worker("Confirm.")
+            confirm()
+            voiceAnswer = saved.map { "Stored · \($0.code)" }
+            await pause(2.5)    // confirm() moves to the next label after 1.5 s
+            log.notice("[Dock] auto parcel \(i + 1) done zone=\(self.saved?.zone.rawValue ?? "-", privacy: .public) code=\(self.saved?.code ?? "-", privacy: .public)")
+        }
+        if outbound {
+            worker("Next shipment.")
+            handleVoice("Next shipment.")
+            await pause(hold + 2)
+            worker("All picked.")
+            handleVoice("All picked.")
+            await pause(hold)
+        }
+        log.notice("[Dock] auto shift done in \(Engine.ms(since: t0)) ms")
+    }
+}
+
 extension ContentView {
     /// Launch flags for the hands-free demo recording (inert unless set):
     /// DOCK_DEMO_TAB=receive|ship|stock|today, DOCK_DEMO_LIVE=1 (Talk to Dock ~2 s after launch), DOCK_DEMO_NOIDLE=1 (no 60 s silence close).
@@ -1341,6 +1391,11 @@ extension ContentView {
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live && Speaker.silent { log.notice("[Dock] DOCK_DEMO_LIVE ignored: no talking agents") }
+        if env["DOCK_DEMO_SHIFT_AUTO"] == "1" {
+            let hold = env["DOCK_DEMO_HOLD"].flatMap(Double.init) ?? 3.5
+            try? await Task.sleep(for: .seconds(env["DOCK_DEMO_START"].flatMap(Double.init) ?? 3))
+            await dock.autoShift(hold: hold, outbound: env["DOCK_DEMO_OUTBOUND"] == "1")
+        }
         if live && !Speaker.silent {
             try? await Task.sleep(for: .seconds(2))
             log.notice("[Dock] demo starting Talk to Dock")
