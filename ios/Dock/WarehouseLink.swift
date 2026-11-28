@@ -20,8 +20,8 @@ import VisionKit
 @Observable
 final class WarehouseLink {
     static let shared = WarehouseLink()
-    static let key = "warehouse.code"
-    static let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    nonisolated static let key = "warehouse.code"
+    nonisolated static let alphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
     private(set) var code: String? = UserDefaults.standard.string(forKey: WarehouseLink.key)
     var busy = false
