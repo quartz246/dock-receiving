@@ -230,6 +230,11 @@ final class Station {
     var prepping = false
     /// The customs declaration per shipment (suite), once every parcel is prepared.
     var declarations: [String: String] = [:]
+    /// The shipping documents per shipment (suite), filled in from what Gemini found, ready to view and print.
+    var docs: [String: [ShipDoc]] = [:]
+    /// What happened to the documents: sent to a printer on the warehouse network, or queued in Firestore.
+    var printNote: [String: String] = [:]
+    var viewing: ShipDoc?
 
     func prepState(_ p: Shipping.Parcel) -> Prep {
         if let s = prep[p.rid] { return s }
@@ -306,7 +311,11 @@ final class Station {
             }
         }
         let done = x.parcels.filter { prepState($0).state == .ready }
-        if !done.isEmpty { declarations[x.suite] = declaration(x, parcels: done) }
+        if !done.isEmpty {
+            declarations[x.suite] = declaration(x, parcels: done)
+            docs[x.suite] = buildDocs(x, parcels: done)
+            log.notice("[Dock] prep documents suite=\(x.suite, privacy: .public) n=\(self.docs[x.suite]?.count ?? 0)")
+        }
         log.notice("[Dock] prep done suite=\(x.suite, privacy: .public) ready=\(done.count)/\(x.parcels.count) in \(Engine.ms(since: t0)) ms")
     }
 
@@ -326,6 +335,140 @@ final class Station {
         }
         lines += ["", "Value and country of origin: to be filled in by the shipper"]
         return lines.joined(separator: "\n")
+    }
+}
+
+/// One shipping document, filled in by the app from the typed results. Demo data only: the shipper block says so,
+/// and value, origin and signature are left for the shipper.
+struct ShipDoc: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let note: String
+    let text: String
+}
+
+extension Station {
+    static let demoShipper = "FireDock Demo Forwarding (demo data, not a real company)"
+
+    /// Commercial invoice, packing list, customs declaration and the export filing check for one shipment.
+    func buildDocs(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) -> [ShipDoc] {
+        let country = Dock.countryFull(x.country)
+        let who = Rules.customers.first { $0.suite == x.suite }
+        let consignee = "Suite \(x.suite)" + (who.map { " · " + $0.name } ?? "") + " · " + country
+        let day = Date().formatted(date: .abbreviated, time: .omitted)
+        let ref = "S-\(x.suite)"
+        let rows = parcels.enumerated().map { n, p -> (Int, Shipping.Parcel, Prep) in (n + 1, p, prepState(p)) }
+        func lb(_ p: Shipping.Parcel) -> String { p.stock.weightLb.map { String(format: "%.1f lb", $0) } ?? "to be weighed" }
+        let total = parcels.reduce(0) { $0 + ($1.stock.weightLb ?? 0) }
+
+        var inv = ["COMMERCIAL INVOICE", "Reference: \(ref)        Date: \(day)", "",
+                   "Shipper:   \(Self.demoShipper)", "Consignee: \(consignee)", "Destination: \(country)", "",
+                   "No  Description of goods                     Qty   HS code    Weight"]
+        for (n, p, s) in rows {
+            let d = s.goods.padding(toLength: 36, withPad: " ", startingAt: 0)
+            inv.append("\(n)   \(d) \(String(s.quantity).padding(toLength: 5, withPad: " ", startingAt: 0)) \((s.hs6.isEmpty ? "to confirm" : s.hs6).padding(toLength: 10, withPad: " ", startingAt: 0)) \(lb(p))")
+        }
+        inv += ["", "Total gross weight: \(String(format: "%.1f lb", total))",
+                "Unit value, total value and currency: ____________  (to be filled in by the shipper)",
+                "Country of origin: ____________  (to be filled in by the shipper)",
+                "Reason for export: ____________", "", "Signature: ____________________   Date: ____________"]
+
+        var pack = ["PACKING LIST", "Reference: \(ref)        Date: \(day)", "Consignee: \(consignee)", ""]
+        for (n, p, s) in rows {
+            pack.append("Parcel \(n) of \(rows.count) · receipt \(p.rid) · pick from \(p.stock.code)")
+            pack.append("  Contents: \(s.goods) × \(s.quantity)")
+            pack.append("  Weight as received: \(lb(p))")
+            pack.append("  How to pack: " + (s.packing.isEmpty ? "standard single-wall box" : s.packing))
+            if !s.labels.isEmpty { pack.append("  Labels on the box: " + s.labels.joined(separator: ", ")) }
+            pack.append("")
+        }
+        pack.append("Packed by: ____________   Checked by: ____________")
+
+        var exp = ["EXPORT FILING CHECK (United States)", "Reference: \(ref)        Date: \(day)", "",
+                   "Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than",
+                   "USD 2,500, or when the goods need an export licence. The value is not known to the app.", ""]
+        for (n, _, s) in rows {
+            exp.append("\(n). \(s.goods) · HS \(s.hs6.isEmpty ? "to confirm" : s.hs6)")
+            exp.append("   Destination check for \(country): " + (s.verdict.isEmpty ? "not checked" : s.verdict) + (s.verdictNote.isEmpty ? "" : " · " + s.verdictNote))
+            exp.append("   Value of this line: ____________   EEI needed: yes / no")
+        }
+        exp += ["", "ITN or exemption citation: ____________________", "Filed by: ____________   Date: ____________"]
+
+        let decl = declarations[x.suite] ?? declaration(x, parcels: parcels)
+        return [
+            ShipDoc(id: ref + "-invoice", title: "Commercial invoice", note: "\(rows.count) line\(rows.count == 1 ? "" : "s") · value left for the shipper", text: inv.joined(separator: "\n")),
+            ShipDoc(id: ref + "-packing", title: "Packing list", note: "how to pack each parcel, labels, pick location", text: pack.joined(separator: "\n")),
+            ShipDoc(id: ref + "-customs", title: "Customs declaration", note: "HS codes with the rulings they came from", text: decl),
+            ShipDoc(id: ref + "-export", title: "Export filing check", note: "EEI threshold and destination check per line", text: exp.joined(separator: "\n")),
+        ]
+    }
+
+    /// Print on the warehouse network: AirPrint needs the local network only, no internet.
+    func printDocs(_ list: [ShipDoc], suite: String) {
+        let c = UIPrintInteractionController.shared
+        let info = UIPrintInfo(dictionary: nil)
+        info.jobName = "FireDock \(suite) · \(list.count == 1 ? list[0].title : "\(list.count) documents")"
+        info.outputType = .grayscale
+        c.printInfo = info
+        c.printingItem = DocPrint.pdf(list)
+        log.notice("[Dock] print sheet opened suite=\(suite, privacy: .public) docs=\(list.count)")
+        c.present(animated: true) { [weak self] _, done, err in
+            log.notice("[Dock] print sheet closed completed=\(done) error=\(err?.localizedDescription ?? "none", privacy: .public)")
+            if done { self?.printNote[suite] = "Sent to the printer on the warehouse network" }
+        }
+    }
+
+    /// Queue the documents in Firestore for the warehouse's print station. With no connection the write waits on the
+    /// device and syncs when the connection is back.
+    func queuePrint(_ x: Shipping.Shipment) {
+        guard let list = docs[x.suite], !list.isEmpty else { return }
+        let iso = ISO8601DateFormatter(); iso.timeZone = TimeZone(identifier: "UTC")
+        let at = iso.string(from: Date())
+        for (i, p) in x.parcels.enumerated() {
+            var f: [String: Any] = ["print_status": "queued", "print_queued_at": at, "print_docs": list.map(\.title)]
+            if i == 0 { f["shipment_docs"] = list.map { ["title": $0.title, "text": $0.text] } }
+            Cloud.updateReceipt(id: p.rid, f)
+        }
+        printNote[x.suite] = Cloud.enabled ? "Queued in Firestore for the print station · \(list.count) documents" : "Kept on this device: no Firebase configured"
+        log.notice("[Dock] print queued in Firestore suite=\(x.suite, privacy: .public) docs=\(list.count) receipts=\(x.parcels.count)")
+    }
+}
+
+/// The documents as a PDF, one page each (US Letter), for the print sheet.
+enum DocPrint {
+    static func pdf(_ list: [ShipDoc]) -> Data {
+        let page = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let body: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedSystemFont(ofSize: 9.5, weight: .regular), .foregroundColor: UIColor.black]
+        let foot: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 8), .foregroundColor: UIColor.darkGray]
+        return UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
+            for d in list {
+                ctx.beginPage()
+                (d.text as NSString).draw(in: page.insetBy(dx: 44, dy: 48), withAttributes: body)
+                ("Draft prepared by FireDock · demo data · " + d.id as NSString).draw(at: CGPoint(x: 44, y: 760), withAttributes: foot)
+            }
+        }
+    }
+}
+
+/// A document on screen, as a sheet of paper.
+struct DocSheet: View {
+    let doc: ShipDoc
+    let onPrint: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(doc.text).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.black)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                    .background(.white, in: .rect(cornerRadius: 6)).padding(12)
+            }
+            .background(Color(white: 0.16))
+            .navigationTitle(doc.title).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { Button { onPrint() } label: { Label("Print", systemImage: "printer.fill") } }
+            }
+        }
     }
 }
 
@@ -547,7 +690,7 @@ struct PrepView: View {
                         } else if let x = st.shipment(dock) {
                             shipmentCard(x)
                             ForEach(x.parcels) { p in parcelRow(p).id(p.rid) }
-                            if let d = st.declarations[x.suite] { declarationCard(d, x).id("paper") }
+                            if let list = st.docs[x.suite] { docsCard(list, x).id("paper") }
                             if st.allReady(x) { pickCard(x).id("pick") }
                         } else {
                             ContentUnavailableView("No shipment waiting", systemImage: "shippingbox", description: Text("Parcels received at the station show up here by customer."))
@@ -638,15 +781,33 @@ struct PrepView: View {
         }.card()
     }
 
-    func declarationCard(_ text: String, _ x: Shipping.Shipment) -> some View {
+    func docsCard(_ list: [ShipDoc], _ x: Shipping.Shipment) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("PAPERWORK READY", systemImage: "doc.text.fill").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.orange)
-                Spacer()
-                ShareLink(item: text) { Label("Send", systemImage: "square.and.arrow.up").font(.caption.weight(.semibold)) }
+            Label("DOCUMENTS READY", systemImage: "doc.text.fill").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.orange)
+            ForEach(list) { d in
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.richtext.fill").font(.title3).foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(d.title).font(.subheadline.weight(.semibold))
+                        Text(d.note).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button("View") { st.viewing = d }.buttonStyle(.bordered).controlSize(.small)
+                    Button { st.printDocs([d], suite: x.suite) } label: { Image(systemName: "printer.fill") }.buttonStyle(.bordered).controlSize(.small)
+                        .accessibilityLabel("Print \(d.title)")
+                }
             }
-            Text(text).font(.caption.monospaced()).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-        }.card()
+            HStack(spacing: 10) {
+                Button { st.printDocs(list, suite: x.suite) } label: { Label("Print all", systemImage: "printer.fill").frame(maxWidth: .infinity, minHeight: 40) }
+                    .buttonStyle(.borderedProminent).tint(.orange)
+                Button { st.queuePrint(x) } label: { Label("Print station", systemImage: "icloud.and.arrow.up.fill").frame(maxWidth: .infinity, minHeight: 40) }
+                    .buttonStyle(.bordered)
+            }
+            Text(st.printNote[x.suite] ?? "Print all: a printer on the warehouse network, no internet needed. Print station: queued in Firestore.")
+                .font(.caption2).foregroundStyle(st.printNote[x.suite] == nil ? Color.secondary : Color.green).fixedSize(horizontal: false, vertical: true)
+        }
+        .card()
+        .sheet(item: Bindable(st).viewing) { d in DocSheet(doc: d) { st.viewing = nil; DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { st.printDocs([d], suite: x.suite) } } }
     }
 
     func pickCard(_ x: Shipping.Shipment) -> some View {
@@ -756,7 +917,15 @@ extension Station {
         if let x = shipment(dock) {
             await prepare(x)
             await pause(hold)
-            dock.scrollTo = "paper"; await pause(hold + 2)
+            dock.scrollTo = "paper"; await pause(hold + 1)
+            if let list = docs[x.suite] {
+                viewing = list.first; await pause(hold + 2)                        // the commercial invoice, on screen
+                viewing = list.count > 1 ? list[1] : nil; await pause(hold + 1.5)   // the packing list
+                viewing = nil; await pause(1.2)
+                printDocs(list, suite: x.suite); await pause(hold + 3)              // the print sheet
+                UIPrintInteractionController.shared.dismiss(animated: true); await pause(1.2)
+                queuePrint(x); await pause(hold)
+            }
             dock.scrollTo = "pick"; await pause(hold + 2)
             if let y = shipment(dock) { ship(y, dock: dock) }
             dock.scrollTo = "top"
