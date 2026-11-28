@@ -966,23 +966,29 @@ final class Dock {
     /// The customs paperwork for this item as text, built from what Firebase AI found (code, rulings, verdict, packing, labels).
     var declaration: String? {
         guard business.customs, let i = inspection?.inspection, let l = label?.read else { return nil }
-        let code = htsPick?.hts_code ?? i.hs6
+        // An export declaration carries the 6-digit HS code, which is the same in every country. The US 10-digit
+        // line and the CBP rulings are the evidence for that classification, not the code the destination applies.
+        let hs = Self.hs6Text(htsPick?.hts_code ?? i.hs6)
         var lines = [
             "CUSTOMS DECLARATION (draft)",
             "Ship to: " + countryFull,
             "Goods: " + (i.customsDescription.isEmpty ? i.contents : i.customsDescription),
             "Quantity: \(max(i.quantity, 1))",
-            "Tariff code (HTS): " + (code.isEmpty ? "to be confirmed" : code),
+            "HS code: " + (hs.isEmpty ? "to be confirmed" : hs),
         ]
-        if let r = htsPick?.rulings, !r.isEmpty { lines.append("Supporting CBP rulings: " + r.prefix(3).joined(separator: ", ")) }
-        lines.append("Gross weight: " + (l.weight.isEmpty ? "to be weighed" : l.weight))
+        if let h = htsPick { lines.append("Classified from US tariff line " + h.hts_code + (h.rulings.isEmpty ? "" : " and CBP rulings " + h.rulings.prefix(3).joined(separator: ", "))) }
+        lines.append("Weight as received: " + (l.weight.isEmpty ? "to be weighed" : l.weight))
         lines.append("Destination check: " + (i.destinationVerdict.isEmpty ? "not checked" : i.destinationVerdict) + (i.destinationNote.isEmpty ? "" : " · " + i.destinationNote))
         if let p = packPlan { lines.append("Packaging: " + p.summary) }
         let marks = shipLabels.map(\.title)
         if !marks.isEmpty { lines.append("Labels on the box: " + marks.joined(separator: ", ")) }
-        lines.append("Carrier / tracking: " + l.carrier + " " + l.tracking)
         lines.append("Value and country of origin: to be filled in by the shipper")
         return lines.joined(separator: "\n")
+    }
+    /// "6106.20.10.10" or "610620" -> "6106.20" (the international 6 digits).
+    static func hs6Text(_ code: String) -> String {
+        let d = String(code.filter(\.isNumber).prefix(6))
+        return d.count == 6 ? d.prefix(4) + "." + d.suffix(2) : ""
     }
 
     /// HS-6 to be read by the app (clips) right after Live's inspect reply.
@@ -1519,7 +1525,11 @@ struct ContentView: View {
         .tint(Color(hex: 0x5aa9ff))
         .id(dock.business)     // area names and wording come from the business profile
         .sheet(isPresented: Bindable(dock).pickingBusiness) { BusinessPicker(dock: dock) }
-        .task { if !Business.chosen, !ProcessInfo.processInfo.environment.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_") }) { dock.pickingBusiness = true } }
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            // DOCK_DEMO_SETUP=1 shows the setup screen on launch (for a screenshot, without deleting the app)
+            if env["DOCK_DEMO_SETUP"] == "1" || (!Business.chosen && !env.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_") })) { dock.pickingBusiness = true }
+        }
         .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
         .onChange(of: dock.shipments.first?.suite) { _, _ in if dock.tab == Dock.shipTab { dock.requestPath() } }
         .sheet(isPresented: Bindable(dock).mapSheet) { MapSheet(dock: dock) }
@@ -2473,6 +2483,10 @@ struct ReceiveView: View {
             CardHeader(title: "CUSTOMS", trailing: "→ \(dock.countryName)")
             Row(key: "Goods", value: p.customsDescription)
             Row(key: "Qty", value: "\(p.quantity)")
+            if let h = dock.htsPick, !Dock.hs6Text(h.hts_code).isEmpty {
+                Row(key: "HS code", value: Dock.hs6Text(h.hts_code) + " · the international 6 digits, used on the declaration")
+                Text("US tariff lines and CBP rulings the classification rests on:").font(.caption).foregroundStyle(.secondary)
+            }
             if p.customsDescription.lowercased() == "unknown" || p.contents.lowercased() == "unknown" {
                 Label("Contents unknown: open and inspect, or ask the customer for the invoice before customs.", systemImage: "questionmark.diamond.fill")
                     .font(.footnote).foregroundStyle(.orange)
@@ -2485,7 +2499,7 @@ struct ReceiveView: View {
                                 .foregroundStyle(dock.htsPick == h ? Color(hex: 0x5aa9ff) : .secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(h.hts_code).font(.callout.monospaced().bold())
-                                Text(h.description + (h.duty_rate.map { " · duty \($0)" } ?? "")).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                                Text(h.description).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                                 if !h.rulings.isEmpty {
                                     Text("CBP " + h.rulings.prefix(3).joined(separator: ", ")).font(.caption2.monospaced()).foregroundStyle(.secondary)
                                 }
@@ -2494,9 +2508,10 @@ struct ReceiveView: View {
                         }.padding(.vertical, 6).contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }
-                Label(dock.htsAgrees ? "CBP rulings classifier agrees with Gemini HS-6" : "Rulings classifier disagrees with Gemini: check the pick",
-                      systemImage: dock.htsAgrees ? "checkmark.circle" : "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(dock.htsAgrees ? .green : .orange)
+                // Two independent reads of the goods: Gemini's HS-6 from the photo, and the CBP rulings search.
+                Label(dock.htsAgrees ? "Photo read and rulings search agree on the heading" : "Picked from the retrieved rulings; tap another line to change it",
+                      systemImage: dock.htsAgrees ? "checkmark.circle" : "doc.text.magnifyingglass")
+                    .font(.caption).foregroundStyle(dock.htsAgrees ? .green : .secondary)
             } else if dock.htsTried {
                 Text("No HTS line found: using Gemini HS-6 \(p.hs6)").font(.caption).foregroundStyle(.orange)
             }
