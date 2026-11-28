@@ -1603,21 +1603,15 @@ enum Shift {
 
     /// Which box holds which goods is staged for the video; edit shift.txt on the phone to change it, no rebuild needed.
     static let defaultPlan = """
-    # 1 sealed box -> contents unknown -> opened: apparel -> customer shelf (6110.20 8/8)
+    # Receiving station: label frame, then the contents frame (saved, analysed later at shipment prep).
+    # 1 and 2: two parcels for the same customer (VBX-86008, India) -> one shipment with two lines on the declaration
     label L03.jpg
-    box IMG_7568.jpeg
     contents IMG_7566.jpeg
-    # 2 chest freezer -> large box floor (intact 7/7, 8418.30 7/7)
+    label L03.jpg
+    contents IMG_7526.jpeg
+    # 3 a heavy parcel for another customer -> the on-device model sends it to the large box floor
     label L05.jpg
     box IMG_7539.jpeg
-    # 3 "Please point arrow UP" box -> keep upright -> opened: darbuka drums, fragile (9206.00 8/8)
-    label L07.jpg
-    box IMG_7571.jpeg
-    contents IMG_7526.jpeg
-    # 4 crushed box -> major damage -> damage cage (7/7)
-    label L04.jpg
-    box IMG_7570.jpeg
-    # oil cooler (HS flips 8409.99/8419.50) and coins (7115 vs 7118, wrong 2/3) left out: unstable answers
     """
 
     static var folder: URL {

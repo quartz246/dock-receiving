@@ -1516,8 +1516,8 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: Bindable(dock).tab) {
-            Tab("Receive", systemImage: "barcode.viewfinder", value: 0) { ReceiveView(dock: dock) }
-            Tab("Ship", systemImage: "shippingbox.and.arrow.backward", value: 3) { ShipView(dock: dock) }
+            Tab("Receiving", systemImage: "video.fill", value: 0) { StationView(dock: dock) }
+            Tab("Ship prep", systemImage: "shippingbox.and.arrow.backward", value: 3) { PrepView(dock: dock) }
                 .badge(dock.shipments.count)
             Tab("Stock", systemImage: "square.grid.3x3", value: 1) { WarehouseView(dock: dock) }
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
@@ -1528,10 +1528,10 @@ struct ContentView: View {
         .task {
             let env = ProcessInfo.processInfo.environment
             // DOCK_DEMO_SETUP=1 shows the setup screen on launch (for a screenshot, without deleting the app)
-            if env["DOCK_DEMO_SETUP"] == "1" || (!Business.chosen && !env.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_") })) { dock.pickingBusiness = true }
+            // The industrial flow is a forwarding warehouse: customers by suite, each with a destination country.
+            if dock.business != .forwarder { dock.business = .forwarder }
+            _ = env
         }
-        .onChange(of: dock.tab) { _, t in if t == Dock.shipTab { dock.announceShipment() } }
-        .onChange(of: dock.shipments.first?.suite) { _, _ in if dock.tab == Dock.shipTab { dock.requestPath() } }
         .sheet(isPresented: Bindable(dock).mapSheet) { MapSheet(dock: dock) }
         // Detail from the tabs; when the map sheet is up it presents the detail itself.
         .sheet(item: Binding(get: { dock.mapSheet ? nil : dock.detail }, set: { dock.detail = $0 })) { d in ParcelDetail(rid: d.id, dock: dock) }
@@ -1615,7 +1615,6 @@ extension ContentView {
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
         if let c = env["DOCK_DEMO_SHIPTO"], !c.isEmpty { dock.shipTo = c.uppercased() }
-        if let b = env["DOCK_DEMO_BUSINESS"].flatMap({ Business(rawValue: $0.lowercased()) }) { dock.business = b; log.notice("[Dock] demo business=\(b.rawValue, privacy: .public)") }
         if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
@@ -1623,7 +1622,7 @@ extension ContentView {
         if env["DOCK_DEMO_SHIFT_AUTO"] == "1" {
             let hold = env["DOCK_DEMO_HOLD"].flatMap(Double.init) ?? 3.5
             try? await Task.sleep(for: .seconds(env["DOCK_DEMO_START"].flatMap(Double.init) ?? 3))
-            await dock.autoShift(hold: hold, outbound: env["DOCK_DEMO_OUTBOUND"] == "1")
+            await Station.shared.autoShift(dock: dock, hold: hold, outbound: env["DOCK_DEMO_OUTBOUND"] == "1")
         }
         if live && !Speaker.silent {
             try? await Task.sleep(for: .seconds(2))
@@ -3130,9 +3129,7 @@ struct WarehouseView: View {
                     ContentUnavailableView("Nothing in stock", systemImage: "shippingbox", description: Text("Parcels appear here as soon as they are put away."))
                 }
             }
-            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Stock")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
         }
     }
 }
@@ -3144,19 +3141,18 @@ struct TodayView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section { SiteDiagram().listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
                 Section {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                         meter("\(dock.received.today.count)", "received today", "shippingbox.fill", .primary)
                         meter(dock.avgLabelRead, "avg label read", "timer", .primary)
-                        meter("\(dock.nDevice)", "on device", "iphone", .green)
-                        meter("\(dock.nCloud)", "cloud", "cloud.fill", Color(hex: 0x5aa9ff))
-                        meter("\(dock.nPII)", "labels sent to cloud", "person.badge.shield.checkmark", dock.nPII == 0 ? .green : .orange)
-                        meter(dock.queued.isEmpty ? "0" : "\(dock.queued.count)", "cloud checks queued", "tray.full", .primary)
+                        meter("\(Station.shared.cloudCallsAtReceiving)", "sent to cloud at receiving", "person.badge.shield.checkmark", Station.shared.cloudCallsAtReceiving == 0 ? .green : .orange)
+                        meter("\(dock.inventory.items.values.filter { ($0.goods ?? "").isEmpty }.count)", "waiting for shipment prep", "clock.fill", .orange)
                     }
                     .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
                     Label(dock.deviceModel, systemImage: dock.deviceReady ? "cpu.fill" : "cpu").font(.footnote).foregroundStyle(dock.deviceReady ? .green : .orange)
                 } header: { Text("Hybrid AI · since install") } footer: {
-                    Text("Labels carry names and addresses: they are read on this phone and only go to the cloud when you agree.")
+                    Text("Labels carry names and addresses: they are read on this device and never sent to the cloud.")
                 }
                 Section("Received today · this phone") {
                     if dock.received.today.isEmpty {
@@ -3181,9 +3177,7 @@ struct TodayView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) { VoiceBar(dock: dock) }
             .navigationTitle("Today")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { VoiceToggle() } }
         }
     }
 

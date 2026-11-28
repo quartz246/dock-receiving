@@ -1,0 +1,753 @@
+import SwiftUI
+import FoundationModels
+import FirebaseAILogic
+import FirebaseFirestore
+
+// FireDock, industrial flow. Two stations, two models, one Firebase AI Logic app.
+//
+//  RECEIVING STATION  (a camera fixed above the receiving table; on device only)
+//    1. label frame    -> the on-device model reads it: customer, carrier, tracking, weight
+//    2. contents frame -> saved with the receipt. It is NOT analysed here.
+//    3. location       -> the on-device model picks the zone from the label facts; code keeps the safety limits
+//                         and takes the free cell from the live inventory
+//    Nothing a model reads at receiving leaves the building: the label carries the customer's name and address.
+//
+//  SHIPMENT PREP  (later, when a customer's parcels are ready to leave; cloud)
+//    Gemini through Firebase AI Logic looks at each saved contents photo and writes the description, quantity,
+//    harmonized code (retrieval on the phone + Gemini's pick), packing, labels and the customs declaration.
+
+@MainActor
+@Observable
+final class Station {
+    static let shared = Station()
+
+    enum Phase: Int { case waiting, label, contents, placing, stored }
+    struct Saved: Hashable { let rid: String; let code: String; let zone: Zone; let seconds: Double }
+
+    // MARK: Receiving (on device)
+    var phase: Phase = .waiting
+    var labelPhoto: UIImage?
+    var contentsPhoto: UIImage?
+    var label: LabelResult?
+    var customer: Rules.Customer?
+    var damaged = false
+    var decision: Warehouse.Decision?
+    var busy: String?
+    var error: String?
+    var saved: Saved?
+    var savedCount = 0
+    var rid = ""
+    /// Model calls made at this station that went to the cloud. Stays 0 by construction; shown on the screen.
+    private(set) var cloudCallsAtReceiving = 0
+    @ObservationIgnored private var started = Date()
+    @ObservationIgnored private var gen = 0
+    let inventory = Inventory.shared
+
+    var known: Bool { customer != nil }
+    var shortName: String {
+        let parts = (customer?.name ?? label?.read.recipient ?? "").split(separator: " ").map(String.init)
+        guard let first = parts.first else { return "" }
+        if parts.count > 1, let i = parts.last?.first { return "\(first) \(i)." }
+        return first
+    }
+
+    /// The overhead camera delivered a frame: the first is the label, the second the contents.
+    func frame(_ img: UIImage) {
+        switch phase {
+        case .waiting, .stored: reset(); started = Date(); labelPhoto = img; phase = .label; readLabel(img)
+        case .label: if label != nil { contentsPhoto = img; phase = .contents; place() } else { labelPhoto = img; readLabel(img) }
+        case .contents, .placing: contentsPhoto = img
+        }
+    }
+
+    func reset() {
+        gen += 1
+        phase = .waiting; labelPhoto = nil; contentsPhoto = nil; label = nil; customer = nil; damaged = false
+        decision = nil; busy = nil; error = nil; rid = ""
+    }
+
+    private func readLabel(_ img: UIImage) {
+        guard let cg = img.uprightCG() else { return }
+        let g = gen
+        busy = "Reading the label on this device…"; error = nil
+        Task {
+            defer { if g == gen { busy = nil } }
+            do {
+                // Vision OCR + the on-device model. Engine.readLabel only falls back to Gemini on a phone with no
+                // on-device model at all; this station refuses that fallback so a label can never leave the device.
+                guard SystemLanguageModel.default.isAvailable else { throw DockError.noModel }
+                var r = try await Engine.readLabelCached(cg)
+                guard g == gen else { return }
+                var read = r.read
+                read.tracking = Rules.fixTracking(carrier: read.carrier, read.tracking)
+                let m = Rules.matchCustomer(Rules.customers, suite: read.suite, name: read.recipient)
+                switch m {
+                case .match(let c), .nameMismatch(let c): customer = c
+                case .corrected(let c, _): customer = c; read.suite = c.suite
+                case .unknown: customer = nil
+                }
+                r = LabelResult(read: read, ms: r.ms, source: r.source, ocr: r.ocr, barcodes: r.barcodes)
+                if r.source == .cloud { cloudCallsAtReceiving += 1 }
+                label = r
+                log.notice("[Dock] station label source=\(r.source.stored, privacy: .public) ms=\(r.ms) customer_on_file=\(self.known)")
+            } catch {
+                guard g == gen else { return }
+                self.error = "Label not read: \(error.localizedDescription)"
+                log.error("[Dock] station label failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+    }
+
+    static let placeInstructions = """
+    You assign a storage zone to a parcel at the receiving station of a forwarding warehouse, from its label facts only.
+    shelf: a normal parcel for a customer on file.
+    floor: a parcel of 50 lb or more, it cannot go on a shelf.
+    cage: the worker marked it damaged.
+    hold: the customer is not on file, or the label could not be matched.
+    The reason is under 10 words and uses only the facts given.
+    """
+
+    /// The zones the safety limits allow, whatever the model answers.
+    var allowed: Set<Zone> {
+        if !known { return [.hold] }
+        if damaged { return [.cage, .hold] }
+        return [.shelf, .floor]
+    }
+
+    /// The on-device model picks the zone from the label facts; code keeps the limits and finds the free cell.
+    func place() {
+        guard let l = label?.read else { return }
+        let g = gen
+        phase = .placing
+        busy = "Choosing the location on this device…"
+        if rid.isEmpty { rid = Warehouse.receiptId() }
+        let lb = Rules.pounds(l.weight)
+        let facts = [
+            "Customer on file: " + (known ? "yes" : "no"),
+            "Carrier: " + (l.carrier.isEmpty ? "unknown" : l.carrier),
+            "Weight: " + (lb.map { "\(Int($0.rounded())) lb" } ?? "not on the label"),
+            "Label says fragile: " + (l.fragile ? "yes" : "no"),
+            "Marked damaged by the worker: " + (damaged ? "yes" : "no"),
+        ].joined(separator: "\n")
+        Task {
+            defer { if g == gen { busy = nil } }
+            let t0 = Date()
+            var zone: Zone?, reason = "", by: Source?
+            if SystemLanguageModel.default.isAvailable {
+                do {
+                    let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: Self.placeInstructions)
+                    let k = try await session.respond(to: facts, generating: PlacePick.self).content
+                    zone = Zone(rawValue: k.zone); reason = k.reason; by = .onDevice
+                } catch { log.error("[Dock] station placement on-device failed: \(String(reflecting: error), privacy: .public)") }
+            }
+            guard g == gen else { return }
+            let ms = Engine.ms(since: t0)
+            let ok = allowed
+            if let z = zone, !ok.contains(z) {
+                log.error("[Dock] station placement outside the limits: zone=\(z.rawValue, privacy: .public)")
+                zone = nil
+            }
+            // No model answer, or one outside the limits: the limits themselves decide.
+            let fallback: Zone = !known ? .hold : damaged ? .cage : (lb ?? 0) >= 50 ? .floor : .shelf
+            let z = zone ?? fallback
+            var d = Warehouse.assign(zone: z, why: [zone == nil ? Self.limitReason(z) : reason], suite: l.suite, inStock: inventory.stock)
+            d.by = zone == nil ? nil : by; d.ms = ms
+            decision = d
+            log.notice("[Dock] station placement source=\(zone == nil ? "limits" : "on-device", privacy: .public) zone=\(d.zone.rawValue, privacy: .public) cell=\(d.code, privacy: .public) ms=\(ms)")
+        }
+    }
+    static func limitReason(_ z: Zone) -> String {
+        switch z { case .hold: "customer not on file"; case .cage: "marked damaged"; case .floor: "50 lb or more"; default: "customer on file" }
+    }
+
+    func toggleDamaged() { damaged.toggle(); if phase == .placing || phase == .contents { decision = nil; place() } }
+
+    /// Put away: the receipt and the contents photo are saved. The contents wait for shipment prep.
+    func store() {
+        guard let l = label?.read, let loc = decision else { return }
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; iso.timeZone = TimeZone(identifier: "UTC")
+        let at = iso.string(from: Date())
+        let lb = Rules.pounds(l.weight).map { ($0 * 10).rounded() / 10 }
+        let country = customer?.country ?? "unknown"
+        var doc: [String: Any] = [
+            "rid": rid, "suite": l.suite, "carrier": l.carrier, "tracking": l.tracking,
+            "weight_lb": lb.map { $0 as Any } ?? NSNull(),
+            "label_source": label?.source.stored ?? "", "package_source": "",
+            "condition": damaged ? "major_damage" : "not_inspected", "contents": "", "customs_description": "",
+            "prep": "pending", "destination": country, "destination_verdict": "",
+            "location": ["zone": loc.zone.rawValue, "code": loc.code], "status": loc.zone.status, "platform": "ios",
+            "placed_by": loc.by?.stored ?? "limits", "station": "receiving-01",
+            "at": at, "day": String(at.prefix(10)), "has_photo": contentsPhoto != nil,
+        ]
+        if damaged { doc["damage_marked_by_worker"] = true }
+        Cloud.saveReceipt(id: rid, doc)
+        if let photo = contentsPhoto {
+            Photos.shared.save(rid: rid, photo: photo, at: at)      // small thumbnail for the lists
+            ContentsStore.save(rid: rid, photo: photo)              // the frame Gemini will look at in shipment prep
+        }
+        inventory.add(id: rid, .init(suite: l.suite, zone: loc.zone.rawValue, code: loc.code, condition: damaged ? "major_damage" : "",
+                                    goods: nil, status: loc.zone.status, destinationVerdict: nil, weightLb: lb, at: at, destination: country))
+        ReceivedLog.shared.add(.init(id: rid, suite: l.suite, carrier: l.carrier, trackingTail: String(l.tracking.suffix(6)), zone: loc.zone.rawValue,
+                                     code: loc.code, condition: damaged ? "major_damage" : "not_inspected", labelSource: label?.source.rawValue ?? "",
+                                     packageSource: "", labelMs: label?.ms, at: Date()))
+        let secs = Date().timeIntervalSince(started)
+        saved = Saved(rid: rid, code: loc.code, zone: loc.zone, seconds: secs)
+        savedCount += 1
+        phase = .stored
+        log.notice("[Dock] station stored \(self.rid, privacy: .public) -> \(loc.code, privacy: .public) in \(String(format: "%.1f", secs), privacy: .public) s cloud_calls_at_receiving=\(self.cloudCallsAtReceiving)")
+    }
+
+    // MARK: Shipment prep (cloud)
+
+    struct Prep: Hashable {
+        enum State: Hashable { case waiting, working, ready, failed(String) }
+        var state: State = .waiting
+        var goods = ""
+        var quantity = 1
+        var hs6 = ""
+        var usLine = ""
+        var rulings: [String] = []
+        var condition = ""
+        var verdict = ""
+        var verdictNote = ""
+        var packing = ""
+        var labels: [String] = []
+        var inspectMs = 0
+        var hsMs = 0
+        var retrieved = 0
+        var retrieveMs = 0
+        /// Prepared before this session (the receipt already carries its goods).
+        var earlier = false
+    }
+    /// Demo: prepare this customer's shipment instead of the one that has waited longest.
+    var focusSuite: String?
+    func shipment(_ dock: Dock) -> Shipping.Shipment? { dock.shipments.first { $0.suite == focusSuite } ?? dock.shipments.first }
+    var prep: [String: Prep] = [:]
+    var prepping = false
+    /// The customs declaration per shipment (suite), once every parcel is prepared.
+    var declarations: [String: String] = [:]
+
+    func prepState(_ p: Shipping.Parcel) -> Prep {
+        if let s = prep[p.rid] { return s }
+        if let g = p.stock.goods, !g.isEmpty, g.lowercased() != "unknown" { return Prep(state: .ready, goods: g, earlier: true) }
+        return Prep()
+    }
+    func allReady(_ x: Shipping.Shipment) -> Bool { x.parcels.allSatisfy { prepState($0).state == .ready } }
+
+    /// Firebase AI orders the pick stops of this shipment (Gemini online, the on-device model offline).
+    func requestPath(_ x: Shipping.Shipment, dock: Dock) {
+        let base = x.stops, key = Dock.pathKey(base)
+        guard base.count >= 2, dock.aiPath[key] == nil, !dock.pathAsked.contains(key) else { return }
+        dock.pathAsked.insert(key)
+        let codes = base.map(\.code)
+        Task {
+            guard let c = await PathPlanner.decide(stops: codes) else { dock.pathAsked.remove(key); return }
+            dock.aiPath[key] = c
+            log.notice("[Dock] pick path source=\(c.source == .cloud ? "cloud" : "on-device", privacy: .public) stops=\(c.order.joined(separator: ">"), privacy: .public) ms=\(c.ms)")
+        }
+    }
+    func ship(_ x: Shipping.Shipment, dock: Dock) {
+        dock.inventory.markShipped(x.parcels.map(\.rid), suite: x.suite)
+        dock.shippedCount += 1
+        if focusSuite == x.suite { focusSuite = nil }
+        log.notice("[Dock] shipment \(x.suite, privacy: .public) picked and shipped, \(x.parcels.count) parcels")
+    }
+
+    /// Gemini looks at every saved contents photo of this shipment and prepares the paperwork.
+    func prepare(_ x: Shipping.Shipment) async {
+        guard !prepping else { return }
+        prepping = true
+        defer { prepping = false }
+        let country = Dock.countryFull(x.country)
+        let t0 = Date()
+        log.notice("[Dock] prep start suite=\(x.suite, privacy: .public) parcels=\(x.parcels.count) country=\(country, privacy: .public)")
+        for p in x.parcels where prepState(p).state != .ready {
+            var s = Prep(state: .working)
+            prep[p.rid] = s
+            guard let cg = await ContentsStore.load(rid: p.rid) else {
+                s.state = .failed("no contents photo on file"); prep[p.rid] = s
+                log.error("[Dock] prep \(p.rid, privacy: .public) no contents photo")
+                continue
+            }
+            do {
+                let r = try await Engine.inspect(cg, country: country, contents: true)
+                let i = r.inspection
+                s.goods = i.customsDescription.isEmpty || i.customsDescription.lowercased() == "unknown" ? i.contents : i.customsDescription
+                s.quantity = max(i.quantity, 1); s.condition = i.condition; s.verdict = i.destinationVerdict; s.verdictNote = i.destinationNote
+                s.inspectMs = r.ms; s.hs6 = Dock.hs6Text(i.hs6)
+                let plan = Packing.plan(i, condition: i.condition, weightLb: p.stock.weightLb, fragileLabel: false)
+                s.packing = plan.summary
+                s.labels = Rules.labels(weight: p.stock.weightLb.map { "\($0) LB" } ?? "", fragile: false, inspection: i).map(\.title)
+                prep[p.rid] = s
+                // Harmonized code: passages retrieved on the phone, Gemini picks from them and cites the rulings.
+                let h0 = Date()
+                if let h = await Hts.classify(s.goods, hs6: i.hs6) {
+                    s.hsMs = Engine.ms(since: h0); s.retrieved = h.rag.passages; s.retrieveMs = h.rag.retrieveMs
+                    if let top = h.lines.first { s.usLine = top.hts_code; s.rulings = top.rulings; s.hs6 = Dock.hs6Text(top.hts_code) }
+                }
+                s.state = .ready
+                prep[p.rid] = s
+                Cloud.updateReceipt(id: p.rid, [
+                    "prep": "ready", "package_source": "in_cloud", "condition": i.condition, "contents": i.contents, "customs_description": s.goods,
+                    "quantity": s.quantity, "hs6": s.hs6.filter(\.isNumber), "hts10": s.usLine, "hts_rulings": s.rulings,
+                    "destination_verdict": i.destinationVerdict, "pack_summary": s.packing, "labels": s.labels,
+                ])
+                var st = p.stock; st.goods = s.goods; st.destinationVerdict = i.destinationVerdict
+                inventory.add(id: p.rid, st)
+                log.notice("[Dock] prep \(p.rid, privacy: .public) goods=\(s.goods, privacy: .public) qty=\(s.quantity) hs6=\(s.hs6, privacy: .public) verdict=\(s.verdict, privacy: .public) inspect_ms=\(s.inspectMs) hs_ms=\(s.hsMs)")
+            } catch {
+                s.state = .failed(error.localizedDescription); prep[p.rid] = s
+                log.error("[Dock] prep \(p.rid, privacy: .public) failed: \(String(reflecting: error), privacy: .public)")
+            }
+        }
+        let done = x.parcels.filter { prepState($0).state == .ready }
+        if !done.isEmpty { declarations[x.suite] = declaration(x, parcels: done) }
+        log.notice("[Dock] prep done suite=\(x.suite, privacy: .public) ready=\(done.count)/\(x.parcels.count) in \(Engine.ms(since: t0)) ms")
+    }
+
+    /// The export declaration: the international 6-digit code per line. The US line and the rulings are the evidence.
+    func declaration(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) -> String {
+        var lines = ["CUSTOMS DECLARATION (draft)", "Consignee suite: \(x.suite)", "Ship to: " + Dock.countryFull(x.country), ""]
+        for (n, p) in parcels.enumerated() {
+            let s = prepState(p)
+            lines.append("\(n + 1). \(s.goods)" + (s.earlier ? "" : " × \(s.quantity)"))
+            if s.earlier { lines.append("   Prepared earlier: code and packing are on the receipt \(p.rid)"); continue }
+            lines.append("   HS code: " + (s.hs6.isEmpty ? "to be confirmed" : s.hs6)
+                         + (s.usLine.isEmpty ? "" : " · from US line \(s.usLine)" + (s.rulings.isEmpty ? "" : ", CBP rulings " + s.rulings.prefix(2).joined(separator: ", "))))
+            if let w = p.stock.weightLb { lines.append("   Weight as received: \(String(format: "%.1f", w)) lb") }
+            if !s.packing.isEmpty { lines.append("   Packing: " + s.packing) }
+            if !s.labels.isEmpty { lines.append("   Labels: " + s.labels.joined(separator: ", ")) }
+            if !s.verdict.isEmpty { lines.append("   Destination check: " + s.verdict + (s.verdictNote.isEmpty ? "" : " · " + s.verdictNote)) }
+        }
+        lines += ["", "Value and country of origin: to be filled in by the shipper"]
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// The contents frames, kept on the station at full working size until shipment prep sends them to Gemini.
+enum ContentsStore {
+    static var folder: URL {
+        let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("contents", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+    @MainActor static func save(rid: String, photo: UIImage) {
+        guard let cg = photo.uprightCG(maxSide: 1280) else { return }
+        let url = folder.appendingPathComponent(rid + ".jpg")
+        Task.detached(priority: .utility) {
+            if let d = UIImage(cgImage: cg).jpegData(compressionQuality: 0.8) {
+                try? d.write(to: url, options: .atomic)
+                log.notice("[Dock] contents photo \(rid, privacy: .public) kept on the station, \(d.count / 1024) KB")
+            }
+        }
+    }
+    /// The frame saved at receiving; if this device did not receive the parcel, the thumbnail from Firestore.
+    @MainActor static func load(rid: String) async -> CGImage? {
+        if let img = UIImage(contentsOfFile: folder.appendingPathComponent(rid + ".jpg").path), let cg = img.uprightCG(maxSide: 1280) { return cg }
+        if let e = Photos.shared.cache[rid] { return e.image.cgImage }
+        guard Cloud.enabled, let snap = try? await Firestore.firestore().collection("photos").document(rid).getDocument(),
+              let jpg = snap.data()?["jpg"] as? String, let d = Data(base64Encoded: jpg), let img = UIImage(data: d) else { return nil }
+        return img.cgImage
+    }
+}
+
+// MARK: - Receiving station screen
+
+struct StationView: View {
+    let dock: Dock
+    @State private var st = Station.shared
+    @State private var showCamera = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    header
+                    cameraFrame
+                    stage(1, "LABEL", done: st.label != nil, active: st.phase == .label) { labelStage }
+                    stage(2, "CONTENTS", done: st.contentsPhoto != nil, active: st.phase == .label && st.label != nil) { contentsStage }
+                    stage(3, "LOCATION", done: st.decision != nil, active: st.phase == .placing) { locationStage }
+                    if let e = st.error { Text(e).font(.footnote).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading) }
+                    controls
+                }
+                .padding(14)
+            }
+            .navigationTitle("Receiving")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if st.phase != .waiting { Button { st.reset() } label: { Image(systemName: "arrow.counterclockwise") }.accessibilityLabel("Start over") }
+                }
+            }
+            .sheet(isPresented: $showCamera) { CameraPicker { img in st.frame(img) }.ignoresSafeArea() }
+            .sensoryFeedback(.success, trigger: st.savedCount)
+        }
+    }
+
+    var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "video.fill").font(.title3).foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("STATION 01 · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
+                Text("On device only · Firebase AI Logic").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("\(st.cloudCallsAtReceiving)").font(.title2.monospacedDigit().weight(.heavy)).foregroundStyle(st.cloudCallsAtReceiving == 0 ? .green : .orange)
+                Text("SENT TO CLOUD").font(.system(size: 9, weight: .heavy)).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12).background(Color.green.opacity(0.10), in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.green.opacity(0.45), lineWidth: 1))
+    }
+
+    /// What the overhead camera sees: the label frame, then the contents frame.
+    var cameraFrame: some View {
+        let photo = st.contentsPhoto ?? st.labelPhoto
+        return ZStack {
+            RoundedRectangle(cornerRadius: 14).fill(.black)
+            if let photo {
+                Image(uiImage: photo).resizable().scaledToFit().clipShape(.rect(cornerRadius: 14))
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "shippingbox").font(.system(size: 44)).foregroundStyle(.secondary)
+                    Text("Place the parcel under the camera, label up").font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            // viewfinder corners
+            GeometryReader { g in
+                let w = g.size.width, h = g.size.height, L: CGFloat = 26, m: CGFloat = 10
+                Path { p in
+                    let corners: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [(m, m, 1, 1), (w - m, m, -1, 1), (m, h - m, 1, -1), (w - m, h - m, -1, -1)]
+                    for (x, y, dx, dy) in corners {
+                        p.move(to: CGPoint(x: x + L * dx, y: y)); p.addLine(to: CGPoint(x: x, y: y)); p.addLine(to: CGPoint(x: x, y: y + L * dy))
+                    }
+                }.stroke(Color.green.opacity(0.9), lineWidth: 3)
+            }
+            VStack {
+                HStack {
+                    Text(st.contentsPhoto != nil ? "FRAME 2 · CONTENTS" : st.labelPhoto != nil ? "FRAME 1 · LABEL" : "LIVE")
+                        .font(.caption2.weight(.heavy)).padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.7), in: .capsule)
+                    Spacer()
+                    if let b = st.busy {
+                        HStack(spacing: 6) { ProgressView().controlSize(.small).tint(.white); Text(b).font(.caption2.weight(.semibold)) }
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.7), in: .capsule)
+                    }
+                }
+                Spacer()
+            }.padding(16)
+        }
+        .aspectRatio(4 / 3, contentMode: .fit)
+    }
+
+    func stage<V: View>(_ n: Int, _ title: String, done: Bool, active: Bool, @ViewBuilder _ content: () -> V) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: done ? "checkmark.circle.fill" : "\(n).circle").font(.title2)
+                .foregroundStyle(done ? Color.green : active ? Color.white : Color.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+                content()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(done ? 0.07 : 0.03), in: .rect(cornerRadius: 14))
+    }
+
+    func deviceTag(_ ms: Int?) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "cpu.fill").font(.system(size: 9, weight: .bold))
+            Text("On device · Firebase AI Logic" + (ms.map { " · " + String(format: "%.1f s", Double($0) / 1000) } ?? "")).font(.system(size: 10, weight: .bold))
+        }.foregroundStyle(.green)
+    }
+
+    @ViewBuilder var labelStage: some View {
+        if let l = st.label {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(l.read.suite.isEmpty ? "No suite" : l.read.suite).font(.title3.monospaced().weight(.heavy))
+                Text(st.known ? st.shortName : "not on file").font(.subheadline.weight(.semibold)).foregroundStyle(st.known ? Color.primary : Color.orange)
+                if let c = st.customer?.country { Text("→ " + Dock.countryFull(c)).font(.subheadline).foregroundStyle(.secondary) }
+            }
+            Text([l.read.carrier, l.read.tracking.isEmpty ? "" : "…" + String(l.read.tracking.suffix(6)), l.read.weight].filter { !$0.isEmpty }.joined(separator: " · "))
+                .font(.caption.monospaced()).foregroundStyle(.secondary)
+            deviceTag(l.ms)
+        } else {
+            Text("Customer, carrier, tracking and weight, read on this device.").font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var contentsStage: some View {
+        if st.contentsPhoto != nil {
+            Text("Photo saved with the receipt").font(.subheadline.weight(.semibold))
+            Label("Not analysed here. Gemini reads it at shipment prep.", systemImage: "clock.fill").font(.caption).foregroundStyle(.orange)
+        } else {
+            Text("Open the box under the camera. The photo is saved, not analysed.").font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var locationStage: some View {
+        if let d = st.decision {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(d.code).font(.system(size: 44, weight: .heavy, design: .monospaced)).foregroundStyle(d.zone.color).minimumScaleFactor(0.5).lineLimit(1)
+                Text(d.zone.name).font(.subheadline.weight(.semibold))
+            }
+            Text(d.why.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+            if d.by == .onDevice { deviceTag(d.ms) } else { Text("Set by the safety limits").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary) }
+        } else {
+            Text("The on-device model picks the zone. The free cell comes from live inventory.").font(.subheadline).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var controls: some View {
+        if st.phase == .stored, let s = st.saved {
+            VStack(spacing: 6) {
+                Label("\(s.rid) stored at \(s.code)", systemImage: "checkmark.seal.fill").font(.headline).foregroundStyle(.green)
+                Text(String(format: "%.0f s at the station · contents wait for shipment prep", s.seconds)).font(.caption).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity).padding(.vertical, 6)
+            Button { st.reset() } label: { Label("Next parcel", systemImage: "arrow.right") }.buttonStyle(BigButton())
+        } else if st.decision != nil {
+            HStack(spacing: 10) {
+                Button { st.toggleDamaged() } label: { Label(st.damaged ? "Damaged" : "Mark damaged", systemImage: "exclamationmark.triangle") }
+                    .buttonStyle(BigButton(color: Zone.cage.color, prominent: st.damaged))
+                Button { st.store() } label: { Label("Store", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton(color: .green))
+            }
+        } else {
+            Button { showCamera = true } label: { Label(st.label == nil ? "Capture label" : "Capture contents", systemImage: "camera.fill") }
+                .buttonStyle(BigButton()).disabled(st.busy != nil)
+        }
+        Text("\(dock.received.today.count) parcels received today").font(.caption2).foregroundStyle(.secondary)
+    }
+}
+
+// MARK: - Shipment prep screen
+
+struct PrepView: View {
+    let dock: Dock
+    @State private var st = Station.shared
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 12) {
+                        header.id("top")
+                        if let x = st.shipment(dock) {
+                            shipmentCard(x)
+                            ForEach(x.parcels) { p in parcelRow(p).id(p.rid) }
+                            if let d = st.declarations[x.suite] { declarationCard(d, x).id("paper") }
+                            if st.allReady(x) { pickCard(x).id("pick") }
+                        } else {
+                            ContentUnavailableView("No shipment waiting", systemImage: "shippingbox", description: Text("Parcels received at the station show up here by customer."))
+                        }
+                    }
+                    .padding(14)
+                }
+                .onChange(of: dock.scrollTo) { _, id in if let id { withAnimation(.easeInOut(duration: 0.6)) { proxy.scrollTo(id, anchor: .top) }; dock.scrollTo = nil } }
+            }
+            .navigationTitle("Shipment prep")
+            .navigationBarTitleDisplayMode(.inline)
+            .sensoryFeedback(.success, trigger: dock.shippedCount)
+        }
+    }
+
+    var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cloud.fill").font(.title3).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("SHIPMENT PREP · CLOUD").font(.caption.weight(.heavy)).tracking(0.6)
+                Text("Gemini · Firebase AI Logic reads the saved contents photos").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(12).background(Color.orange.opacity(0.10), in: .rect(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+    }
+
+    func shipmentCard(_ x: Shipping.Shipment) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(x.suite).font(.title2.monospaced().weight(.heavy))
+                Spacer()
+                Text("→ " + Dock.countryFull(x.country)).font(.headline)
+            }
+            Text("\(x.parcels.count) parcel\(x.parcels.count == 1 ? "" : "s") · " + String(format: "%.0f lb", x.lb) + " · waiting longest").font(.caption).foregroundStyle(.secondary)
+            if !st.allReady(x) {
+                Button { Task { await st.prepare(x) } } label: {
+                    Label(st.prepping ? "Gemini is reading the contents…" : "Prepare shipment", systemImage: "wand.and.stars")
+                }.buttonStyle(BigButton(color: .orange)).disabled(st.prepping)
+            }
+        }.card()
+    }
+
+    func cloudTag(_ text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "cloud.fill").font(.system(size: 9, weight: .bold))
+            Text(text).font(.system(size: 10, weight: .bold))
+        }.foregroundStyle(.orange)
+    }
+
+    func parcelRow(_ p: Shipping.Parcel) -> some View {
+        let s = st.prepState(p)
+        return HStack(alignment: .top, spacing: 12) {
+            ParcelThumb(rid: p.rid, width: 96, height: 72, alwaysTile: true)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(p.stock.code).font(.caption.monospaced().weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
+                        .foregroundStyle(.black).background((Zone(rawValue: p.stock.zone) ?? .shelf).color, in: .rect(cornerRadius: 5))
+                    Text(p.rid).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                }
+                switch s.state {
+                case .waiting:
+                    Label("Contents photo saved at receiving. Not analysed yet.", systemImage: "clock.fill").font(.caption).foregroundStyle(.secondary)
+                case .working:
+                    HStack(spacing: 6) { ProgressView().controlSize(.small); Text(s.goods.isEmpty ? "Gemini is reading the photo…" : "Finding the harmonized code…").font(.caption) }
+                    if !s.goods.isEmpty { Text("\(s.goods) × \(s.quantity)").font(.subheadline.weight(.semibold)) }
+                case .failed(let why):
+                    Label(why, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                case .ready where s.earlier:
+                    Text(s.goods).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    Text("Prepared earlier").font(.caption).foregroundStyle(.secondary)
+                case .ready:
+                    Text("\(s.goods) × \(s.quantity)").font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text("HS " + (s.hs6.isEmpty ? "?" : s.hs6)).font(.subheadline.monospaced().weight(.heavy)).foregroundStyle(.orange)
+                        if s.verdict == "prohibited" || s.verdict == "restricted" { Text(s.verdict.uppercased()).font(.caption2.weight(.heavy)).foregroundStyle(.red) }
+                    }
+                    if !s.packing.isEmpty { Text(s.packing).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    cloudTag("Gemini · Firebase AI Logic · photo " + String(format: "%.1f s", Double(s.inspectMs) / 1000))
+                    if s.retrieved > 0 {
+                        Text("HS: \(s.retrieved) passages retrieved on the phone in \(s.retrieveMs) ms, Gemini picked" + (s.rulings.first.map { ", ruling \($0)" } ?? ""))
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }.card()
+    }
+
+    func declarationCard(_ text: String, _ x: Shipping.Shipment) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("PAPERWORK READY", systemImage: "doc.text.fill").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.orange)
+                Spacer()
+                ShareLink(item: text) { Label("Send", systemImage: "square.and.arrow.up").font(.caption.weight(.semibold)) }
+            }
+            Text(text).font(.caption.monospaced()).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }.card()
+    }
+
+    func pickCard(_ x: Shipping.Shipment) -> some View {
+        let stops = dock.stops(x), choice = dock.pathChoice(x)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("PICK PATH").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+            WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }))
+            HStack(spacing: 6) {
+                ForEach(Array(stops.enumerated()), id: \.element.id) { i, s in
+                    if i > 0 { Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary) }
+                    Text(s.code).font(.subheadline.monospaced().weight(.bold)).padding(.horizontal, 8).padding(.vertical, 4)
+                        .foregroundStyle(.black).background((Zone(rawValue: s.zone) ?? .shelf).color, in: .rect(cornerRadius: 6))
+                }
+            }
+            if let c = choice {
+                HStack(spacing: 4) {
+                    Image(systemName: c.source == .cloud ? "cloud.fill" : "cpu.fill").font(.system(size: 9, weight: .bold))
+                    Text((c.source == .cloud ? "Gemini" : "On device") + " · Firebase AI Logic · " + String(format: "%.1f s", Double(c.ms) / 1000) + " · " + c.reason).font(.system(size: 10, weight: .bold))
+                }.foregroundStyle(c.source == .cloud ? .orange : .green)
+            }
+            Button { st.ship(x, dock: dock) } label: { Label("All picked · ship it", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton(color: .green))
+        }
+        .card()
+        .task(id: x.suite) { st.requestPath(x, dock: dock) }
+    }
+}
+
+// MARK: - The site at a glance (Today tab): which model sees what, and when
+
+struct SiteDiagram: View {
+    func node(_ icon: String, _ title: String, _ sub: String, _ color: Color) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.title3).foregroundStyle(color)
+            Text(title).font(.system(size: 11, weight: .heavy)).multilineTextAlignment(.center)
+            Text(sub).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
+        .background(color.opacity(0.12), in: .rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(color.opacity(0.5), lineWidth: 1))
+    }
+    var arrow: some View { Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.secondary) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("HOW THIS SITE RUNS").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+            Text("AT RECEIVING · ON DEVICE").font(.system(size: 10, weight: .heavy)).foregroundStyle(.green)
+            HStack(spacing: 6) {
+                node("video.fill", "Overhead camera", "label + contents frame", .green); arrow
+                node("cpu.fill", "On-device model", "reads label, picks location", .green); arrow
+                node("square.grid.3x3.fill", "Shelf", "receipt in Firestore", .green)
+            }
+            Text("AT SHIPMENT PREP · CLOUD").font(.system(size: 10, weight: .heavy)).foregroundStyle(.orange)
+            HStack(spacing: 6) {
+                node("photo.fill", "Saved contents photo", "no name, no address", .orange); arrow
+                node("cloud.fill", "Gemini", "goods, HS code, packing", .orange); arrow
+                node("doc.text.fill", "Paperwork", "declaration, pick path", .orange)
+            }
+            Text("The label is the only thing with a customer's name and address on it, so it is the only thing that never leaves the device.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.card()
+    }
+}
+
+// MARK: - Demo driver: a whole shift with no taps (DOCK_DEMO_SHIFT_AUTO=1)
+
+extension Station {
+    /// Each parcel of the Shift plan goes under the "camera" (label frame, then the contents frame, or the box frame
+    /// when the plan has no contents photo), is placed on device and stored. Then shipment prep runs in the cloud.
+    func autoShift(dock: Dock, hold: Double, outbound: Bool) async {
+        func pause(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        func settle(_ done: @escaping () -> Bool, max: Double = 30) async {
+            let t0 = Date()
+            while !done() && Date().timeIntervalSince(t0) < max { try? await Task.sleep(for: .milliseconds(150)) }
+        }
+        var parcels: [(label: String, contents: String?)] = []
+        for s in Shift.steps() ?? [] {
+            switch s.kind {
+            case .label: parcels.append((s.file, nil))
+            case .box: if !parcels.isEmpty, parcels[parcels.count - 1].contents == nil { parcels[parcels.count - 1].contents = s.file }
+            case .contents: if !parcels.isEmpty { parcels[parcels.count - 1].contents = s.file }
+            }
+        }
+        log.notice("[Dock] station auto shift start parcels=\(parcels.count) hold=\(hold)")
+        dock.tab = 0
+        for (i, p) in parcels.enumerated() {
+            guard let labelImg = Shift.image(p.label) else { log.error("[Dock] station auto: missing \(p.label, privacy: .public)"); continue }
+            reset(); await pause(1.2)
+            frame(labelImg)
+            await settle { self.label != nil || self.error != nil }
+            await pause(hold)
+            if label == nil { continue }
+            if let c = p.contents, let img = Shift.image(c) { frame(img) } else { phase = .contents; place() }
+            await settle { self.decision != nil }
+            await pause(hold)
+            store()
+            await pause(hold * 0.8)
+            log.notice("[Dock] station auto parcel \(i + 1) stored code=\(self.saved?.code ?? "-", privacy: .public)")
+        }
+        let firstSuite = ReceivedLog.shared.today.last?.suite
+        reset()
+        guard outbound else { return }
+        await pause(1)
+        // the shipment of a customer whose parcel just came in, so the prep runs on a photo saved a minute ago
+        focusSuite = ProcessInfo.processInfo.environment["DOCK_DEMO_PREP_SUITE"] ?? firstSuite
+        dock.tab = Dock.shipTab
+        await pause(hold)
+        if let x = shipment(dock) {
+            await prepare(x)
+            await pause(hold)
+            dock.scrollTo = "paper"; await pause(hold + 2)
+            dock.scrollTo = "pick"; await pause(hold + 2)
+            if let y = shipment(dock) { ship(y, dock: dock) }
+            await pause(hold)
+        }
+        log.notice("[Dock] station auto shift done")
+    }
+}
