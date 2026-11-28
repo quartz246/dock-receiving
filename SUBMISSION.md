@@ -1,28 +1,25 @@
 # FireDock: Devpost submission text (#BuildHybridAI)
 
-**Tagline:** Ship abroad without the paperwork headache. FireDock works out the item, the harmonized code, the packing and the labels from a photo, with Firebase AI Logic: private things on the phone, pixels to Gemini, and it keeps working with no signal.
+**Tagline:** The label stays on the floor. The paperwork writes itself. At the receiving station FireDock runs on the device only: it reads the label and picks the location. Later, in the cloud, Gemini reads the saved contents photos and prepares the customs paperwork. One Firebase AI Logic app, two models, each where it belongs.
 
 ## Inspiration
-For a small business, shipping abroad is not hard because of the box. It is hard because of the paperwork:
-- what is this item, officially?
-- what is its harmonized (HS) code?
-- can it go to that country?
-- how must it be packed, and which labels go on the box?
+A forwarding warehouse takes in thousands of parcels a day for customers abroad. Each one raises two questions:
+- right now: whose is it, and where does it go?
+- later: what is inside, what is its harmonized (HS) code, and what goes on the customs declaration?
 
-Today that is typed by hand from a label, looked up in a tariff book, and guessed. Mistakes mean a parcel held at customs or sent back.
+The first has to be fast and private: the label carries a customer's name and address. The second needs a strong model, and nobody should wait for it at the dock.
 
 ## What it does
-You tell FireDock what you run (online seller, shop, cafe or forwarder) and where you ship. Then, per parcel:
-- **Label (on device):** the shipping label is read on the iPhone through Firebase AI Logic's on-device path. Names, addresses and tracking numbers are never typed and never sent to the cloud ("labels sent to cloud: 0").
-- **Package assessment (Gemini, multimodal):** the box photo goes to Gemini 3.1 Flash-Lite through Firebase AI Logic with a JSON schema. It returns the condition, the contents, the size and the handling.
-  - If nothing outside says what is inside, FireDock says so and asks for the box to be opened, then reads the contents photo.
-- **Harmonized code (retrieval on the phone + Gemini):** BM25 on the phone retrieves 10 passages from 22,729 U.S. CBP ruling subjects in about 20 ms. Gemini must pick from those passages and cite the rulings; a pick that was not retrieved is rejected.
-  - The export paperwork carries the international 6-digit HS code. The U.S. line and the rulings are shown as the evidence.
-- **Destination check:** whether the item can go to the chosen country.
-- **Customs declaration, drafted:** goods description, quantity, HS code, weight, how to pack it, and which labels go on the box (for example a double-wall box, void fill and a fragile label for hand drums).
-- **Where it waits (Firebase AI decides):** Gemini chooses the place for the parcel and gives its reason; the on-device model takes over when the cloud is unavailable. Code keeps the safety limits and takes the free cell from live Firestore inventory.
-- **Damage claim:** for a damaged parcel, a claim to the carrier or sender is drafted from the inspection.
-- **Hybrid handoff:** with no signal, or when the cloud times out, the same request runs on the phone. The result is marked preliminary and checked again when the phone is back online.
+**1 · Receiving station (on device only).** A camera sits above the receiving table.
+- **Frame 1, the label:** read on the device through Firebase AI Logic's on-device path (text recognition + the on-device model, typed output): customer, carrier, tracking, weight. It never leaves the device.
+- **Frame 2, the contents:** the photo is saved with the receipt. It is not analysed here.
+- **Location:** the same on-device model picks the zone from the label facts. Code keeps hard limits (unknown customer → hold, marked damaged → cage, 50 lb or more → floor) and takes the free cell from live Firestore inventory.
+- The screen carries a counter: **sent to cloud at receiving: 0**.
+
+**2 · Shipment prep (cloud, later).** When a customer's parcels are ready to leave:
+- **Gemini reads each saved contents photo** through Firebase AI Logic (multimodal, JSON schema): the goods, the quantity, the condition, and whether they can go to that country.
+- **Harmonized code:** BM25 on the device retrieves 10 passages from 22,729 U.S. CBP ruling subjects in about 25 ms. Gemini must pick from those passages and cite the rulings; a pick that was not retrieved is rejected. The declaration carries the international 6-digit code.
+- **Paperwork:** one customs declaration for the shipment, with packing and labels per item, then the pick path through the shelves and the receipts marked shipped.
 
 ## How we built it (Firebase)
 - **Firebase AI Logic:**
@@ -32,27 +29,25 @@ You tell FireDock what you run (online seller, shop, cafe or forwarder) and wher
 - **Firestore:** receipts, photos and inventory, with security rules and offline writes that sync later.
 - **Stack:** SwiftUI. The HS index is bundled in the app (`hts_rag.json`).
 
-## Measured on an iPhone, real boxes (Nov 28 2026)
+## Measured on an iPhone, real items (Nov 28 2026)
 
 | Step | Path | Time |
 |---|---|---|
-| Label read | on device | 2.7–4.9 s |
-| Package assessment | Gemini | 2–8.8 s |
-| HS retrieval | on device | 11–34 ms |
-| HS pick | Gemini | 1.2–3.6 s |
-| Placement decision | Gemini | 0.8–8 s |
-| Pick path | Gemini | 0.9–1.4 s |
-| Firestore receipt write | | 179–316 ms |
-
-In one recorded take the cloud call timed out after 20 s and the same request was answered on the phone.
+| Label read | on device | 2.5–4.5 s |
+| Location pick | on device | 1.2–1.4 s |
+| Parcel at the station, label to stored | on device | 9–13 s, 0 cloud calls |
+| Contents photo | Gemini | 2.1–3.6 s |
+| HS retrieval | on device | 24–27 ms |
+| HS pick | Gemini | 1.1–14.7 s (slow runs triggered a second, hedged request) |
+| Shipment of 2 parcels, prep | Gemini | 7–29 s |
 
 ## Challenges
+- **The on-device model made a wrong call.** It sent an 11.9 lb parcel to the large-box floor. Weight became a hard limit in code; the model chooses only inside the limits.
 - **Grounding.** A free-form HS guess is not good enough for customs. Retrieval plus the reject rule replaced it.
-- **Export, not import.** The first version put a U.S. 10-digit import line and a U.S. duty rate on an export form. The declaration now carries the international HS-6 and no U.S. duty.
-- **Privacy.** The label is the one thing with a customer's name and address on it, so it is the one thing that never leaves the phone.
+- **Privacy.** The label is the one thing with a name and address on it, so it is the one thing no cloud model ever sees.
 
 ## What's next
-Carrier label printing, destination duty estimates, and Android with Gemini Nano.
+A fixed camera with automatic frame capture, carrier label printing, destination duty estimates, and Android with Gemini Nano.
 
 ## Built with
 swift, swiftui, firebase-ai-logic, gemini, foundation-models, app-check, firestore, firebase-auth
