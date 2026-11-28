@@ -1617,9 +1617,6 @@ enum Shift {
     # 4 crushed box -> major damage -> damage cage (7/7)
     label L04.jpg
     box IMG_7570.jpeg
-    # 5 real USPS label (recipient blurred) -> read on the phone -> suite not readable -> compliance hold
-    label IMG_7532_label_blurred.jpeg
-    box IMG_7532_label_blurred.jpeg
     # oil cooler (HS flips 8409.99/8419.50) and coins (7115 vs 7118, wrong 2/3) left out: unstable answers
     """
 
