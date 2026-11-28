@@ -31,6 +31,8 @@ final class Station {
     var label: LabelResult?
     var customer: Rules.Customer?
     var damaged = false
+    /// Shown in the Receiving header; set in Settings.
+    var stationName: String = StationSettings.name { didSet { StationSettings.name = stationName.isEmpty ? "STATION 01" : stationName } }
     var decision: Warehouse.Decision?
     var busy: String?
     var error: String?
@@ -456,6 +458,12 @@ extension Station {
             }
             Cloud.updateReceipt(id: p.rid, f)
         }
+        if let first = list.first {
+            let name = Rules.customers.first { $0.suite == x.suite }?.name ?? ""
+            let queued = name.isEmpty ? first.text : first.text.replacingOccurrences(of: name, with: "(name on file)")
+            let line = queued.split(separator: "\n").first { $0.hasPrefix("Consignee") }.map(String.init) ?? "-"
+            log.notice("[Dock] print queued consignee line as written to Firestore: \(line, privacy: .public) (customer name present: \(!name.isEmpty && queued.contains(name)))")
+        }
         printNote[x.suite] = Cloud.enabled ? "Queued in Firestore for the print station · \(list.count) documents" : "Kept on this device: no Firebase configured"
         log.notice("[Dock] print queued in Firestore suite=\(x.suite, privacy: .public) docs=\(list.count) receipts=\(x.parcels.count)")
     }
@@ -637,7 +645,7 @@ struct StationView: View {
         HStack(spacing: 10) {
             Image(systemName: "video.fill").font(.title3).foregroundStyle(.green)
             VStack(alignment: .leading, spacing: 1) {
-                Text("\(StationSettings.name) · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
+                Text("\(st.stationName) · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
                 Text("On device only · Firebase AI Logic").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()

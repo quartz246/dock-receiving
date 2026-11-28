@@ -1612,7 +1612,7 @@ extension ContentView {
         let env = ProcessInfo.processInfo.environment
         let tab = env["DOCK_DEMO_TAB"]?.lowercased(), live = env["DOCK_DEMO_LIVE"] == "1", noIdle = env["DOCK_DEMO_NOIDLE"] == "1"
         let pkg = env["DOCK_DEMO_PACKAGE"]?.lowercased()
-        guard tab != nil || live || noIdle || pkg != nil || env["DOCK_DEMO_BUSINESS"] != nil else { return }
+        guard env.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_") }) else { return }
         log.notice("[Dock] demo flags tab=\(tab ?? "-", privacy: .public) live=\(live) noidle=\(noIdle) package=\(pkg ?? "-", privacy: .public)")
         Dock.demoPackage = pkg
         if let c = env["DOCK_DEMO_SHIPTO"], !c.isEmpty { dock.shipTo = c.uppercased() }
@@ -1620,6 +1620,7 @@ extension ContentView {
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live && Speaker.silent { log.notice("[Dock] DOCK_DEMO_LIVE ignored: no talking agents") }
+        await SettingsDemo.run(dock)      // Settings checks first (inert without their flags)
         if env["DOCK_DEMO_SHIFT_AUTO"] == "1" {
             let hold = env["DOCK_DEMO_HOLD"].flatMap(Double.init) ?? 3.5
             try? await Task.sleep(for: .seconds(env["DOCK_DEMO_START"].flatMap(Double.init) ?? 3))

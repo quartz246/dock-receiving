@@ -86,12 +86,15 @@ final class PrinterChoice {
     var name: String? = UserDefaults.standard.string(forKey: "printer.name")
     var url: URL? = UserDefaults.standard.url(forKey: "printer.url")
     var note: String?
+    @ObservationIgnored var picker: UIPrinterPickerController?
 
     /// The system printer picker: lists the AirPrint printers on the network this device is on.
     func choose() {
         let picker = UIPrinterPickerController(initiallySelectedPrinter: url.map { UIPrinter(url: $0) })
+        self.picker = picker
         picker.present(animated: true) { [weak self] c, picked, err in
             guard let self else { return }
+            self.picker = nil
             if let err { self.note = err.localizedDescription; return }
             guard picked, let p = c.selectedPrinter else { return }
             self.url = p.url; self.name = p.displayName
@@ -128,7 +131,6 @@ struct SettingsView: View {
     @State private var station = Station.shared
     @State private var email = ""
     @State private var password = ""
-    @State private var stationName = StationSettings.name
 
     var body: some View {
         NavigationStack {
@@ -176,8 +178,7 @@ struct SettingsView: View {
                 }
 
                 Section("Receiving station") {
-                    TextField("Station name", text: $stationName).textInputAutocapitalization(.characters)
-                        .onChange(of: stationName) { _, v in StationSettings.name = v.isEmpty ? "STATION 01" : v }
+                    TextField("Station name", text: Bindable(station).stationName).textInputAutocapitalization(.characters)
                     LabeledContent("Sent to the cloud at receiving", value: "\(station.cloudCallsAtReceiving)")
                     LabeledContent("On-device model", value: dock.deviceReady ? "ready" : "not available")
                 }
@@ -186,5 +187,66 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .task { account.listen() }
+    }
+}
+
+
+// MARK: - Hands-free Settings checks (launch flags; nothing runs without them)
+//
+// DOCK_DEMO_SETTINGS=1                 open the Settings tab
+// DOCK_DEMO_STATION_NAME="DOCK A"      set the station name, show Receiving so the header is visible
+// DOCK_DEMO_PRINTER_PICKER=1           open the system printer picker for 6 s, then dismiss it
+// DOCK_DEMO_ACCOUNT_EMAIL / _PASSWORD  create the account (or sign in if it exists); the password is never logged
+// DOCK_DEMO_ACCOUNT_CYCLE=1            then sign out and sign in again; every step logs the uid (first 8 characters)
+// Runs before DOCK_DEMO_SHIFT_AUTO, so the parcels of the shift are stored under the signed-in user.
+enum SettingsDemo {
+    @MainActor static func run(_ dock: Dock) async {
+        let env = ProcessInfo.processInfo.environment
+        func pause(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        func uid() -> String { String((Auth.auth().currentUser?.uid ?? "none").prefix(8)) + (Auth.auth().currentUser?.isAnonymous == true ? "(anonymous)" : "(account)") }
+        let mail = env["DOCK_DEMO_ACCOUNT_EMAIL"] ?? "", pw = env["DOCK_DEMO_ACCOUNT_PASSWORD"] ?? ""
+        let name = env["DOCK_DEMO_STATION_NAME"] ?? ""
+        guard env["DOCK_DEMO_SETTINGS"] == "1" || !mail.isEmpty || !name.isEmpty || env["DOCK_DEMO_PRINTER_PICKER"] == "1" else { return }
+        await pause(2)
+        dock.tab = 4
+        log.notice("[Dock] settings demo: Settings tab opened")
+        await pause(3)
+        if !name.isEmpty {
+            Station.shared.stationName = name
+            log.notice("[Dock] settings demo: station name set to \(name, privacy: .public)")
+            await pause(2)
+            dock.tab = 0; await pause(4)          // the Receiving header shows the new name
+            dock.tab = 4; await pause(1.5)
+        }
+        if env["DOCK_DEMO_PRINTER_PICKER"] == "1" {
+            PrinterChoice.shared.choose()
+            log.notice("[Dock] settings demo: printer picker opened")
+            await pause(6)
+            PrinterChoice.shared.picker?.dismiss(animated: true)
+            await pause(1.5)
+            log.notice("[Dock] settings demo: printer picker closed, chosen=\(PrinterChoice.shared.name ?? "none", privacy: .public)")
+        }
+        if !mail.isEmpty, pw.count >= 6 {
+            for _ in 0..<40 where Auth.auth().currentUser == nil { await pause(0.25) }
+            let acc = Account.shared
+            log.notice("[Dock] settings demo: account start uid=\(uid(), privacy: .public)")
+            await acc.signUp(email: mail, password: pw)
+            if acc.email == nil, acc.error?.contains("already has an account") == true {
+                log.notice("[Dock] settings demo: the account exists, signing in")
+                await acc.signIn(email: mail, password: pw)
+            }
+            await pause(2)
+            log.notice("[Dock] settings demo: account after sign-up uid=\(uid(), privacy: .public) signed_in=\(acc.email != nil) message=\(acc.note ?? acc.error ?? "-", privacy: .public)")
+            if env["DOCK_DEMO_ACCOUNT_CYCLE"] == "1", acc.email != nil {
+                await pause(3)
+                await acc.signOut(); await pause(2)
+                log.notice("[Dock] settings demo: after sign-out uid=\(uid(), privacy: .public) message=\(acc.note ?? acc.error ?? "-", privacy: .public)")
+                await pause(3)
+                await acc.signIn(email: mail, password: pw); await pause(2)
+                log.notice("[Dock] settings demo: after sign-in uid=\(uid(), privacy: .public) signed_in=\(acc.email != nil) message=\(acc.note ?? acc.error ?? "-", privacy: .public)")
+            }
+            await pause(4)
+        }
+        log.notice("[Dock] settings demo done")
     }
 }
