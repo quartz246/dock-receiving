@@ -111,7 +111,9 @@ final class Station {
     var allowed: Set<Zone> {
         if !known { return [.hold] }
         if damaged { return [.cage, .hold] }
-        return [.shelf, .floor]
+        // Measured on the phone: the on-device model once sent an 11.9 lb parcel to the floor. Weight is a limit, not a judgment.
+        guard let lb = label.flatMap({ Rules.pounds($0.read.weight) }) else { return [.shelf, .floor] }
+        return lb >= 50 ? [.floor] : [.shelf]
     }
 
     /// The on-device model picks the zone from the label facts; code keeps the limits and finds the free cell.
