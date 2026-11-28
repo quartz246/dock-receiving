@@ -89,6 +89,8 @@ final class Speaker {
     static let voiceName = "Charon"
     static let rate = 24_000.0
 
+    /// Owner (Nov 27): no talking agents. Dock never speaks; answers and prompts are shown as text only.
+    static let silent = true
     var on: Bool { didSet { UserDefaults.standard.set(on, forKey: "dock.voice.on"); if !on { stop() } } }
     private(set) var last = ""
     private(set) var clipCount = 0
@@ -272,7 +274,7 @@ final class Speaker {
     /// Phrase-bank line: clips back to back, 60 ms apart, 120 ms for "_pause". Free-text voice if any clip is missing.
     func announce(_ ids: [String], text: String) {
         last = text; lastIds = ids
-        guard on, !muted else { return }
+        guard on, !muted, !Self.silent else { return }
         var seq: [AVAudioPCMBuffer] = []
         for (k, id) in ids.enumerated() {
             if id == "_pause" { if let p = Self.silence(0.12) { seq.append(p) }; continue }
@@ -295,7 +297,7 @@ final class Speaker {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         last = t; lastIds = nil
-        guard on, !muted else { return }
+        guard on, !muted, !Self.silent else { return }
         speak(t)
     }
 

@@ -1340,7 +1340,8 @@ extension ContentView {
         if pkg == "real" { Shift.check() }
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
-        if live {
+        if live && Speaker.silent { log.notice("[Dock] DOCK_DEMO_LIVE ignored: no talking agents") }
+        if live && !Speaker.silent {
             try? await Task.sleep(for: .seconds(2))
             log.notice("[Dock] demo starting Talk to Dock")
             Live.shared.start(dock)
@@ -1487,10 +1488,10 @@ struct StepBar: View {
 struct VoiceToggle: View {
     let speaker = Speaker.shared
     var body: some View {
-        Button { speaker.on.toggle() } label: {
+        if !Speaker.silent { Button { speaker.on.toggle() } label: {
             Image(systemName: speaker.on ? "speaker.wave.2.fill" : "speaker.slash.fill").frame(minWidth: 44, minHeight: 44)
         }
-        .accessibilityLabel(speaker.on ? "Spoken announcements on" : "Spoken announcements off")
+        .accessibilityLabel(speaker.on ? "Spoken announcements on" : "Spoken announcements off") }
     }
 }
 
@@ -1516,7 +1517,7 @@ struct VoiceBar: View {
                     else {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Talk to Dock").font(.subheadline.bold())
-                            Text("Hands-free: tap once and speak").font(.caption).foregroundStyle(.secondary)
+                            Text(Speaker.silent ? "Tap, speak, tap again · answers as text" : "Hands-free: tap once and speak").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -1584,7 +1585,9 @@ struct VoiceBar: View {
     }
 
     func tap() {
+        // No talking agents: the mic is on-device push-to-talk (speech in, text out); Gemini Live audio replies are off.
         if listener.listening { listener.finish(); return }
+        if Speaker.silent { listener.start(); return }
         live.toggle(dock)
     }
 
@@ -1597,7 +1600,7 @@ struct VoiceBar: View {
     var statusDetail: String {
         if liveOn { return "Say \"put it away\", \"it's damaged\", \"where are Novak's parcels?\" Tap to end." }
         if listener.listening { return "Say confirm, next, repeat, print label, damaged, or ask a question" }
-        return "Hands-free: tap once and speak"
+        return Speaker.silent ? "Tap, speak, tap again · answers as text" : "Hands-free: tap once and speak"
     }
 
     var micButton: some View {
