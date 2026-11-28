@@ -206,7 +206,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = Dock;
+				INFOPLIST_KEY_CFBundleDisplayName = FireDock;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Dock reads shipping labels and photographs parcels on arrival.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Dock listens when you talk to it, to take voice commands and answer questions on the dock.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Dock turns your voice commands into text on this iPhone.";
@@ -288,7 +288,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = Dock;
+				INFOPLIST_KEY_CFBundleDisplayName = FireDock;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Dock reads shipping labels and photographs parcels on arrival.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Dock listens when you talk to it, to take voice commands and answer questions on the dock.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Dock turns your voice commands into text on this iPhone.";

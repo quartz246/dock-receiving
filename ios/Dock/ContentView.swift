@@ -1678,7 +1678,7 @@ struct VoiceBar: View {
                     else if hasPTT { pttSummary }
                     else {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("Talk to Dock").font(.subheadline.bold())
+                            Text("Talk to FireDock").font(.subheadline.bold())
                             Text(Speaker.silent ? "Tap, speak, tap again · answers as text" : "Hands-free: tap once and speak").font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -1729,7 +1729,7 @@ struct VoiceBar: View {
     var pttSummary: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Text(listener.listening ? "Listening on this phone" : "Ask Dock").font(.caption.bold()).foregroundStyle(.secondary)
+                Text(listener.listening ? "Listening on this phone" : "Ask FireDock").font(.caption.bold()).foregroundStyle(.secondary)
                 if let s = dock.voiceSource { SourceBadge(source: s).scaleEffect(0.85) }
                 Spacer(minLength: 0)
                 if !listener.listening {
@@ -1757,7 +1757,7 @@ struct VoiceBar: View {
         if live.connecting { return "Connecting to Dock…" }
         if live.active { return live.speaking ? "Dock is talking" : "Listening · just talk" }
         if listener.listening { return "Listening on this phone" }
-        return "Talk to Dock"
+        return "Talk to FireDock"
     }
     var statusDetail: String {
         if liveOn { return "Say \"put it away\", \"it's damaged\", \"where are Novak's parcels?\" Tap to end." }

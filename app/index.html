@@ -5,13 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#0b1118" />
   <meta name="description" content="Dock: hybrid AI receiving for package forwarding warehouses. Reads labels on the device, judges parcels in the cloud, tells the worker where the box goes." />
-  <title>Dock · receiving</title>
+  <title>FireDock · receiving</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232fd08a'/><path d='M8 12l8-4 8 4v9l-8 4-8-4z' fill='none' stroke='%230b1118' stroke-width='2.4' stroke-linejoin='round'/></svg>" />
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
   <header class="top">
-    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#2fd08a"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/></svg>Dock<small id="station">Receiving</small></div>
+    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#2fd08a"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/></svg>FireDock<small id="station">Receiving</small></div>
     <div class="status">
       <span id="sync" class="chip" title="Firestore sync"></span>
       <span id="device" class="chip" title="On-device model">checking…</span>
@@ -160,7 +160,7 @@
   </nav>
 
   <div id="voicePanel" class="sheet" hidden>
-    <div class="sheet-h"><b>Dock</b><button id="voiceClose" class="icon" aria-label="Close">✕</button></div>
+    <div class="sheet-h"><b>FireDock</b><button id="voiceClose" class="icon" aria-label="Close">✕</button></div>
     <p id="heard" class="heard"></p>
     <p id="answer" class="answer"></p>
     <form id="askForm" class="ask"><input id="askInput" autocomplete="off" placeholder="Type a question or command" aria-label="Ask Dock" /><button class="btn primary" aria-label="Send">Ask</button></form>

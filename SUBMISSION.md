@@ -1,4 +1,4 @@
-# Dock: Devpost submission text (#BuildHybridAI)
+# FireDock: Devpost submission text (#BuildHybridAI)
 
 **Tagline:** Every box in a forwarding warehouse needs five answers. Firebase AI Logic gives them: the label read on the phone, the photo judged by Gemini, the customs code picked from retrieved CBP rulings.
 
@@ -15,7 +15,7 @@ Today a receiver types all of it by hand, and the label carries a customer's nam
 ## What it does
 - **Label (on device):** the shipping label is read on the iPhone through Firebase AI Logic's on-device path. Names and addresses never go to the cloud ("labels sent to cloud: 0").
 - **Inspect (Gemini):** the box photo goes to Gemini 3.1 Flash-Lite through Firebase AI Logic (structured output), which returns the damage grade, contents, size and handling.
-  - If nothing outside says what's inside, Dock asks for the box to be opened, then inspects the contents photo.
+  - If nothing outside says what's inside, FireDock asks for the box to be opened, then inspects the contents photo.
 - **Customs code (HTS RAG):** BM25 on the phone retrieves 10 passages from 22,729 U.S. CBP ruling subjects in about 20 ms.
   - Gemini then picks the HTS-10 line from those passages and cites the rulings.
   - A pick that is not among the retrieved lines is rejected.
