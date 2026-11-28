@@ -19,13 +19,15 @@ Today a receiver types all of it by hand, and the label carries a customer's nam
 - **Customs code (HTS RAG):** BM25 on the phone retrieves 10 passages from 22,729 U.S. CBP ruling subjects in about 20 ms.
   - Gemini then picks the HTS-10 line from those passages and cites the rulings.
   - A pick that is not among the retrieved lines is rejected.
-- **Put away:** deterministic rules over live Firestore inventory choose the spot: customer shelf, large box floor, damage cage, dangerous goods, or hold.
-  - The receipt and photo are written to Firestore (179–316 ms) with offline persistence.
-- **Ship:** picks the customer who has waited longest and lays out the pick list in walking order.
+- **Put away (Firebase AI decides):** Gemini through Firebase AI Logic chooses the zone (customer shelf, large box floor, damage cage, dangerous goods, or hold) and gives its reason.
+  - The on-device model takes over when the cloud is unavailable.
+  - Code keeps safety limits (a crushed box can never go to a customer shelf) and takes the free cell from live Firestore inventory.
+  - The receipt and photo are written to Firestore with offline persistence.
+- **Ship (Firebase AI decides the pick path):** the customer who has waited longest goes first, and Gemini orders the pick stops. The answer is used only if it is exactly the same stops.
 
 ## How we built it (Firebase)
 - **Firebase AI Logic:**
-  - Gemini (photo inspection, HTS pick) with `@Generable` structured output
+  - Gemini (photo inspection, HTS pick, put-away zone, pick path) with structured output
   - on-device inference for label reading and the fallback
 - **App Check** (enforced) and **Anonymous Auth**: only the real app reaches Gemini.
 - **Firestore:** receipts, photos and inventory, with security rules and offline writes.
@@ -42,7 +44,7 @@ Today a receiver types all of it by hand, and the label carries a customer's nam
 | HTS generation (Gemini) | 1.2–3.6 s |
 | Firestore receipt write | 179–316 ms |
 
-Four parcels from scan to shelf, with zones shelf / floor / shelf / damage cage.
+Placement decision (Gemini): 0.8–1.0 s. Pick path (Gemini): 1.4 s.
 
 ## Challenges
 - **Speed.** The free-tier quota and first-call latency forced one cloud call per photo, a hedge request, and a shared quota pause.

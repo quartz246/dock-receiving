@@ -462,7 +462,7 @@ enum Engine {
     static func warmUp() async {
         guard Cloud.enabled, CloudQuota.pausedUntil == nil else { return }
         let t0 = Date()
-        let m = Cloud.ai.generativeModel(modelName: Cloud.modelName, generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 4))
+        let m = Cloud.ai.generativeModel(modelName: Cloud.modelName, generationConfig: GenerationConfig(temperature: 0, maxOutputTokens: 32))
         do {
             _ = try await withTimeout(10) { try await m.generateContent("Reply OK.").text ?? "" }
             log.notice("[Dock] warm-up generateContent ok in \(ms(since: t0)) ms model=\(Cloud.modelName, privacy: .public)")
