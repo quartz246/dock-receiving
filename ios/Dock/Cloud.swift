@@ -46,7 +46,7 @@ enum Cloud {
     /// A later cloud re-check updates the receipt's inspection fields; location and status stay until a person moves it.
     @MainActor static func updateReceipt(id: String, _ fields: [String: Any]) {
         guard enabled else { return }
-        Firestore.firestore().collection("receipts").document(id).updateData(fields) { err in
+        WarehouseLink.col("receipts").document(id).updateData(fields) { err in
             if let err { log.error("[Dock] receipt \(id, privacy: .public) re-check update failed: \(String(reflecting: err), privacy: .public)") }
             else { log.notice("[Dock] receipt \(id, privacy: .public) updated from the cloud re-check") }
         }
@@ -58,7 +58,7 @@ enum Cloud {
         var doc = r
         doc["createdAt"] = FieldValue.serverTimestamp()
         let t0 = Date()
-        Firestore.firestore().collection("receipts").document(id).setData(doc) { err in
+        WarehouseLink.col("receipts").document(id).setData(doc) { err in
             let ms = Engine.ms(since: t0)
             if let err { log.error("[Dock] receipt \(id, privacy: .public) write failed: \(String(reflecting: err), privacy: .public)") }
             else { log.notice("[Dock] receipt \(id, privacy: .public) written in \(ms) ms") }
@@ -121,10 +121,17 @@ final class Inventory {
         if let d = UserDefaults.standard.data(forKey: key), let m = try? JSONDecoder().decode([String: Warehouse.Stock].self, from: d) { items = m }
     }
 
+    /// The device moved to another warehouse: forget the old stock and listen to the new one.
+    func relisten() {
+        listener?.remove(); listener = nil
+        items = [:]; live = false; persist()
+        listen()
+    }
+
     func listen() {
         guard Cloud.enabled, listener == nil else { return }
         let t0 = Date()
-        listener = Firestore.firestore().collection("receipts")
+        listener = WarehouseLink.col("receipts")
             .whereField("status", in: Self.inStatuses)
             .addSnapshotListener { [weak self] snap, err in
                 guard let snap else {
@@ -161,7 +168,7 @@ final class Inventory {
         for r in rids { items[r] = nil }
         persist()
         guard Cloud.enabled else { return }
-        let col = Firestore.firestore().collection("receipts")
+        let col = WarehouseLink.col("receipts")
         let b = Firestore.firestore().batch()
         for r in rids { b.updateData(["status": "shipped", "shipped_at": at, "shipment": shipment], forDocument: col.document(r)) }
         let t0 = Date(), n = rids.count
@@ -235,7 +242,7 @@ final class Photos {
             guard let b64 = await Task.detached(priority: .utility, operation: { await Self.encode(cg) }).value else { log.error("[Dock] photo \(rid, privacy: .public) encode failed"); return }
             if let d = Data(base64Encoded: b64), let img = UIImage(data: d) { cache[rid] = Entry(image: img, demo: false, credit: nil) }
             guard Cloud.enabled else { return }
-            Firestore.firestore().collection("photos").document(rid).setData(["rid": rid, "jpg": b64, "at": at]) { err in
+            WarehouseLink.col("photos").document(rid).setData(["rid": rid, "jpg": b64, "at": at]) { err in
                 let ms = Engine.ms(since: t0), kb = b64.count / 1024
                 if let err { log.error("[Dock] photo \(rid, privacy: .public) write failed: \(String(reflecting: err), privacy: .public)") }
                 else { log.notice("[Dock] photo \(rid, privacy: .public) saved \(kb) KB in \(ms) ms") }
@@ -269,7 +276,7 @@ final class Photos {
     func load(_ rid: String) {
         guard Cloud.enabled, cache[rid] == nil, !requested.contains(rid) else { return }
         requested.insert(rid)
-        Firestore.firestore().collection("photos").document(rid).getDocument { [weak self] snap, err in
+        WarehouseLink.col("photos").document(rid).getDocument { [weak self] snap, err in
             let x = snap?.data()
             let jpg = x?["jpg"] as? String, demo = x?["demo"] as? Bool ?? false, credit = x?["credit"] as? String
             if let err { log.error("[Dock] photo \(rid, privacy: .public) read failed: \(String(reflecting: err), privacy: .public)") }
@@ -321,7 +328,7 @@ struct ReceiptInfo: Sendable {
         guard Cloud.enabled else { return nil }
         let t0 = Date()
         return await withCheckedContinuation { (c: CheckedContinuation<ReceiptInfo?, Never>) in
-            Firestore.firestore().collection("receipts").document(rid).getDocument { snap, err in
+            WarehouseLink.col("receipts").document(rid).getDocument { snap, err in
                 let info = snap?.data().map { ReceiptInfo(rid: rid, $0) }
                 if let err { log.error("[Dock] receipt \(rid, privacy: .public) read failed: \(String(reflecting: err), privacy: .public)") }
                 else { log.notice("[Dock] receipt \(rid, privacy: .public) read in \(Engine.ms(since: t0)) ms found=\(info != nil)") }

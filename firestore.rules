@@ -38,5 +38,34 @@ service cloud.firestore {
         && noPII(request.resource.data);
       allow delete: if false;
     }
+
+    // A warehouse joined with a code (no login). The document id is the secret: 26 random characters, 130 bits.
+    // Whoever holds it can read and write that warehouse. There is no rule on /warehouses or /warehouses/{wid}
+    // itself, so warehouses cannot be listed or looked up: a code can only be given, never found.
+    // Deletes are allowed here because "Replace the code" moves every document to a new code.
+    match /warehouses/{wid} {
+      function code() { return wid.matches('[0-9A-HJKMNP-TV-Z]{26}'); }
+      match /meta/{doc} {
+        allow read, write: if signedIn() && code();
+      }
+      match /photos/{rid} {
+        allow read, delete: if signedIn() && code();
+        allow create, update: if signedIn() && code()
+          && rid.matches('R-[0-9A-Z]{7}')
+          && request.resource.data.rid == rid
+          && request.resource.data.jpg is string
+          && request.resource.data.jpg.size() < 90000;
+      }
+      match /receipts/{rid} {
+        allow read, delete: if signedIn() && code();
+        allow create, update: if signedIn() && code()
+          && rid.matches('R-[0-9A-Z]{7}')
+          && request.resource.data.rid == rid
+          && validStatus(request.resource.data)
+          && request.resource.data.location.zone in ['shelf', 'floor', 'dg', 'cage', 'hold']
+          && request.resource.data.location.code is string
+          && noPII(request.resource.data);
+      }
+    }
   }
 }

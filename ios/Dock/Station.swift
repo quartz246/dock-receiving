@@ -602,7 +602,7 @@ enum ContentsStore {
     @MainActor static func load(rid: String) async -> CGImage? {
         if let img = UIImage(contentsOfFile: folder.appendingPathComponent(rid + ".jpg").path), let cg = img.uprightCG(maxSide: 1280) { return cg }
         if let e = Photos.shared.cache[rid] { return e.image.cgImage }
-        guard Cloud.enabled, let snap = try? await Firestore.firestore().collection("photos").document(rid).getDocument(),
+        guard Cloud.enabled, let snap = try? await WarehouseLink.col("photos").document(rid).getDocument(),
               let jpg = snap.data()?["jpg"] as? String, let d = Data(base64Encoded: jpg), let img = UIImage(data: d) else { return nil }
         return img.cgImage
     }

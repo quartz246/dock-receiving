@@ -56,6 +56,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                WarehouseSection()
 
                 Section {
                     if let n = printer.name {
@@ -96,13 +97,18 @@ struct SettingsView: View {
 // DOCK_DEMO_SETTINGS=1                 open the Settings tab
 // DOCK_DEMO_STATION_NAME="DOCK A"      set the station name, show Receiving so the header is visible
 // DOCK_DEMO_PRINTER_PICKER=1           open the system printer picker for 6 s, then dismiss it
+// DOCK_DEMO_WAREHOUSE_SHOW=1           show the warehouse code card for 6 s (starts a warehouse if the device has none);
+//                                      the log has the code's length only. The QR on screen IS the secret: do not publish the take.
+// DOCK_DEMO_WAREHOUSE_JOIN=<code>      join that warehouse; logs the id prefix and the stock count before and after
+// DOCK_DEMO_WAREHOUSE_ROTATE=1         replace the code; logs the prefixes and the number of documents moved
+// DOCK_DEMO_WAREHOUSE_LEAVE=1          back to the demo warehouse
 // Runs before DOCK_DEMO_SHIFT_AUTO.
 enum SettingsDemo {
     @MainActor static func run(_ dock: Dock) async {
         let env = ProcessInfo.processInfo.environment
         func pause(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
         let name = env["DOCK_DEMO_STATION_NAME"] ?? ""
-        guard env["DOCK_DEMO_SETTINGS"] == "1" || !name.isEmpty || env["DOCK_DEMO_PRINTER_PICKER"] == "1" else { return }
+        guard env["DOCK_DEMO_SETTINGS"] == "1" || !name.isEmpty || env["DOCK_DEMO_PRINTER_PICKER"] == "1" || env.keys.contains(where: { $0.hasPrefix("DOCK_DEMO_WAREHOUSE_") }) else { return }
         await pause(2)
         dock.tab = 4
         log.notice("[Dock] settings demo: Settings tab opened")
@@ -121,6 +127,34 @@ enum SettingsDemo {
             PrinterChoice.shared.picker?.dismiss(animated: true)
             await pause(1.5)
             log.notice("[Dock] settings demo: printer picker closed, chosen=\(PrinterChoice.shared.name ?? "none", privacy: .public)")
+        }
+        let link = WarehouseLink.shared
+        func stock() async -> Int { await pause(4); return Inventory.shared.stock.count }
+        if let c = env["DOCK_DEMO_WAREHOUSE_JOIN"], !c.isEmpty {
+            let n0 = Inventory.shared.stock.count, before = link.prefix
+            let ok = await link.join(c)
+            let n1 = await stock()
+            log.notice("[Dock] settings demo: warehouse join ok=\(ok) before=\(before, privacy: .public) stock_before=\(n0) after=\(link.prefix, privacy: .public) stock_after=\(n1) message=\(link.note ?? link.error ?? "-", privacy: .public)")
+        }
+        if env["DOCK_DEMO_WAREHOUSE_SHOW"] == "1" {
+            if link.code == nil { await link.create() }
+            link.showCode = true
+            let n1 = await stock()
+            log.notice("[Dock] settings demo: warehouse code shown id=\(link.prefix, privacy: .public) code_length=\(link.code?.count ?? 0) stock=\(n1) message=\(link.note ?? link.error ?? "-", privacy: .public)")
+            await pause(6)
+            link.showCode = false
+        }
+        if env["DOCK_DEMO_WAREHOUSE_ROTATE"] == "1" {
+            let before = link.prefix
+            await link.rotate()
+            let n1 = await stock()
+            log.notice("[Dock] settings demo: warehouse rotate before=\(before, privacy: .public) after=\(link.prefix, privacy: .public) stock_after=\(n1) message=\(link.note ?? link.error ?? "-", privacy: .public)")
+        }
+        if env["DOCK_DEMO_WAREHOUSE_LEAVE"] == "1" {
+            let before = link.prefix
+            link.leave()
+            let n1 = await stock()
+            log.notice("[Dock] settings demo: warehouse leave before=\(before, privacy: .public) after=\(link.prefix, privacy: .public) stock_after=\(n1)")
         }
         log.notice("[Dock] settings demo done")
     }
