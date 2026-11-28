@@ -338,69 +338,84 @@ final class Station {
     }
 }
 
-/// One shipping document, filled in by the app from the typed results. Demo data only: the shipper block says so,
-/// and value, origin and signature are left for the shipper.
+/// One shipping document, filled in by the app from the typed results and laid out as a form: parties in boxes, a
+/// ruled table, lines to fill in. Demo data only: the shipper block says so, and value, origin and signature are left
+/// for the shipper. `text` is the same content as plain lines (what is queued in Firestore).
 struct ShipDoc: Identifiable, Hashable {
     let id: String
     let title: String
     let note: String
-    let text: String
+    var ref = ""
+    var date = ""
+    var boxes: [[String]] = []        // [label, value]
+    var columns: [String] = []
+    var widths: [CGFloat] = []        // fractions of the table width
+    var rows: [[String]] = []
+    var remarksTitle = ""
+    var remarks: [String] = []
+    var fields: [String] = []         // labels of the lines the shipper fills in
+    var text: String {
+        var l = [title.uppercased(), "Reference: \(ref)   Date: \(date)", ""]
+        l += boxes.map { "\($0[0]): \($0[1])" }
+        l.append(""); l.append(columns.joined(separator: " | "))
+        l += rows.map { $0.joined(separator: " | ") }
+        if !remarks.isEmpty { l.append(""); l.append(remarksTitle); l += remarks.map { "- " + $0 } }
+        l.append(""); l += fields.map { $0 + ": ____________" }
+        return l.joined(separator: "\n")
+    }
 }
 
 extension Station {
-    static let demoShipper = "FireDock Demo Forwarding (demo data, not a real company)"
+    static let demoShipper = "FireDock Demo Forwarding\n(demo data, not a real company)"
 
     /// Commercial invoice, packing list, customs declaration and the export filing check for one shipment.
     func buildDocs(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) -> [ShipDoc] {
         let country = Dock.countryFull(x.country)
         let who = Rules.customers.first { $0.suite == x.suite }
-        let consignee = "Suite \(x.suite)" + (who.map { " · " + $0.name } ?? "") + " · " + country
+        let consignee = (who.map { $0.name + "\n" } ?? "") + "Suite \(x.suite)\n" + country
         let day = Date().formatted(date: .abbreviated, time: .omitted)
         let ref = "S-\(x.suite)"
-        let rows = parcels.enumerated().map { n, p -> (Int, Shipping.Parcel, Prep) in (n + 1, p, prepState(p)) }
-        func lb(_ p: Shipping.Parcel) -> String { p.stock.weightLb.map { String(format: "%.1f lb", $0) } ?? "to be weighed" }
-        let total = parcels.reduce(0) { $0 + ($1.stock.weightLb ?? 0) }
+        let items = parcels.enumerated().map { n, p -> (Int, Shipping.Parcel, Prep) in (n + 1, p, prepState(p)) }
+        func lb(_ p: Shipping.Parcel) -> String { p.stock.weightLb.map { String(format: "%.1f lb", $0) } ?? "to weigh" }
+        func hs(_ s: Prep) -> String { s.hs6.isEmpty ? "to confirm" : s.hs6 }
+        let total = String(format: "%.1f lb", parcels.reduce(0) { $0 + ($1.stock.weightLb ?? 0) })
 
-        var inv = ["COMMERCIAL INVOICE", "Reference: \(ref)        Date: \(day)", "",
-                   "Shipper:   \(Self.demoShipper)", "Consignee: \(consignee)", "Destination: \(country)", "",
-                   "No  Description of goods                     Qty   HS code    Weight"]
-        for (n, p, s) in rows {
-            let d = s.goods.padding(toLength: 36, withPad: " ", startingAt: 0)
-            inv.append("\(n)   \(d) \(String(s.quantity).padding(toLength: 5, withPad: " ", startingAt: 0)) \((s.hs6.isEmpty ? "to confirm" : s.hs6).padding(toLength: 10, withPad: " ", startingAt: 0)) \(lb(p))")
-        }
-        inv += ["", "Total gross weight: \(String(format: "%.1f lb", total))",
-                "Unit value, total value and currency: ____________  (to be filled in by the shipper)",
-                "Country of origin: ____________  (to be filled in by the shipper)",
-                "Reason for export: ____________", "", "Signature: ____________________   Date: ____________"]
+        var inv = ShipDoc(id: ref + "-invoice", title: "Commercial invoice", note: "\(items.count) line\(items.count == 1 ? "" : "s") · value left for the shipper", ref: ref, date: day)
+        inv.boxes = [["Shipper / exporter", Self.demoShipper], ["Consignee", consignee], ["Country of destination", country], ["Total gross weight", total]]
+        inv.columns = ["No", "Description of goods", "Qty", "HS code", "Weight", "Unit value", "Total"]
+        inv.widths = [0.06, 0.38, 0.07, 0.14, 0.13, 0.11, 0.11]
+        inv.rows = items.map { n, p, s in ["\(n)", s.goods, "\(s.quantity)", hs(s), lb(p), "", ""] }
+        inv.fields = ["Currency and total value", "Country of origin", "Reason for export", "Terms of sale (Incoterms)", "Signature and date"]
 
-        var pack = ["PACKING LIST", "Reference: \(ref)        Date: \(day)", "Consignee: \(consignee)", ""]
-        for (n, p, s) in rows {
-            pack.append("Parcel \(n) of \(rows.count) · receipt \(p.rid) · pick from \(p.stock.code)")
-            pack.append("  Contents: \(s.goods) × \(s.quantity)")
-            pack.append("  Weight as received: \(lb(p))")
-            pack.append("  How to pack: " + (s.packing.isEmpty ? "standard single-wall box" : s.packing))
-            if !s.labels.isEmpty { pack.append("  Labels on the box: " + s.labels.joined(separator: ", ")) }
-            pack.append("")
-        }
-        pack.append("Packed by: ____________   Checked by: ____________")
+        var pack = ShipDoc(id: ref + "-packing", title: "Packing list", note: "how to pack each parcel, labels, pick location", ref: ref, date: day)
+        pack.boxes = [["Consignee", consignee], ["Parcels", "\(items.count)"], ["Total gross weight", total], ["Shipper", Self.demoShipper]]
+        pack.columns = ["Parcel", "Receipt", "Pick from", "Contents", "Qty", "Weight"]
+        pack.widths = [0.09, 0.16, 0.13, 0.40, 0.08, 0.14]
+        pack.rows = items.map { n, p, s in ["\(n) of \(items.count)", p.rid, p.stock.code, s.goods, "\(s.quantity)", lb(p)] }
+        pack.remarksTitle = "HOW TO PACK"
+        pack.remarks = items.map { n, _, s in "Parcel \(n): " + (s.packing.isEmpty ? "standard single-wall box" : s.packing) + (s.labels.isEmpty ? "" : " Labels: " + s.labels.joined(separator: ", ") + ".") }
+        pack.fields = ["Packed by", "Checked by"]
 
-        var exp = ["EXPORT FILING CHECK (United States)", "Reference: \(ref)        Date: \(day)", "",
-                   "Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than",
-                   "USD 2,500, or when the goods need an export licence. The value is not known to the app.", ""]
-        for (n, _, s) in rows {
-            exp.append("\(n). \(s.goods) · HS \(s.hs6.isEmpty ? "to confirm" : s.hs6)")
-            exp.append("   Destination check for \(country): " + (s.verdict.isEmpty ? "not checked" : s.verdict) + (s.verdictNote.isEmpty ? "" : " · " + s.verdictNote))
-            exp.append("   Value of this line: ____________   EEI needed: yes / no")
-        }
-        exp += ["", "ITN or exemption citation: ____________________", "Filed by: ____________   Date: ____________"]
+        var cus = ShipDoc(id: ref + "-customs", title: "Customs declaration", note: "HS codes with the rulings they came from", ref: ref, date: day)
+        cus.boxes = [["Sender", Self.demoShipper], ["Addressee", consignee], ["Country of destination", country], ["Category of item", "Sale of goods  /  Gift  /  Other: ______"]]
+        cus.columns = ["No", "Detailed description of contents", "Qty", "Net weight", "Value", "HS tariff no.", "Origin"]
+        cus.widths = [0.06, 0.38, 0.07, 0.13, 0.11, 0.14, 0.11]
+        cus.rows = items.map { n, p, s in ["\(n)", s.goods, "\(s.quantity)", lb(p), "", hs(s), ""] }
+        cus.remarksTitle = "HOW THE HS CODES WERE CLASSIFIED"
+        cus.remarks = items.map { n, _, s in "Line \(n): HS \(hs(s))" + (s.usLine.isEmpty ? "" : " from US tariff line \(s.usLine)") + (s.rulings.isEmpty ? "" : ", CBP rulings " + s.rulings.prefix(3).joined(separator: ", ")) + "." }
+        cus.fields = ["Total value and currency", "Signature of sender and date"]
 
-        let decl = declarations[x.suite] ?? declaration(x, parcels: parcels)
-        return [
-            ShipDoc(id: ref + "-invoice", title: "Commercial invoice", note: "\(rows.count) line\(rows.count == 1 ? "" : "s") · value left for the shipper", text: inv.joined(separator: "\n")),
-            ShipDoc(id: ref + "-packing", title: "Packing list", note: "how to pack each parcel, labels, pick location", text: pack.joined(separator: "\n")),
-            ShipDoc(id: ref + "-customs", title: "Customs declaration", note: "HS codes with the rulings they came from", text: decl),
-            ShipDoc(id: ref + "-export", title: "Export filing check", note: "EEI threshold and destination check per line", text: exp.joined(separator: "\n")),
-        ]
+        var exp = ShipDoc(id: ref + "-export", title: "Export filing check", note: "EEI threshold and destination check per line", ref: ref, date: day)
+        exp.boxes = [["Exporter", Self.demoShipper], ["Ultimate consignee", consignee], ["Country of destination", country], ["Port and carrier", "to be filled in"]]
+        exp.columns = ["No", "Goods", "HS / Schedule B", "Destination check", "Line value", "EEI needed"]
+        exp.widths = [0.06, 0.34, 0.15, 0.19, 0.13, 0.13]
+        exp.rows = items.map { n, _, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, "", "yes / no"] }
+        exp.remarksTitle = "RULE (UNITED STATES)"
+        exp.remarks = ["Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than USD 2,500, or when the goods need an export licence.",
+                       "The app does not know the value: enter it per line, then decide."]
+            + items.compactMap { (n, _, s) -> String? in s.verdictNote.isEmpty ? nil : "Line \(n): \(s.verdictNote)" }
+        exp.fields = ["ITN or exemption citation", "Filed by and date"]
+        return [inv, pack, cus, exp]
     }
 
     /// Print on the warehouse network: AirPrint needs the local network only, no internet.
@@ -410,7 +425,7 @@ extension Station {
         info.jobName = "FireDock \(suite) · \(list.count == 1 ? list[0].title : "\(list.count) documents")"
         info.outputType = .grayscale
         c.printInfo = info
-        c.printingItem = DocPrint.pdf(list)
+        c.printingItems = list.compactMap { DocPrint.image($0) }
         log.notice("[Dock] print sheet opened suite=\(suite, privacy: .public) docs=\(list.count)")
         c.present(animated: true) { [weak self] _, done, err in
             log.notice("[Dock] print sheet closed completed=\(done) error=\(err?.localizedDescription ?? "none", privacy: .public)")
@@ -434,33 +449,107 @@ extension Station {
     }
 }
 
-/// The documents as a PDF, one page each (US Letter), for the print sheet.
+/// A document as a US Letter page image for the print sheet (the same view that is shown on screen).
+@MainActor
 enum DocPrint {
-    static func pdf(_ list: [ShipDoc]) -> Data {
-        let page = CGRect(x: 0, y: 0, width: 612, height: 792)
-        let body: [NSAttributedString.Key: Any] = [.font: UIFont.monospacedSystemFont(ofSize: 9.5, weight: .regular), .foregroundColor: UIColor.black]
-        let foot: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 8), .foregroundColor: UIColor.darkGray]
-        return UIGraphicsPDFRenderer(bounds: page).pdfData { ctx in
-            for d in list {
-                ctx.beginPage()
-                (d.text as NSString).draw(in: page.insetBy(dx: 44, dy: 48), withAttributes: body)
-                ("Draft prepared by FireDock · demo data · " + d.id as NSString).draw(at: CGPoint(x: 44, y: 760), withAttributes: foot)
-            }
-        }
+    static func image(_ d: ShipDoc) -> UIImage? {
+        let r = ImageRenderer(content: DocPage(doc: d, width: 612))
+        r.scale = 3
+        return r.uiImage
     }
 }
 
-/// A document on screen, as a sheet of paper.
+/// The form itself: white page, title bar, party boxes, ruled table, remarks, lines to fill in. `width` is the page
+/// width in points; everything scales from it (612 = US Letter).
+struct DocPage: View {
+    let doc: ShipDoc
+    let width: CGFloat
+    private var k: CGFloat { width / 612 }
+    private var inner: CGFloat { width - 2 * 30 * k }
+    private let rule = Color.black.opacity(0.55)
+
+    func cell(_ t: String, _ w: CGFloat, head: Bool = false) -> some View {
+        Text(t).font(.system(size: (head ? 7.5 : 8.5) * k, weight: head ? .heavy : .regular))
+            .frame(width: w - 8 * k, alignment: .leading).padding(.horizontal, 4 * k).padding(.vertical, 5 * k)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+            .background(head ? Color(white: 0.87) : Color.white)
+            .overlay(Rectangle().stroke(rule, lineWidth: 0.6 * k))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9 * k) {
+            HStack(alignment: .bottom) {
+                Text(doc.title.uppercased()).font(.system(size: 19 * k, weight: .heavy)).tracking(0.5 * k)
+                Spacer()
+                VStack(alignment: .trailing, spacing: 1 * k) {
+                    Text("Reference  \(doc.ref)").font(.system(size: 8.5 * k, weight: .semibold, design: .monospaced))
+                    Text("Date  \(doc.date)").font(.system(size: 8.5 * k, design: .monospaced))
+                }
+            }
+            Rectangle().fill(.black).frame(height: 2 * k)
+            // parties and facts, two boxes per row
+            VStack(spacing: 0) {
+                ForEach(Array(stride(from: 0, to: doc.boxes.count, by: 2)), id: \.self) { i in
+                    HStack(spacing: 0) {
+                        ForEach(i ..< min(i + 2, doc.boxes.count), id: \.self) { j in
+                            VStack(alignment: .leading, spacing: 2 * k) {
+                                Text(doc.boxes[j][0].uppercased()).font(.system(size: 6.5 * k, weight: .heavy)).foregroundStyle(Color(white: 0.35))
+                                Text(doc.boxes[j][1]).font(.system(size: 9 * k)).fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(6 * k).frame(width: inner / 2, alignment: .topLeading).frame(maxHeight: .infinity, alignment: .topLeading)
+                            .overlay(Rectangle().stroke(rule, lineWidth: 0.6 * k))
+                        }
+                    }.fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            // the table
+            VStack(spacing: 0) {
+                HStack(spacing: 0) { ForEach(doc.columns.indices, id: \.self) { c in cell(doc.columns[c].uppercased(), inner * doc.widths[c], head: true) } }
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(doc.rows.indices, id: \.self) { r in
+                    HStack(spacing: 0) { ForEach(doc.columns.indices, id: \.self) { c in cell(c < doc.rows[r].count ? doc.rows[r][c] : "", inner * doc.widths[c]) } }
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !doc.remarks.isEmpty {
+                VStack(alignment: .leading, spacing: 3 * k) {
+                    Text(doc.remarksTitle).font(.system(size: 6.5 * k, weight: .heavy)).foregroundStyle(Color(white: 0.35))
+                    ForEach(doc.remarks, id: \.self) { t in Text(t).font(.system(size: 8.5 * k)).fixedSize(horizontal: false, vertical: true) }
+                }
+                .padding(6 * k).frame(width: inner, alignment: .leading).overlay(Rectangle().stroke(rule, lineWidth: 0.6 * k))
+            }
+            VStack(alignment: .leading, spacing: 11 * k) {
+                ForEach(doc.fields, id: \.self) { f in
+                    HStack(alignment: .bottom, spacing: 6 * k) {
+                        Text(f).font(.system(size: 8.5 * k, weight: .semibold)).fixedSize()
+                        Rectangle().fill(rule).frame(height: 0.7 * k)
+                    }
+                }
+            }.padding(.top, 6 * k)
+            Spacer(minLength: 0)
+            Text("Draft prepared by FireDock with Firebase AI Logic · demo data · the shipper checks and signs · \(doc.id)")
+                .font(.system(size: 6.5 * k)).foregroundStyle(Color(white: 0.4))
+        }
+        .padding(30 * k)
+        .frame(width: width, height: width * 792 / 612, alignment: .topLeading)
+        .background(.white)
+        .foregroundStyle(.black)
+        .environment(\.colorScheme, .light)
+    }
+}
+
+/// A document on screen, as the sheet of paper that will be printed.
 struct DocSheet: View {
     let doc: ShipDoc
     let onPrint: () -> Void
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(doc.text).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.black)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(18)
-                    .background(.white, in: .rect(cornerRadius: 6)).padding(12)
+            GeometryReader { geo in
+                ScrollView {
+                    DocPage(doc: doc, width: max(200, geo.size.width - 20))
+                        .clipShape(.rect(cornerRadius: 4)).shadow(radius: 6).padding(10)
+                }
             }
             .background(Color(white: 0.16))
             .navigationTitle(doc.title).navigationBarTitleDisplayMode(.inline)
