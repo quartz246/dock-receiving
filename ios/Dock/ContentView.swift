@@ -988,7 +988,7 @@ final class Dock {
     /// "6106.20.10.10" or "610620" -> "6106.20" (the international 6 digits).
     static func hs6Text(_ code: String) -> String {
         let d = String(code.filter(\.isNumber).prefix(6))
-        return d.count == 6 ? d.prefix(4) + "." + d.suffix(2) : ""
+        return d.count == 6 ? String(d.prefix(4)) + "." + String(d.suffix(2)) : ""
     }
 
     /// HS-6 to be read by the app (clips) right after Live's inspect reply.
