@@ -1,0 +1,20 @@
+// Checks the live warehouse-code rules with a throwaway warehouse: write, read, delete inside it; listing is refused.
+import { initializeApp } from 'firebase/app'; import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getFirestore, collection, getDocs, doc, setDoc, getDoc, deleteDoc } from 'firebase/firestore';
+import { randomInt } from 'node:crypto';
+const app = initializeApp(JSON.parse(process.env.VITE_FIREBASE_CONFIG)); await signInAnonymously(getAuth(app));
+const db = getFirestore(app), A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const code = Array.from({ length: 26 }, () => A[randomInt(32)]).join('');
+const t = async (name, f, want) => { let got = 'allowed'; try { await f(); } catch (e) { got = e.code; } console.log((got === want ? 'ok  ' : 'FAIL'), name, '->', got); };
+const r = { rid: 'R-TEST001', suite: 'VBX-00000', status: 'stored', location: { zone: 'shelf', code: 'A-01-1' } };
+await t('create warehouse meta', () => setDoc(doc(db, 'warehouses', code, 'meta', 'info'), { v: 1 }), 'allowed');
+await t('write receipt', () => setDoc(doc(db, 'warehouses', code, 'receipts', 'R-TEST001'), r), 'allowed');
+await t('read receipt', async () => { if (!(await getDoc(doc(db, 'warehouses', code, 'receipts', 'R-TEST001'))).exists()) throw { code: 'missing' }; }, 'allowed');
+await t('receipt with a customer name is refused', () => setDoc(doc(db, 'warehouses', code, 'receipts', 'R-TEST002'), { ...r, rid: 'R-TEST002', customer_name: 'x' }), 'permission-denied');
+await t('short code is refused', () => setDoc(doc(db, 'warehouses', 'ABC123', 'meta', 'info'), { v: 1 }), 'permission-denied');
+await t('listing warehouses is refused', () => getDocs(collection(db, 'warehouses')), 'permission-denied');
+await t('reading a warehouse document itself is refused', () => getDoc(doc(db, 'warehouses', code)), 'permission-denied');
+await t('delete receipt', () => deleteDoc(doc(db, 'warehouses', code, 'receipts', 'R-TEST001')), 'allowed');
+await t('delete meta', () => deleteDoc(doc(db, 'warehouses', code, 'meta', 'info')), 'allowed');
+await t('demo warehouse receipts still cannot be deleted', () => deleteDoc(doc(db, 'receipts', 'R-TEST001')), 'permission-denied');
+process.exit(0);
