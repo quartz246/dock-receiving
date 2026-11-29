@@ -13,22 +13,45 @@ struct CheckWord {
     var word: String
 }
 
+struct TimedOut: Error {}
+@MainActor final class Once { private var done = false; func take() -> Bool { if done { return false }; done = true; return true } }
+/// Runs `f`, or throws TimedOut after `seconds`. A call that never returns (and ignores cancellation) is left behind,
+/// so it cannot hold up the rest of the check.
+@MainActor
+func limit<T: Sendable>(_ seconds: Double, _ f: @escaping @MainActor () async throws -> T) async throws -> T {
+    let once = Once()
+    return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+        Task { @MainActor in
+            do { let v = try await f(); if once.take() { cont.resume(returning: v) } }
+            catch { if once.take() { cont.resume(throwing: error) } }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(seconds))
+            if once.take() { cont.resume(throwing: TimedOut()) }
+        }
+    }
+}
+
 enum FirebaseCheck {
+    @MainActor static var stage = ""
     @MainActor static var rows: [(name: String, ok: Bool, detail: String, ms: Int)] = []
 
     @MainActor
     static func run() async {
         guard ProcessInfo.processInfo.environment["DOCK_DEMO_FIREBASE_CHECK"] == "1" else { return }
         rows = []
-        func step(_ name: String, _ f: () async throws -> String) async {
+        struct Problem: LocalizedError { let text: String; var errorDescription: String? { text } }
+        func step(_ name: String, _ f: @escaping @MainActor () async throws -> String) async {
             let t0 = Date()
             var ok = true, detail = ""
-            do { detail = try await f() } catch { ok = false; detail = "\((error as NSError).domain) \((error as NSError).code): \(error.localizedDescription)" }
+            do { detail = try await limit(20, f) }
+            catch is TimedOut { ok = false; detail = "timed out after 20 s" + (stage.isEmpty ? "" : " at stage: \(stage)") }
+            catch { ok = false; detail = "\((error as NSError).domain) \((error as NSError).code): \(error.localizedDescription)" + (stage.isEmpty ? "" : " (stage: \(stage))") }
+            stage = ""
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             rows.append((name, ok, detail, ms))
             log.notice("[FirebaseCheck] \(ok ? "PASS" : "FAIL", privacy: .public) \(name, privacy: .public) · \(String(detail.prefix(160)), privacy: .public) · \(ms) ms")
         }
-        struct Problem: LocalizedError { let text: String; var errorDescription: String? { text } }
         guard FirebaseApp.app() != nil else { log.error("[FirebaseCheck] FAIL no Firebase project in this build"); return }
         for _ in 0..<40 where Auth.auth().currentUser == nil { try? await Task.sleep(for: .seconds(0.25)) }
         await step("Authentication (anonymous)") {
@@ -38,8 +61,11 @@ enum FirebaseCheck {
         await step("Cloud Firestore (write, read back from the server, delete)") {
             let ref = Firestore.firestore().collection("warehouses").document(WarehouseLink.newCode()).collection("meta").document("check")
             let stamp = Int(Date().timeIntervalSince1970)
+            stage = "write sent, waiting for the server to confirm"
             try await ref.setData(["v": 1, "check": stamp])
+            stage = "write confirmed, reading back from the server"
             let back = try await ref.getDocument(source: .server)
+            stage = "read back, deleting"
             try await ref.delete()
             guard back.data()?["check"] as? Int == stamp else { throw Problem(text: "read back a different value") }
             return "round trip ok"
