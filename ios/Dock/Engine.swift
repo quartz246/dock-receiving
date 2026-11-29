@@ -542,6 +542,25 @@ enum Engine {
         }
     }
 
+    /// Paperwork calls that nobody is waiting on at a counter: up to `attempts` tries, `timeout` seconds each, with a
+    /// growing pause (2 s, 5 s, 9 s). Stops at once on a quota error or an error that a retry cannot fix.
+    static func cloudTry<T: Sendable>(_ what: String, attempts: Int = 3, timeout: Double = 30, _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+        var last: Error = DockError.emptyReply
+        for n in 1 ... max(attempts, 1) {
+            try CloudQuota.gate()
+            do { return try await withTimeout(timeout, op) }
+            catch {
+                last = error
+                if CloudQuota.isQuota(error) { CloudQuota.trip(error); throw error }
+                guard let reason = retryReason(error), n < attempts else { throw error }
+                let wait = [2.0, 5.0, 9.0][min(n - 1, 2)]
+                log.notice("[Dock] cloud try \(n) of \(attempts) failed (\(reason, privacy: .public)), again in \(Int(wait)) s (\(what, privacy: .public))")
+                try await Task.sleep(for: .seconds(wait))
+            }
+        }
+        throw last
+    }
+
     /// Overloaded, rate-limited, internal error, transport failure or our own timeout: worth one retry.
     static func retryReason(_ e: Error) -> String? {
         if case DockError.timeout = e { return "timeout" }

@@ -268,6 +268,7 @@ final class Station {
         saved = Saved(rid: rid, code: loc.code, zone: loc.zone, seconds: secs)
         savedCount += 1
         phase = .stored
+        if Shipping.readyZones.contains(loc.zone.rawValue) || loc.zone == .dg { if let dock { prepareInBackground(suite: l.suite, dock: dock) } }
         log.notice("[Dock] station stored \(self.rid, privacy: .public) -> \(loc.code, privacy: .public) in \(String(format: "%.1f", secs), privacy: .public) s cloud_calls_at_receiving=\(self.cloudCallsAtReceiving)")
     }
 
@@ -318,10 +319,15 @@ final class Station {
     @ObservationIgnored var eeiAsked: [String: String] = [:]
     /// The practice run of the filing agent (FilingAgent.swift): which shipment's sheet is open, and the demo flag's state.
     var filingFor: String?
+    /// Set by the Receiving screen and the demo driver: where the shipments are read from for the background prep.
+    @ObservationIgnored weak var dock: Dock?
     var filingAuto = false
     var practiceDone = false
-    /// Not used to decide. Only to print a "check this" line when a plain value comparison disagrees with the model.
-    static let eeiCheckValue = 2500.0
+    /// The rule, in code: a line worth more than USD 2,500 needs an export filing (EEI). No model decides this.
+    static let eeiThreshold = 2500.0
+    /// The shipment checklist per suite, built by Gemini from contents, destination and customs facts.
+    var checklist: [String: [CheckItem]] = [:]
+    @ObservationIgnored var checklistAsked: [String: String] = [:]
 
     func prepState(_ p: Shipping.Parcel) -> Prep {
         if let s = prep[p.rid] { return s }
@@ -409,6 +415,7 @@ final class Station {
             declarations[x.suite] = declaration(x, parcels: done)
             await draftEEI(x, parcels: done)
             docs[x.suite] = buildDocs(x, parcels: done)
+            await draftChecklist(x, parcels: done)
             log.notice("[Dock] prep documents suite=\(x.suite, privacy: .public) n=\(self.docs[x.suite]?.count ?? 0)")
         }
         log.notice("[Dock] prep done suite=\(x.suite, privacy: .public) ready=\(done.count)/\(x.parcels.count) in \(Engine.ms(since: t0)) ms")
@@ -476,16 +483,10 @@ struct EeiSuggestion {
     var note: String
 }
 
-/// Gemini decides whether the shipment needs an export filing at all, and drafts its codes. No value rule is given to it.
+/// Gemini prepares the export filing for the lines the value rule selected. It does not decide whether one is needed.
 @Generable
-struct EeiDecision {
-    @Guide(description: "true if Electronic Export Information (EEI) must be filed in the Automated Export System for this shipment under the US Foreign Trade Regulations; false if the shipment is exempt")
-    var required: Bool
-    @Guide(description: "The numbers of the lines that make the filing necessary. Empty when no filing is required.")
-    var lines: [Int]
-    @Guide(description: "One or two sentences: why the filing is or is not required, from the goods, values and destination given")
-    var reason: String
-    @Guide(description: "The section of 15 CFR Part 30 the decision rests on", .anyOf(["15 CFR 30.2(a)(1)", "15 CFR 30.2(a)(1)(iv)", "15 CFR 30.36", "15 CFR 30.37(a)", "to confirm"]))
+struct EeiPrep {
+    @Guide(description: "The section of 15 CFR Part 30 that requires this filing", .anyOf(["15 CFR 30.2(a)(1)", "15 CFR 30.2(a)(1)(iv)", "to confirm"]))
     var citation: String
     @Guide(description: "AES licence code. C33 means no licence required (NLR). Use 'to confirm' if the goods may need a licence.", .anyOf(["C33", "to confirm"]))
     var licenseCode: String
@@ -495,6 +496,31 @@ struct EeiDecision {
     var origin: String
     @Guide(description: "One short sentence on what the filer must check before filing. No invented numbers.")
     var note: String
+}
+
+/// One line of the shipment checklist.
+@Generable
+struct CheckDraftItem {
+    @Guide(description: "What to do, as a short instruction, at most 12 words")
+    var task: String
+    @Guide(description: "Why, from the facts given, at most 16 words")
+    var why: String
+    @Guide(description: "The kind of task", .anyOf(["packing", "label", "document", "filing", "check"]))
+    var kind: String
+}
+@Generable
+struct CheckDraft {
+    @Guide(description: "The checklist for this shipment, in the order the work is done, 4 to 9 items")
+    var items: [CheckDraftItem]
+}
+struct CheckItem: Hashable, Identifiable {
+    var task: String
+    var why: String
+    var kind: String
+    var done = false
+    /// "Gemini · Firebase AI Logic", or "rule" for an item the app added because the facts require it.
+    var by: String
+    var id: String { task }
 }
 
 /// Gemini's draft of the dangerous goods sheet for a parcel with lithium batteries. Marks and citations are kept only if
@@ -532,12 +558,12 @@ struct EeiDraft: Hashable {
     var forRids: [String]
     /// The values this was decided for.
     var key = ""
-    var decided = false
+    /// The value rule's answer (code): a filing is needed.
     var required = false
     var lines: [Int] = []
-    var reason = ""
     var citation = ""
-    var codeAgrees = true
+    /// Gemini answered and the codes below are its draft. false: needed, but it could not be prepared; retry.
+    var prepared = false
     var licenseCode = ""
     var exportInfoCode = ""
     var origin = ""
@@ -586,48 +612,131 @@ extension Station {
         log.notice("[Dock] demo values set for \(self.values.count) parcels")
     }
 
-    /// The typed value changed: Gemini decides again whether an export filing is needed, and the documents follow.
+    /// The typed value changed: the rule is applied again, the filing is prepared again if needed, the documents follow.
     func valuesChanged(_ x: Shipping.Shipment) {
         let done = x.parcels.filter { prepState($0).state == .ready }
         guard !done.isEmpty else { return }
-        Task { await draftEEI(x, parcels: done); docs[x.suite] = buildDocs(x, parcels: done) }
+        Task { await draftEEI(x, parcels: done); docs[x.suite] = buildDocs(x, parcels: done); await draftChecklist(x, parcels: done) }
     }
+    /// The export filing could not be prepared (Gemini did not answer): try again.
+    func retryEEI(_ x: Shipping.Shipment) { eeiAsked[x.suite] = nil; valuesChanged(x) }
 
-    /// Whether Electronic Export Information has to be filed in AES is decided by Gemini through Firebase AI Logic from the
-    /// lines (goods, tariff number, value, destination). The prompt carries no value rule and the code does not decide:
-    /// a plain comparison is kept only to print a "check this" line when it disagrees. Everything Gemini proposes is
-    /// marked to confirm. The app does not file anything.
+    /// A line worth more than USD 2,500 needs Electronic Export Information filed in AES: that is decided here, in code.
+    /// From there Gemini, through Firebase AI Logic, prepares the filing (codes, origin, the rule, what to check); all of
+    /// it is marked to confirm. If Gemini does not answer after three tries the filing stays listed as needed, not
+    /// prepared. The app does not file anything.
     func draftEEI(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) async {
-        guard parcels.allSatisfy({ values[$0.rid] != nil }) else { eei[x.suite] = nil; eeiAsked[x.suite] = nil; return }
+        let over = parcels.enumerated().filter { (values[$0.element.rid] ?? 0) > Self.eeiThreshold }
         let key = parcels.map { "\($0.rid)=\(Int(values[$0.rid] ?? 0))" }.joined(separator: ",")
+        guard !over.isEmpty else {
+            eei[x.suite] = nil; eeiAsked[x.suite] = nil
+            log.notice("[Dock] EEI needed=false (no line over USD 2,500, rule in code) values=\(key, privacy: .public)")
+            return
+        }
         guard eeiAsked[x.suite] != key else { return }
         eeiAsked[x.suite] = key
         let t0 = Date()
         let country = Dock.countryFull(x.country)
-        let lines = parcels.enumerated().map { n, p -> String in
+        var d = EeiDraft(forRids: over.map(\.element.rid))
+        d.key = key; d.required = true; d.lines = over.map { $0.offset + 1 }
+        let lines = over.map { n, p -> String in
             let s = prepState(p)
             return "Line \(n + 1): \(s.goods), quantity \(s.quantity), tariff number \(s.usLine.isEmpty ? (s.hs6.isEmpty ? "unknown" : s.hs6) : s.usLine), declared value USD \(Int(values[p.rid] ?? 0))"
         }.joined(separator: "\n")
-        var d = EeiDraft(forRids: [])
-        d.key = key
         if Cloud.enabled {
+            let prompt = "Shipment from the United States to \(country). These lines are each worth more than USD 2,500, so Electronic Export Information must be filed in the Automated Export System:\n\(lines)\nPrepare the filing: the codes, the origin, the rule, and what the filer must check."
             do {
-                let session = LanguageModelSession(model: Cloud.gemini, instructions: "You help a small US freight forwarder with export paperwork. From the US Foreign Trade Regulations (15 CFR Part 30), decide whether Electronic Export Information (EEI) must be filed in the Automated Export System for a shipment, and which lines make it necessary. Then suggest the codes for the filing. A person confirms everything before filing. Never invent an ITN, an EIN or a licence number.")
-                let r = try await session.respond(to: "Shipment from the United States to \(country). Each parcel is one tariff line:\n\(lines)\nIs an EEI filing required for this shipment?", generating: EeiDecision.self).content
-                d.decided = true; d.required = r.required; d.reason = r.reason; d.citation = r.citation
-                d.lines = r.required ? r.lines.filter { $0 >= 1 && $0 <= parcels.count } : []
-                if r.required && d.lines.isEmpty { d.lines = Array(1 ... parcels.count) }
-                d.forRids = d.lines.map { parcels[$0 - 1].rid }
+                let r = try await Engine.cloudTry("EEI filing") {
+                    let session = LanguageModelSession(model: Cloud.gemini, instructions: "You help a small US freight forwarder prepare Electronic Export Information (EEI) for the Automated Export System. You suggest the codes; a person confirms them before filing. Never invent an ITN, an EIN or a licence number.")
+                    return try await session.respond(to: prompt, generating: EeiPrep.self).content
+                }
+                d.prepared = true; d.citation = r.citation
                 d.licenseCode = r.licenseCode; d.exportInfoCode = r.exportInfoCode; d.origin = r.origin; d.note = r.note
                 d.by = "Gemini · Firebase AI Logic"; d.ms = Engine.ms(since: t0)
-            } catch { log.error("[Dock] EEI decision failed: \(String(reflecting: error), privacy: .public)") }
+            } catch { log.error("[Dock] EEI filing not prepared: \(String(reflecting: error), privacy: .public)") }
         }
         guard eeiAsked[x.suite] == key else { return }     // the values changed while Gemini was answering
-        let plain = parcels.contains { (values[$0.rid] ?? 0) > Self.eeiCheckValue }
-        d.codeAgrees = !d.decided || plain == d.required
         eei[x.suite] = d
-        if !d.decided { eeiAsked[x.suite] = nil }           // ask again next time
-        log.notice("[Dock] EEI need decided by=\(d.decided ? d.by : "nobody (no answer from Gemini)", privacy: .public) required=\(d.required) lines=\(d.lines.map(String.init).joined(separator: ","), privacy: .public) reason=\(d.reason, privacy: .public) citation=\(d.citation, privacy: .public) code_check=\(d.codeAgrees ? "agrees" : "DISAGREES", privacy: .public) values=\(key, privacy: .public) license=\(d.licenseCode, privacy: .public) code=\(d.exportInfoCode, privacy: .public) ms=\(d.ms)")
+        if !d.prepared { eeiAsked[x.suite] = nil }          // the next change or Retry asks again
+        log.notice("[Dock] EEI needed=true (rule in code: line over USD 2,500) lines=\(d.lines.map(String.init).joined(separator: ","), privacy: .public) prepared_by=\(d.prepared ? d.by : "nobody: could not prepare, retry", privacy: .public) citation=\(d.citation, privacy: .public) license=\(d.licenseCode, privacy: .public) code=\(d.exportInfoCode, privacy: .public) origin=\(d.origin, privacy: .public) values=\(key, privacy: .public) ms=\(d.ms)")
+    }
+
+    /// The shipment checklist: Gemini, through Firebase AI Logic, lists what has to be done before this shipment leaves,
+    /// from the contents, the destination and the customs facts. Items the facts make mandatory (lithium mark, export
+    /// filing, damaged goods) are added by the app if the model left them out. Ticks are kept on the receipt in Firestore.
+    func draftChecklist(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) async {
+        let country = Dock.countryFull(x.country)
+        let need = eei[x.suite]?.required == true
+        let facts = parcels.enumerated().map { n, p -> String in
+            let s = prepState(p)
+            var f = ["Parcel \(n + 1): \(s.goods), quantity \(s.quantity)"]
+            if let w = p.stock.weightLb { f.append(String(format: "%.1f lb", w)) }
+            if !s.hs6.isEmpty { f.append("HS \(s.hs6)") }
+            if let v = values[p.rid] { f.append("declared value USD \(Int(v))") }
+            if !s.condition.isEmpty { f.append("condition \(s.condition.replacingOccurrences(of: "_", with: " "))") }
+            if !s.lithium.isEmpty { f.append("lithium batteries: \(s.lithium.replacingOccurrences(of: "_", with: " "))" + (s.dg.map { $0.un.isEmpty ? "" : " (\($0.un))" } ?? "")) }
+            if !s.labels.isEmpty { f.append("labels: " + s.labels.joined(separator: ", ")) }
+            if !s.packing.isEmpty { f.append("packing note: " + s.packing) }
+            if !s.verdict.isEmpty { f.append("destination check: " + s.verdict) }
+            return f.joined(separator: "; ")
+        }.joined(separator: "\n")
+        let key = facts + "|\(need)"
+        guard checklistAsked[x.suite] != key else { return }
+        checklistAsked[x.suite] = key
+        let t0 = Date()
+        var items: [CheckItem] = []
+        if Cloud.enabled {
+            let prompt = "Shipment from the United States to \(country), \(parcels.count) parcel\(parcels.count == 1 ? "" : "s"):\n\(facts)\nExport filing (EEI) in AES: \(need ? "needed, a line is over USD 2,500" : "not needed for value").\nDocuments the app has drafted: commercial invoice, packing list, customs declaration\(need ? ", AES export filing" : "")\(parcels.contains { prepState($0).dg != nil } ? ", dangerous goods sheet" : "").\nWrite the checklist of what must be done before this shipment leaves."
+            do {
+                let r = try await Engine.cloudTry("shipment checklist") {
+                    let session = LanguageModelSession(model: Cloud.gemini, instructions: "You write the pre-shipment checklist for a small US shipper: packing, marks and labels, documents, filings and checks, from the facts given only. Each item is one action a worker can tick off. Do not invent regulations, numbers or fees. A person confirms everything.")
+                    return try await session.respond(to: prompt, generating: CheckDraft.self).content
+                }
+                items = r.items.prefix(10).map { CheckItem(task: $0.task, why: $0.why, kind: $0.kind, by: "Gemini · Firebase AI Logic") }
+            } catch { log.error("[Dock] checklist not built: \(String(reflecting: error), privacy: .public)") }
+        }
+        guard checklistAsked[x.suite] == key else { return }
+        let fromModel = items.count
+        func has(_ words: [String]) -> Bool { items.contains { i in words.contains { i.task.lowercased().contains($0) } } }
+        if parcels.contains(where: { !prepState($0).lithium.isEmpty }), !has(["lithium", "battery"]) {
+            items.append(CheckItem(task: "Apply the lithium battery mark and check the dangerous goods sheet", why: "a parcel holds lithium batteries", kind: "label", by: "rule"))
+        }
+        if need, !has(["eei", "aes", "export filing", "electronic export"]) {
+            items.append(CheckItem(task: "File the export filing (EEI) in AES and write the ITN on the invoice", why: "a line is worth more than USD 2,500", kind: "filing", by: "rule"))
+        }
+        if parcels.contains(where: { prepState($0).verdict == "restricted" }), !has(["restrict", "destination"]) {
+            items.append(CheckItem(task: "Check the destination restriction before shipping", why: "a parcel is restricted at the destination", kind: "check", by: "rule"))
+        }
+        if items.isEmpty { checklistAsked[x.suite] = nil }
+        let old = Dictionary((checklist[x.suite] ?? []).map { ($0.task, $0.done) }, uniquingKeysWith: { a, _ in a })
+        for i in items.indices { items[i].done = old[items[i].task] ?? false }
+        checklist[x.suite] = items
+        saveChecklist(x)
+        log.notice("[Dock] checklist suite=\(x.suite, privacy: .public) items=\(items.count) from_gemini=\(fromModel) added_by_rule=\(items.count - fromModel) ms=\(Engine.ms(since: t0)): \(items.map { "[\($0.kind)] \($0.task)" }.joined(separator: " | "), privacy: .public)")
+    }
+    func saveChecklist(_ x: Shipping.Shipment) {
+        guard let first = x.parcels.first, let items = checklist[x.suite] else { return }
+        Cloud.updateReceipt(id: first.rid, ["checklist": items.map { ["task": $0.task, "why": $0.why, "kind": $0.kind, "done": $0.done, "by": $0.by] as [String: Any] }])
+    }
+    func tick(_ x: Shipping.Shipment, _ item: CheckItem) {
+        guard let i = checklist[x.suite]?.firstIndex(where: { $0.task == item.task }) else { return }
+        checklist[x.suite]![i].done.toggle()
+        saveChecklist(x)
+    }
+
+    /// Right after a parcel is put away, and before anyone picks it: the shipment it belongs to is prepared in the
+    /// background (contents photo to Gemini, codes, documents, checklist), so Ship prep opens with everything ready.
+    /// The app makes these calls itself while it is open and online; there is no server. The label is never sent.
+    func prepareInBackground(suite: String, dock: Dock) {
+        guard Cloud.enabled, ProcessInfo.processInfo.environment["DOCK_DEMO_NO_BACKGROUND"] != "1" else { return }
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            while prepping { try? await Task.sleep(for: .milliseconds(400)) }
+            guard let x = dock.shipments.first(where: { $0.suite == suite }), !allReady(x) || docs[suite] == nil else { return }
+            log.notice("[Dock] background prep start suite=\(suite, privacy: .public) parcels=\(x.parcels.count)")
+            await prepare(x)
+            log.notice("[Dock] background prep done suite=\(suite, privacy: .public) documents=\(self.docs[suite]?.count ?? 0) checklist=\(self.checklist[suite]?.count ?? 0)")
+        }
     }
 
     /// The only marks and rules a dangerous goods sheet may show. Anything else the model writes is dropped.
@@ -707,21 +816,18 @@ extension Station {
         exp.columns = ["No", "Goods", "HS / Schedule B", "Destination check", "Line value", "EEI needed"]
         exp.widths = [0.06, 0.34, 0.15, 0.19, 0.13, 0.13]
         let d0 = eei[x.suite]
-        let decided = d0?.decided == true
-        func needs(_ n: Int, _ p: Shipping.Parcel) -> String { value(p) == nil ? "value needed" : !decided ? "not decided" : d0!.lines.contains(n) ? "YES" : "no" }
-        exp.rows = items.map { n, p, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, usd(value(p)), needs(n, p)] }
-        exp.remarksTitle = "EXPORT FILING DECISION (UNITED STATES)"
-        let overLines = items.filter { decided && d0!.required && d0!.lines.contains($0.0) }
-        var decision: [String] = []
-        if let d = d0, d.decided {
-            decision.append("Decided by \(d.by): an EEI filing in AES is \(d.required ? "required" : "not required"). \(d.reason)")
-            decision.append("Rule cited by the model: \(d.citation) (confirm).")
-            if !overLines.isEmpty { decision.append("Line \(overLines.map { "\($0.0)" }.joined(separator: ", ")): see the document \"AES export filing (EEI)\".") }
-            if !d.codeAgrees { decision.append("CHECK THIS: a plain comparison of the line values gives a different answer. Confirm before shipping.") }
+        func needs(_ p: Shipping.Parcel) -> String { value(p).map { $0 > Self.eeiThreshold ? "YES" : "no" } ?? "value needed" }
+        exp.rows = items.map { n, p, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, usd(value(p)), needs(p)] }
+        exp.remarksTitle = "RULE (UNITED STATES)"
+        let overLines = items.filter { (value($0.1) ?? 0) > Self.eeiThreshold }
+        var decision = ["Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than USD 2,500, or when the goods need an export licence."]
+        if !overLines.isEmpty {
+            decision.append("Line \(overLines.map { "\($0.0)" }.joined(separator: ", ")) over USD 2,500: an export filing is needed. "
+                            + (d0?.prepared == true ? "Prepared by \(d0!.by): see the document \"AES export filing (EEI)\"." : "NEEDED: COULD NOT PREPARE (no answer from Gemini). RETRY."))
         } else if items.allSatisfy({ value($0.1) != nil }) {
-            decision.append("Not decided: Gemini did not answer (no connection). Check 15 CFR Part 30 before shipping.")
+            decision.append("No line is over USD 2,500: no EEI for value. Exemption citation: NOEEI 30.37(a).")
         } else {
-            decision.append("Enter the declared value per line. Gemini then decides whether an export filing is needed.")
+            decision.append("Enter the declared value per line to decide.")
         }
         exp.remarks = decision + items.compactMap { (n, _, s) -> String? in s.verdictNote.isEmpty ? nil : "Line \(n): \(s.verdictNote)" }
         exp.fields = ["ITN or exemption citation", "Filed by and date"]
@@ -729,18 +835,19 @@ extension Station {
         if !overLines.isEmpty {
             let d = eei[x.suite]
             func sug(_ v: String?) -> String { (v ?? "").isEmpty ? "to fill in" : v! + " (suggested, confirm)" }
-            var e = ShipDoc(id: ref + "-eei", title: "AES export filing (EEI)", note: "prepared for ACE AESDirect · not filed", ref: ref, date: day)
+            let ready = d?.prepared == true
+            var e = ShipDoc(id: ref + "-eei", title: "AES export filing (EEI)", note: ready ? "prepared for ACE AESDirect · not filed" : "needed · could not prepare, retry", ref: ref, date: day)
             e.boxes = [["U.S. Principal Party in Interest (USPPI)", Self.demoShipper + "\nEIN: to fill in"], ["Ultimate consignee", consignee],
                        ["Country of ultimate destination", country], ["Date of export · Mode of transport", "\(day) · to fill in (air / vessel)"],
                        ["Export information code", sug(d?.exportInfoCode)], ["Licence code", sug(d?.licenseCode)],
-                       ["ITN", "__________________  issued by AES when filed"], ["Status", "PREPARED FOR FILING IN ACE AESDIRECT. NOT FILED."]]
+                       ["ITN", "__________________  issued by AES when filed"], ["Status", ready ? "PREPARED FOR FILING IN ACE AESDIRECT. NOT FILED." : "NEEDED: COULD NOT PREPARE. RETRY. NOT FILED."]]
             e.columns = ["Line", "Schedule B / HTS", "Commodity description", "Qty", "Shipping weight", "Value (USD)", "D/F"]
             e.widths = [0.07, 0.15, 0.34, 0.07, 0.14, 0.13, 0.10]
             e.rows = overLines.map { n, p, s in ["\(n)", s.usLine.isEmpty ? hs(s) : s.usLine, s.goods, "\(s.quantity)", lb(p), usd(value(p)), (d?.origin ?? "").isEmpty ? "?" : d!.origin] }
             e.remarksTitle = "HOW THIS WAS PREPARED"
-            e.remarks = ["Why this filing: \(d?.reason ?? "") Rule cited by the model: \(d?.citation ?? "to confirm") (confirm).",
-                         "Lines listed are the ones Gemini found to need the filing. Description, quantity and tariff number come from the shipment prep (Gemini through Firebase AI Logic, checked against the tariff rulings).",
-                         (d?.by.isEmpty == false) ? "Codes suggested by \(d!.by)" + (d!.note.isEmpty ? "." : ": \(d!.note)") : "No model suggestion: the codes are left to fill in.",
+            e.remarks = ["Why this filing: the lines listed are each worth more than USD 2,500 (the app's rule)." + (ready ? " Rule cited by the model: \(d!.citation) (confirm)." : ""),
+                         "Description, quantity and tariff number come from the shipment prep (Gemini through Firebase AI Logic, checked against the tariff rulings).",
+                         ready ? "Codes suggested by \(d!.by)" + (d!.note.isEmpty ? "." : ": \(d!.note)") : "Gemini did not answer: the codes are left to fill in. Retry when the connection is back.",
                          "This app does not file with AES and cannot issue an ITN. Demo data: not a real company, EIN or filing."]
             e.fields = ["Filed in AESDirect by", "ITN and date"]
             out.append(e)
@@ -1025,6 +1132,7 @@ struct StationView: View {
                 }
                 .padding(14)
             }
+            .task { st.dock = dock }
             .navigationTitle("Receiving")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1200,6 +1308,7 @@ struct PrepView: View {
                         } else if let x = st.shipment(dock) {
                             shipmentCard(x)
                             ForEach(x.parcels) { p in parcelRow(p).id(p.rid) }
+                            if let items = st.checklist[x.suite], !items.isEmpty { checklistCard(items, x).id("checklist") }
                             if let list = st.docs[x.suite] { docsCard(list, x).id("paper") }
                             if st.allReady(x) { pickCard(x).id("pick") }
                         } else {
@@ -1284,7 +1393,7 @@ struct PrepView: View {
                         TextField("USD", value: Binding(get: { st.values[p.rid] }, set: { st.values[p.rid] = $0; if let x = st.shipment(dock) { st.valuesChanged(x) } }), format: .currency(code: "USD"))
                             .keyboardType(.decimalPad).font(.subheadline.weight(.semibold)).frame(maxWidth: 130)
                             .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.fill, in: .rect(cornerRadius: 8))
-                        if st.eei.values.contains(where: { $0.forRids.contains(p.rid) }) { Text("export filing needed").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
+                        if (st.values[p.rid] ?? 0) > Station.eeiThreshold { Text("over $2,500 · export filing").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
                     }
                     if let g = s.dg { Text("Lithium battery · " + (g.un.isEmpty ? "dangerous goods sheet to fill in" : g.un + " · dangerous goods sheet drafted")).font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
                     cloudTag("Gemini · Firebase AI Logic · photo " + String(format: "%.1f s", Double(s.inspectMs) / 1000))
@@ -1295,6 +1404,29 @@ struct PrepView: View {
                 }
             }
             Spacer(minLength: 0)
+        }.card()
+    }
+
+    func checklistCard(_ items: [CheckItem], _ x: Shipping.Shipment) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Shipment checklist", systemImage: "checklist").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
+                Spacer()
+                Text("\(items.filter(\.done).count) of \(items.count)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            ForEach(items) { i in
+                Button { st.tick(x, i) } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: i.done ? "checkmark.circle.fill" : "circle").font(.title3).foregroundStyle(i.done ? Color.green : Color(white: 0.45))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(i.task).font(.subheadline.weight(.semibold)).strikethrough(i.done).multilineTextAlignment(.leading)
+                            Text(i.why + (i.by == "rule" ? " · added by rule" : "")).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                        }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            cloudTag("Built by Gemini · Firebase AI Logic from contents, destination and customs")
         }.card()
     }
 
@@ -1314,7 +1446,11 @@ struct PrepView: View {
                         .accessibilityLabel("Print \(d.title)")
                 }
             }
-            if list.contains(where: { $0.id.hasSuffix("-eei") }) {
+            if let d = st.eei[x.suite], d.required, !d.prepared {
+                Button { st.retryEEI(x) } label: { Label("Export filing needed · could not prepare · Retry", systemImage: "arrow.clockwise").frame(maxWidth: .infinity, minHeight: 40) }
+                    .buttonStyle(.bordered).tint(.orange)
+            }
+            if st.eei[x.suite]?.prepared == true {
                 Button { st.filingFor = x.suite } label: { Label("Practice run: Firebase AI fills the filing form", systemImage: "wand.and.stars").frame(maxWidth: .infinity, minHeight: 40) }
                     .buttonStyle(.bordered)
                     .sheet(isPresented: Binding(get: { st.filingFor == x.suite }, set: { if !$0 { st.filingFor = nil } })) {
@@ -1415,6 +1551,7 @@ extension Station {
             case .contents: if !parcels.isEmpty { parcels[parcels.count - 1].contents = s.file }
             }
         }
+        self.dock = dock
         log.notice("[Dock] station auto shift start parcels=\(parcels.count) hold=\(hold)")
         dock.tab = 0
         for (i, p) in parcels.enumerated() {
@@ -1440,8 +1577,14 @@ extension Station {
         dock.tab = Dock.shipTab
         await pause(hold)
         if let x = shipment(dock) {
-            await prepare(x)
+            await settle({ !self.prepping }, max: 240)       // the background prep that started when the parcels were stored
+            await prepare(x)                                 // does nothing for parcels already prepared
             await pause(hold)
+            if checklist[x.suite]?.isEmpty == false {
+                dock.scrollTo = "checklist"; await pause(hold + 2)
+                for i in (checklist[x.suite] ?? []).prefix(3) { tick(x, i); await pause(0.9) }
+                await pause(hold)
+            }
             dock.scrollTo = "paper"; await pause(hold + 1)
             if let list = docs[x.suite] {
                 viewing = list.first; await pause(hold + 2)                        // the commercial invoice, on screen
@@ -1450,7 +1593,7 @@ extension Station {
                 if let g = list.first(where: { $0.id.hasSuffix("-dg") }) { viewing = g; await pause(hold + 3.5) }    // the dangerous goods sheet, when a parcel has lithium batteries
                 viewing = nil; await pause(1.2)
                 // DOCK_DEMO_FILING=1: the practice run of the filing agent, on the practice form (never ACE)
-                if ProcessInfo.processInfo.environment["DOCK_DEMO_FILING"] == "1", list.contains(where: { $0.id.hasSuffix("-eei") }) {
+                if ProcessInfo.processInfo.environment["DOCK_DEMO_FILING"] == "1", eei[x.suite]?.prepared == true {
                     practiceDone = false; filingAuto = true; filingFor = x.suite
                     await settle({ self.practiceDone }, max: 180)
                     await pause(hold + 2)
