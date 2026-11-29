@@ -11,7 +11,7 @@
 </head>
 <body>
   <header class="top">
-    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#2fd08a"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#0b1118" stroke-width="2.4" stroke-linejoin="round"/></svg>FireDock<small id="station">Receiving</small></div>
+    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#ff5a1f"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></svg>FireDock<small id="station">Receiving</small></div>
     <div class="status">
       <span id="sync" class="chip" title="Firestore sync"></span>
       <span id="device" class="chip" title="On-device model">checking…</span>
@@ -99,7 +99,7 @@
 
 
       <article class="card done" id="doneCard" hidden>
-        <svg class="check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#2fd08a"/><path d="M6.5 12.5l3.5 3.5 7.5-8" stroke="#0b1118" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#2fd08a"/><path d="M6.5 12.5l3.5 3.5 7.5-8" stroke="#000" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <div id="doneText" class="done-text"></div>
         <div id="doneSub" class="muted"></div>
         <h3 class="section">Just received</h3>
@@ -157,6 +157,7 @@
     <button data-tab="warehouse">Stock <span id="stockCount" class="count"></span></button>
     <button data-tab="ship">Ship <span id="shipBadge" class="count"></span></button>
     <button data-tab="today">Today <span id="recvCount" class="count"></span></button>
+    <a href="office.html">Paperwork</a>
   </nav>
 
   <div id="voicePanel" class="sheet" hidden>

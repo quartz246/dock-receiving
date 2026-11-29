@@ -8,6 +8,7 @@ import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js
 import { readyShipments, pickStops, pickOrder } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
 import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
+setVoice(false);      // this app does not speak: text and cards only
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -478,7 +479,7 @@ window.addEventListener('online', () => drainQueue());
 // ---------- boot ----------
 (async () => {
   renderVoiceToggle(); renderMeters(); setStep('scan');
-  loadBank().then(n => console.info('voice bank clips', n));
+  // no voice bank: the app does not speak
   // Local-only demo photo (git-ignored, never uploaded): used first when present.
   fetch('/data/pkg5.jpg', { method: 'HEAD' }).then(r => { if (r.ok && (r.headers.get('content-type') || '').startsWith('image')) SAMPLES.inspect.unshift('pkg5'); }).catch(() => {});
   await loadSettings(); buildModels(); loadHtsRag().catch(e => console.warn("hts rag pack", e));

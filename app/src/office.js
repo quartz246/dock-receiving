@@ -7,6 +7,7 @@ import { firebaseCheck, checkHtml } from './fbcheck.js';
 import { buildModels, inspectInCloud } from './ai.js';
 import { readyShipments } from './shipping.js';
 import { cleanCode, jobs } from './print.js';
+import { EEI_THRESHOLD, eeiLines, draftEEI, draftChecklist, draftDG, eeiDoc, dgDoc, hasLithium } from './paperwork.js';
 import customers from '../public/data/demo-customers.json';
 import hs6 from '../public/data/hs6.json';
 
@@ -21,6 +22,9 @@ let code = cleanCode(localStorage.getItem('warehouse.code') || '');
 let inStock = [], stop = [], busy = false;
 const work = {};        // rid -> { state, error, ms }
 const built = {};       // suite -> docs
+const values = JSON.parse(localStorage.getItem('declared.values') || '{}');   // rid -> declared value in USD, typed here
+const paper2 = {};      // suite -> { key, busy, eei, checklist, dg: { rid: draft } }
+const auto = {};        // rid -> a background prepare was started for it
 const col = name => code.length === 26 ? collection(db, 'warehouses', code, name) : collection(db, name);
 
 // ---------- documents (same three as the apps) ----------
@@ -64,7 +68,7 @@ async function prepare(x) {
       const goods = r.customs_description && r.customs_description.toLowerCase() !== 'unknown' ? r.customs_description : r.contents;
       if (!goods || goods.toLowerCase() === 'unknown') throw new Error('Gemini could not tell what is in the photo: open the parcel and take the contents again');
       await updateDoc(doc(col('receipts'), p.rid), { prep: 'ready', package_source: 'in_cloud', condition: r.condition === 'intact' ? 'ok' : r.condition, contents: r.contents || '', customs_description: goods,
-        quantity: Math.max(1, r.quantity || 1), hs6: String(r.hs6 || '').replace(/\D/g, '').slice(0, 6), destination_verdict: r.destination_verdict || '', pack_summary: r.pack_summary || r.packing || '', prepared_on: 'web' });
+        quantity: Math.max(1, r.quantity || 1), hs6: String(r.hs6 || '').replace(/\D/g, '').slice(0, 6), destination_verdict: r.destination_verdict || '', pack_summary: r.pack_summary || r.packing || '', lithium: r.lithium || 'none', prepared_on: 'web' });
       work[p.rid] = { state: 'ready', ms: Date.now() - t0 };
       console.log(`[Dock] prep ${p.rid} ok ms=${Date.now() - t0} hs6=${r.hs6}`);
     } catch (e) {
@@ -95,19 +99,66 @@ function render() {
   // Prep
   if (!ships.length) { $('prep').innerHTML = '<p class="muted">No shipment is ready. Parcels appear here once a dock device has put them away for a customer on file.</p>'; return; }
   const x = ships[0], ready = x.parcels.filter(p => p.customs_description), all = ready.length === x.parcels.length;
-  const docs = ready.length ? (built[x.suite] = buildDocs(x, new Date().toISOString().slice(0, 10))) : null;
+  const today = new Date().toISOString().slice(0, 10);
+  const docs = ready.length ? (built[x.suite] = [...buildDocs(x, today), ...extraDocs(x, today)]) : null;
+  // In the background, before anyone picks: prepare what is not prepared yet, then the checklist and the filings.
+  if (!busy && !all) { const todo = x.parcels.filter(p => !p.customs_description && !auto[p.rid]); if (todo.length) { todo.forEach(p => auto[p.rid] = true); setTimeout(() => prepare(x), 0); } }
+  if (all) setTimeout(() => paperwork(x), 0);
   $('prep').innerHTML = `<div class="card"><div class="muted">NEXT SHIPMENT · ${ships.length} waiting</div><h1>Suite ${esc(x.suite)} → ${esc(country(x.country))}</h1><div class="muted">${x.parcels.length} parcel${x.parcels.length === 1 ? '' : 's'} · ${lb(x.lb)}${x.held ? ` · ${x.held} more held back` : ''}</div>
     <table>${x.parcels.map(p => { const w = work[p.rid] || {}; return `<tr><td class="code">${esc(p.location?.code)}</td><td>${esc(p.rid)}</td><td>${p.customs_description ? `<span class="good">${esc(p.customs_description)}${p.quantity > 1 ? ' × ' + p.quantity : ''}</span><div class="muted">HS ${esc(hsText(p.hs6) || 'to confirm')}${w.ms ? ` · Gemini · Firebase AI Logic · ${w.ms} ms` : ''}</div>` : w.state === 'working' ? 'Gemini is looking at the contents photo…' : w.state === 'failed' ? `<span class="bad">${esc(w.error)}</span>` : '<span class="muted">contents not analysed yet</span>'}</td></tr>`; }).join('')}</table>
     <button id="doPrep" ${busy || all ? 'disabled' : ''}>${busy ? 'Preparing…' : all ? 'Prepared' : 'Prepare the shipment'}</button></div>` +
     (docs ? `<div class="card"><div class="muted">DOCUMENTS · FILLED IN FROM WHAT GEMINI FOUND</div>${docs.map((d, i) => `<div><b>${esc(d.title)}</b> <button class="ghost" data-view="${i}">View</button><button class="ghost" data-print="${i}">Print</button></div>`).join('')}
       <button id="printAll">Print all</button><button class="ghost" id="queueIt">Send to the print station</button><button class="go" id="shipIt" ${all ? '' : 'disabled'}>Picked and shipped</button><div id="viewer"></div>
       <p class="muted">Print uses this computer's printer. The copy sent to the print station says "(name on file)" in place of the consignee's name.</p></div>` : '');
+  $('prep').insertAdjacentHTML('beforeend', paperworkHtml(x));
+  document.querySelectorAll('.val').forEach(el => el.onchange = () => { const v = parseFloat(el.value.replace(/[^0-9.]/g, '')) || 0; if (v) values[el.dataset.rid] = v; else delete values[el.dataset.rid]; localStorage.setItem('declared.values', JSON.stringify(values)); render(); });
+  document.querySelectorAll('.tick').forEach(el => el.onchange = () => tick(x, +el.dataset.i));
+  if ($('retryPaper')) $('retryPaper').onclick = () => { paper2[x.suite].key = ''; paperwork(x); };
   $('doPrep').onclick = () => prepare(x);
   if (docs) {
     document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => { $('viewer').innerHTML = paper(docs[+b.dataset.view]); });
     document.querySelectorAll('[data-print]').forEach(b => b.onclick = () => printPapers([docs[+b.dataset.print]]));
     $('printAll').onclick = () => printPapers(docs); $('queueIt').onclick = () => queuePrint(x).then(() => tab('print')); $('shipIt').onclick = () => ship(x);
   }
+}
+
+// ---------- checklist, dangerous goods sheet, export filing (same as the iPhone) ----------
+// Runs by itself once every parcel of the shipment is prepared, and again when a declared value changes.
+async function paperwork(x) {
+  const key = x.parcels.map(p => `${p.rid}=${Math.round(values[p.rid] || 0)}:${p.customs_description || ''}`).join(',');
+  const st = paper2[x.suite] ||= { dg: {} };
+  if (st.key === key || st.busy) return;
+  st.busy = true; st.key = key; render();
+  const dest = country(x.country), first = x.parcels[0];
+  try {
+    st.eei = await draftEEI(x, x.parcels, values, dest);
+    for (const p of x.parcels.filter(hasLithium)) if (!st.dg[p.rid]) { try { st.dg[p.rid] = await draftDG(p, dest); } catch (e) { st.dg[p.rid] = { error: String(e?.message || e).slice(0, 160), marks: [], citations: [] }; } }
+    st.checklist = await draftChecklist(x, x.parcels, values, dest, !!st.eei?.required, st.checklist || first.checklist || []);
+    if (st.checklist.length) await updateDoc(doc(col('receipts'), first.rid), { checklist: st.checklist });
+  } catch (e) { console.error('[Dock] paperwork failed', e); }
+  st.busy = false; render();
+}
+async function tick(x, i) {
+  const st = paper2[x.suite]; if (!st?.checklist?.[i]) return;
+  st.checklist[i].done = !st.checklist[i].done; render();
+  await updateDoc(doc(col('receipts'), x.parcels[0].rid), { checklist: st.checklist });
+}
+function extraDocs(x, date) {
+  const st = paper2[x.suite], dest = country(x.country), out = [];
+  if (!st) return out;
+  for (const p of x.parcels) if (st.dg[p.rid] && !st.dg[p.rid].error) out.push(dgDoc(x, p, st.dg[p.rid], dest, date));
+  if (st.eei?.required) out.push(eeiDoc(x, st.eei, x.parcels, values, dest, SHIPPER, date));
+  return out;
+}
+function paperworkHtml(x) {
+  const st = paper2[x.suite] || { dg: {} }, list = st.checklist || x.parcels[0].checklist || [], over = eeiLines(x.parcels, values);
+  const vals = `<div class="card"><div class="muted">DECLARED VALUE · A LINE OVER USD ${EEI_THRESHOLD.toLocaleString('en-US')} NEEDS AN EXPORT FILING (RULE IN THE APP)</div>
+    <table>${x.parcels.map((p, i) => `<tr><td>Line ${i + 1}</td><td>${esc(p.customs_description || 'not analysed yet')}</td><td>USD <input class="val" data-rid="${esc(p.rid)}" inputmode="numeric" value="${values[p.rid] ? Math.round(values[p.rid]) : ''}" placeholder="value" style="width:110px"></td><td>${(values[p.rid] || 0) > EEI_THRESHOLD ? '<span class="bad">over $2,500 · export filing</span>' : ''}</td></tr>`).join('')}</table>
+    ${over.length ? `<p><b>Export filing needed</b> for line${over.length === 1 ? '' : 's'} ${over.map(l => l.n).join(', ')}. ${st.eei?.prepared ? `<span class="good">Prepared by Gemini · Firebase AI Logic · ${st.eei.ms} ms · ready to file.</span> Licence ${esc(st.eei.licenseCode)}, code ${esc(st.eei.exportInfoCode)}, origin ${esc(st.eei.origin)}. ${esc(st.eei.note)}` : st.busy ? 'Gemini is preparing it…' : st.eei ? `<span class="bad">Needed · could not prepare.</span> <button class="ghost" id="retryPaper">Retry</button>` : ''}</p>` : '<p class="muted">No line is over USD 2,500: no export filing is needed for value.</p>'}</div>`;
+  const check = `<div class="card"><div class="muted">SHIPMENT CHECKLIST · BUILT BY FIREBASE AI FROM CONTENTS, DESTINATION AND CUSTOMS${st.busy ? ' · working…' : ''}</div>
+    ${list.length ? list.map((c, i) => `<label style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-bottom:1px solid #262b33;cursor:pointer"><input type="checkbox" class="tick" data-i="${i}" ${c.done ? 'checked' : ''} style="width:20px;height:20px;margin-top:2px">
+      <span><b>${esc(c.task)}</b><div class="muted">${esc(c.why)} · ${esc(c.kind)} · ${esc(c.by)}</div></span></label>`).join('') : `<p class="muted">${st.busy ? 'Gemini is writing the checklist…' : 'The checklist appears once every parcel is prepared.'}</p>`}</div>`;
+  return vals + check;
 }
 
 // ---------- print station ----------
@@ -140,12 +191,12 @@ function listen() {
   stop.push(onSnapshot(query(col('receipts'), where('print_status', '==', 'printed'), where('printed_day', '==', today)), snap => { $('done').textContent = jobs(snap.docs.map(d => d.data())).map(j => `${j.suite} (${j.rids.length})`).join(' · ') || 'none yet'; }, () => {}));
 }
 function tab(name) {
-  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  document.querySelectorAll('nav button[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   document.querySelectorAll('main section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + name));
 }
 
 if (typeof document !== 'undefined' && $('prep')) {
-  document.querySelectorAll('nav button').forEach(b => b.onclick = () => tab(b.dataset.tab));
+  document.querySelectorAll('nav button[data-tab]').forEach(b => b.onclick = () => tab(b.dataset.tab));
   $('join').onclick = async () => {
     const c = cleanCode($('code').value);
     if (c.length !== 26) { $('note').textContent = `A warehouse code has 26 letters and digits. This one has ${c.length}.`; return; }
