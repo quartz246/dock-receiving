@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FireDock · print station</title>
+  <style>
+    body { font: 15px/1.45 system-ui, sans-serif; margin: 0; background: #0b0d10; color: #e8eaed; }
+    header { display: flex; align-items: center; gap: 12px; padding: 12px 18px; background: #14171c; border-bottom: 1px solid #262b33; }
+    header b { color: #ffb648; letter-spacing: .04em; } .chip { font-size: 12px; padding: 3px 9px; border-radius: 99px; background: #262b33; }
+    .ok { background: #173d27; color: #5fe08f; } .warn { background: #44351a; color: #ffb648; }
+    main { max-width: 860px; margin: 0 auto; padding: 18px; }
+    .job { background: #171a1f; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
+    .job h2 { margin: 0 0 4px; font-size: 18px; } .muted { color: #8e8e93; font-size: 13px; }
+    button { font: inherit; font-weight: 700; border: 0; border-radius: 99px; padding: 9px 18px; background: #ffb648; color: #000; cursor: pointer; margin: 8px 8px 0 0; }
+    button.ghost { background: transparent; color: #e8eaed; border: 1px solid #3a4049; }
+    input { font: 14px ui-monospace, monospace; padding: 8px 10px; width: 300px; background: #0b0d10; color: #e8eaed; border: 1px solid #3a4049; border-radius: 8px; }
+    pre.doc { display: none; }
+    @media print {
+      body { background: #fff; color: #000; } header, main { display: none; }
+      #sheet { display: block; } #sheet pre { font: 11pt/1.4 ui-monospace, monospace; white-space: pre-wrap; page-break-after: always; margin: 0; }
+      #sheet pre:last-child { page-break-after: auto; } #sheet h1 { font: 700 16pt system-ui, sans-serif; margin: 0 0 10pt; }
+    }
+    #sheet { display: none; }
+  </style>
+</head>
+<body>
+  <header><b>FIREDOCK</b> <span>Print station</span> <span id="state" class="chip">starting…</span> <span id="where" class="chip"></span></header>
+  <main>
+    <p class="muted">The office computer by the printer. Documents queued at shipment prep on any device arrive here from Firestore; this page prints them on the printer this computer is connected to and marks them printed. The queued copy never carries the consignee's name.</p>
+    <p><input id="code" placeholder="warehouse code (empty = demo warehouse)" autocomplete="off" /> <button id="join" class="ghost">Use this warehouse</button></p>
+    <div id="queue"></div>
+    <h3 class="muted">Printed today</h3>
+    <div id="done" class="muted"></div>
+  </main>
+  <div id="sheet"></div>
+  <script type="module" src="/src/print.js"></script>
+</body>
+</html>
