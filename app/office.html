@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FireDock · back office</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font: 15px/1.45 system-ui, sans-serif; margin: 0; background: #0b0d10; color: #e8eaed; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 18px; background: #14171c; border-bottom: 1px solid #262b33; }
+    header b { color: #ffb648; letter-spacing: .04em; } .chip { font-size: 12px; padding: 3px 9px; border-radius: 99px; background: #262b33; }
+    .ok { background: #173d27; color: #5fe08f; } .warn { background: #44351a; color: #ffb648; }
+    nav { margin-left: auto; display: flex; gap: 6px; } nav button { background: transparent; color: #e8eaed; border: 1px solid #3a4049; }
+    nav button.on { background: #ffb648; color: #000; border-color: #ffb648; }
+    main { max-width: 980px; margin: 0 auto; padding: 18px; } section { display: none; } section.on { display: block; }
+    h1 { font-size: 24px; margin: 0 0 4px; } .k { color: #ffb648; font-size: 12px; font-weight: 800; letter-spacing: .05em; }
+    .card { background: #171a1f; border-radius: 12px; padding: 14px 16px; margin: 12px 0; } .muted { color: #8e8e93; font-size: 13px; }
+    button { font: inherit; font-weight: 700; border: 0; border-radius: 99px; padding: 8px 16px; background: #ffb648; color: #000; cursor: pointer; margin: 6px 6px 0 0; }
+    button.ghost { background: transparent; color: #e8eaed; border: 1px solid #3a4049; } button:disabled { opacity: .45; cursor: default; }
+    button.go { background: #30d158; }
+    input { font: 14px ui-monospace, monospace; padding: 8px 10px; width: 320px; max-width: 100%; background: #0b0d10; color: #e8eaed; border: 1px solid #3a4049; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; } td, th { text-align: left; padding: 6px 8px; border-bottom: 1px solid #262b33; font-size: 14px; vertical-align: top; }
+    .code { font-family: ui-monospace, monospace; font-weight: 700; } .zones { display: flex; gap: 8px; flex-wrap: wrap; } .zones div { background: #171a1f; border-radius: 10px; padding: 8px 14px; text-align: center; }
+    .zones b { display: block; font-size: 20px; } .good { color: #5fe08f; } .bad { color: #ff5d5d; } .thumb { width: 64px; height: 64px; object-fit: cover; border-radius: 6px; }
+    .paper { background: #fff; color: #000; border-radius: 6px; padding: 18px; margin-top: 10px; }
+    .paper h2 { margin: 0 0 8px; font-size: 18px; } .paper table { margin: 8px 0; } .paper td, .paper th { border: 1px solid #000; font-size: 12px; padding: 4px 6px; }
+    .paper th { background: #eee; } .paper .b td { width: 50%; } .paper .l { font-size: 9px; color: #444; text-transform: uppercase; } .paper .f { border-bottom: 1px solid #000; height: 22px; margin-top: 10px; font-size: 9px; color: #444; }
+    #sheet { display: none; }
+    @media print { header, main { display: none; } body { background: #fff; } #sheet { display: block; } #sheet .paper { border-radius: 0; padding: 0; page-break-after: always; } #sheet .paper:last-child { page-break-after: auto; } }
+  </style>
+</head>
+<body>
+  <header><b>FIREDOCK</b> <span>Back office</span> <span id="state" class="chip">starting…</span> <span id="where" class="chip"></span>
+    <nav><button data-tab="prep" class="on">Ship prep</button><button data-tab="stock">Stock</button><button data-tab="print">Print station</button><button data-tab="settings">Settings</button></nav></header>
+  <main>
+    <section id="tab-prep" class="on">
+      <div class="k">SHIPMENT PREP · CLOUD</div><h1>Gemini writes the paperwork</h1>
+      <p class="muted">Parcels are received on the dock devices, on device only. Here Gemini, through Firebase AI Logic, looks at each parcel's contents photo and fills in the description, quantity and HS code; the documents are laid out and printed from this computer.</p>
+      <div id="prep"></div>
+    </section>
+    <section id="tab-stock"><div class="k">STOCK · LIVE FROM FIRESTORE</div><h1 id="stockTitle">…</h1><div class="zones" id="zones"></div><div class="card"><table id="stock"></table></div></section>
+    <section id="tab-print"><div class="k">PRINT STATION</div><h1>Documents waiting to print</h1>
+      <p class="muted">Documents queued at shipment prep on any device arrive here. The queued copy never carries the consignee's name.</p><div id="queue"></div><p class="muted">Printed today: <span id="done">none yet</span></p></section>
+    <section id="tab-settings"><div class="k">SETTINGS</div><h1>Warehouse</h1>
+      <div class="card"><p>No login. This computer is on: <b id="whereLong"></b></p>
+        <p><input id="code" placeholder="warehouse code from a dock device" autocomplete="off" /> <button id="join">Join with this code</button> <button id="leave" class="ghost">Back to the demo warehouse</button></p>
+        <p id="note" class="muted"></p>
+        <p class="muted">A dock device shows its code under Settings, Add a device to this warehouse. Joining needs a connection. Whoever has the code is in the warehouse, so type it only on your own computers.</p></div>
+    </section>
+  </main>
+  <div id="sheet"></div>
+  <script type="module" src="/src/office.js"></script>
+</body>
+</html>
