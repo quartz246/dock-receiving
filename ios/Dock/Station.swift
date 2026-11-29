@@ -7,8 +7,9 @@ import FirebaseFirestore
 //
 //  RECEIVING STATION  (a camera fixed above the receiving table; on device only)
 //    1. label frame    -> the on-device model reads it: customer, carrier, tracking, weight
-//    2. contents frame -> saved with the receipt. It is NOT analysed here.
-//    3. location       -> the on-device model picks the zone from the label facts; code keeps the safety limits
+//    2. parcel frame   -> the on-device model looks at it: visible damage, a lithium battery mark. The photo is saved
+//                         with the receipt; what the goods are is worked out later, at shipment prep.
+//    3. location       -> the on-device model picks the zone from those facts; code keeps the safety limits
 //                         and takes the free cell from the live inventory
 //    Nothing a model reads at receiving leaves the building: the label carries the customer's name and address.
 //
@@ -31,6 +32,11 @@ final class Station {
     var label: LabelResult?
     var customer: Rules.Customer?
     var damaged = false
+    /// Who said it is damaged: "camera" (the on-device model saw it) or "worker" (the button).
+    var damageBy = ""
+    /// What the on-device model saw on the parcel photo.
+    var look: ParcelSeen?
+    var battery: Bool { look?.battery == true }
     /// Shown in the Receiving header; set in Settings.
     var stationName: String = StationSettings.name { didSet { StationSettings.name = stationName.isEmpty ? "STATION 01" : stationName } }
     var decision: Warehouse.Decision?
@@ -57,14 +63,14 @@ final class Station {
     func frame(_ img: UIImage) {
         switch phase {
         case .waiting, .stored: reset(); started = Date(); labelPhoto = img; phase = .label; readLabel(img)
-        case .label: if label != nil { contentsPhoto = img; phase = .contents; place() } else { labelPhoto = img; readLabel(img) }
+        case .label: if label != nil { contentsPhoto = img; phase = .contents; lookAt(img) } else { labelPhoto = img; readLabel(img) }
         case .contents, .placing: contentsPhoto = img
         }
     }
 
     func reset() {
         gen += 1
-        phase = .waiting; labelPhoto = nil; contentsPhoto = nil; label = nil; customer = nil; damaged = false
+        phase = .waiting; labelPhoto = nil; contentsPhoto = nil; label = nil; customer = nil; damaged = false; damageBy = ""; look = nil
         decision = nil; busy = nil; error = nil; rid = ""
     }
 
@@ -100,11 +106,67 @@ final class Station {
         }
     }
 
+    static let lookInstructions = """
+    You look at one photo of a parcel at a receiving station: the outside of the box, or the opened box.
+    condition: damaged only if the box or the goods are visibly crushed, torn open, punctured, wet or spilled. A normal box is intact.
+    battery: lithium only if you see a lithium battery mark, a UN3480, UN3481, UN3090 or UN3091 number, the words lithium battery, or loose batteries or power banks.
+    The reason is under 12 words and says only what is visible.
+    """
+
+    /// The on-device model looks at the parcel photo: visible damage, a lithium battery mark. The photo stays on the device.
+    /// If the model cannot take a photo on this device, it classifies from the text printed on the box (read on the device
+    /// too) and damage stays the worker's call. A UN number printed on the box counts whatever the model says.
+    private func lookAt(_ img: UIImage) {
+        guard let cg = img.uprightCG(maxSide: 1024) else { place(); return }
+        let g = gen
+        busy = "Looking at the parcel on this device…"
+        Task {
+            let t0 = Date()
+            var seen: ParcelSeen?
+            let printed = ((try? await Engine.ocr(cg))?.0 ?? "").uppercased()
+            let squeezed = printed.replacingOccurrences(of: " ", with: "")
+            let un = ["UN3480", "UN3481", "UN3090", "UN3091"].first { squeezed.contains($0) } ?? ""
+            if SystemLanguageModel.default.isAvailable {
+                do {
+                    let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: Self.lookInstructions)
+                    let r = try await session.respond(generating: ParcelLook.self) {
+                        "Look at this parcel photo. Is it damaged? Does it show a lithium battery mark or batteries?"
+                        Attachment(cg)
+                    }
+                    seen = ParcelSeen(damaged: r.content.condition == "damaged", battery: r.content.battery == "lithium", reason: r.content.reason, source: "on-device image")
+                } catch {
+                    log.error("[Dock] station look: the on-device model did not take the photo: \(String(reflecting: error), privacy: .public)")
+                    do {
+                        let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: Self.lookInstructions)
+                        let text = "Text printed on the parcel, read on the device:\n" + (printed.isEmpty ? "(no text)" : String(printed.prefix(600)))
+                        let r = try await session.respond(to: text, generating: ParcelLook.self)
+                        seen = ParcelSeen(damaged: false, battery: r.content.battery == "lithium", reason: r.content.reason, source: "on-device text")
+                    } catch {
+                        log.error("[Dock] station look: text classification failed: \(String(reflecting: error), privacy: .public)")
+                    }
+                }
+            }
+            guard g == gen else { return }
+            var s = seen ?? ParcelSeen(damaged: false, battery: false, reason: "not looked at on this device", source: "none")
+            if !un.isEmpty {
+                if !s.battery { s.reason = un + " printed on the box" }
+                s.battery = true; s.un = un
+                if s.source == "none" { s.source = "text read on device" }
+            }
+            s.ms = Engine.ms(since: t0)
+            look = s
+            if s.damaged { damaged = true; damageBy = "camera" }
+            log.notice("[Dock] station look source=\(s.source, privacy: .public) class=\(s.kind, privacy: .public) condition=\(s.damaged ? "damaged" : "intact", privacy: .public) battery=\(s.battery ? "lithium" : "none", privacy: .public) un=\(s.un.isEmpty ? "-" : s.un, privacy: .public) reason=\(s.reason, privacy: .public) ms=\(s.ms)")
+            place()
+        }
+    }
+
     static let placeInstructions = """
     You assign a storage zone to a parcel at the receiving station of a forwarding warehouse, from its label facts only.
     shelf: a normal parcel for a customer on file.
     floor: a parcel of 50 lb or more, it cannot go on a shelf.
-    cage: the worker marked it damaged.
+    cage: the parcel is damaged (seen by the camera or marked by the worker).
+    dg: the parcel shows a lithium battery mark or battery goods, and is not damaged.
     hold: the customer is not on file, or the label could not be matched.
     The reason is under 10 words and uses only the facts given.
     """
@@ -113,6 +175,7 @@ final class Station {
     var allowed: Set<Zone> {
         if !known { return [.hold] }
         if damaged { return [.cage, .hold] }
+        if battery { return [.dg] }
         // Measured on the phone: the on-device model once sent an 11.9 lb parcel to the floor. Weight is a limit, not a judgment.
         guard let lb = label.flatMap({ Rules.pounds($0.read.weight) }) else { return [.shelf, .floor] }
         return lb >= 50 ? [.floor] : [.shelf]
@@ -131,7 +194,8 @@ final class Station {
             "Carrier: " + (l.carrier.isEmpty ? "unknown" : l.carrier),
             "Weight: " + (lb.map { "\(Int($0.rounded())) lb" } ?? "not on the label"),
             "Label says fragile: " + (l.fragile ? "yes" : "no"),
-            "Marked damaged by the worker: " + (damaged ? "yes" : "no"),
+            "Damaged: " + (damaged ? "yes, " + (damageBy == "camera" ? "seen by the camera" : "marked by the worker") : "no"),
+            "Lithium battery mark or battery goods seen by the camera: " + (battery ? "yes" : "no"),
         ].joined(separator: "\n")
         Task {
             defer { if g == gen { busy = nil } }
@@ -152,7 +216,7 @@ final class Station {
                 zone = nil
             }
             // No model answer, or one outside the limits: the limits themselves decide.
-            let fallback: Zone = !known ? .hold : damaged ? .cage : (lb ?? 0) >= 50 ? .floor : .shelf
+            let fallback: Zone = !known ? .hold : damaged ? .cage : battery ? .dg : (lb ?? 0) >= 50 ? .floor : .shelf
             let z = zone ?? fallback
             var d = Warehouse.assign(zone: z, why: [zone == nil ? Self.limitReason(z) : reason], suite: l.suite, inStock: inventory.stock)
             d.by = zone == nil ? nil : by; d.ms = ms
@@ -161,10 +225,10 @@ final class Station {
         }
     }
     static func limitReason(_ z: Zone) -> String {
-        switch z { case .hold: "customer not on file"; case .cage: "marked damaged"; case .floor: "50 lb or more"; default: "customer on file" }
+        switch z { case .hold: "customer not on file"; case .cage: "damaged"; case .dg: "lithium battery"; case .floor: "50 lb or more"; default: "customer on file" }
     }
 
-    func toggleDamaged() { damaged.toggle(); if phase == .placing || phase == .contents { decision = nil; place() } }
+    func toggleDamaged() { damaged.toggle(); damageBy = damaged ? "worker" : ""; if phase == .placing || phase == .contents { decision = nil; place() } }
 
     /// Put away: the receipt and the contents photo are saved. The contents wait for shipment prep.
     func store() {
@@ -183,7 +247,13 @@ final class Station {
             "placed_by": loc.by?.stored ?? "limits", "station": "receiving-01",
             "at": at, "day": String(at.prefix(10)), "has_photo": contentsPhoto != nil,
         ]
-        if damaged { doc["damage_marked_by_worker"] = true }
+        if damaged { doc[damageBy == "camera" ? "damage_seen_on_device" : "damage_marked_by_worker"] = true }
+        if let s = look {
+            // The model's free-text reason stays on the device: it describes a photo that can show the label.
+            doc["seen"] = ["class": s.kind, "condition": s.damaged ? "damaged" : "intact", "battery": s.battery ? "lithium" : "none", "un": s.un,
+                           "source": s.source, "ms": s.ms] as [String: Any]
+            if s.battery { doc["handling"] = ["lithium_battery"] }
+        }
         Cloud.saveReceipt(id: rid, doc)
         if let photo = contentsPhoto {
             Photos.shared.save(rid: rid, photo: photo, at: at)      // small thumbnail for the lists
@@ -220,6 +290,9 @@ final class Station {
         var hsMs = 0
         var retrieved = 0
         var retrieveMs = 0
+        /// Lithium status Gemini found on the contents photo ("" = none), and the dangerous goods sheet it drafted.
+        var lithium = ""
+        var dg: DgDraft?
         /// Prepared before this session (the receipt already carries its goods).
         var earlier = false
     }
@@ -239,9 +312,12 @@ final class Station {
     var viewing: ShipDoc?
     /// Declared value per parcel line, USD (typed at shipment prep; demo: DOCK_DEMO_VALUES="tops=180,drums=3200").
     var values: [String: Double] = [:]
-    /// The export filing draft per shipment, when a line is worth more than USD 2,500.
+    /// Per shipment: Gemini's decision on whether an export filing (EEI) is needed, and the draft when it is.
     var eei: [String: EeiDraft] = [:]
-    static let eeiThreshold = 2500.0
+    /// The values the latest question to Gemini was asked for; an older answer is dropped.
+    @ObservationIgnored var eeiAsked: [String: String] = [:]
+    /// Not used to decide. Only to print a "check this" line when a plain value comparison disagrees with the model.
+    static let eeiCheckValue = 2500.0
 
     func prepState(_ p: Shipping.Parcel) -> Prep {
         if let s = prep[p.rid] { return s }
@@ -302,8 +378,14 @@ final class Station {
                     s.hsMs = Engine.ms(since: h0); s.retrieved = h.rag.passages; s.retrieveMs = h.rag.retrieveMs
                     if let top = h.lines.first { s.usLine = top.hts_code; s.rulings = top.rulings; s.hs6 = Dock.hs6Text(top.hts_code) }
                 }
+                // Lithium batteries: Gemini drafts the dangerous goods sheet (UN number, packing, marks, the rules it relies on).
+                s.lithium = !i.lithium.isEmpty && i.lithium != "none" ? i.lithium : (i.handling.contains("lithium_battery") ? "to confirm" : "")
+                if !s.lithium.isEmpty { s.dg = await draftDG(goods: s.goods, lithium: s.lithium, country: country, rid: p.rid) }
                 s.state = .ready
                 prep[p.rid] = s
+                if let g = s.dg, !g.by.isEmpty {
+                    Cloud.updateReceipt(id: p.rid, ["dg": ["un": g.un, "configuration": g.configuration, "packing": g.packing, "marks": g.marks, "limits": g.limits, "citations": g.citations, "status": "draft, the shipper confirms"] as [String: Any]])
+                }
                 Cloud.updateReceipt(id: p.rid, [
                     "prep": "ready", "package_source": "in_cloud", "condition": i.condition, "contents": i.contents, "customs_description": s.goods,
                     "quantity": s.quantity, "hs6": s.hs6.filter(\.isNumber), "hts10": s.usLine, "hts_rulings": s.rulings,
@@ -350,6 +432,33 @@ final class Station {
 /// One shipping document, filled in by the app from the typed results and laid out as a form: parties in boxes, a
 /// ruled table, lines to fill in. Demo data only: the shipper block says so, and value, origin and signature are left
 /// for the shipper. `text` is the same content as plain lines (what is queued in Firestore).
+/// What the on-device model reports about the parcel photo at receiving.
+@Generable
+struct ParcelLook {
+    @Guide(description: "Condition of the box or goods in the photo", .anyOf(["intact", "damaged"]))
+    var condition: String
+    @Guide(description: "lithium if a lithium battery mark, a UN3480, UN3481, UN3090 or UN3091 number, or batteries are visible; otherwise none", .anyOf(["none", "lithium"]))
+    var battery: String
+    @Guide(description: "What is visible that led to this, under 12 words")
+    var reason: String
+}
+
+struct ParcelSeen: Hashable {
+    var damaged: Bool
+    var battery: Bool
+    var reason: String
+    /// "on-device image", "on-device text", "text read on device" or "none".
+    var source: String
+    var un = ""
+    var ms = 0
+    var kind: String { damaged ? "damaged" : battery ? "lithium_battery" : "ordinary" }
+    var title: String {
+        if damaged { return battery ? "Damaged · lithium battery" : "Damaged" }
+        if battery { return "Lithium battery" + (un.isEmpty ? "" : " · " + un) }
+        return "No damage, no battery mark"
+    }
+}
+
 /// What Gemini suggests for the export filing. Suggestions only: a person confirms each code before filing.
 @Generable
 struct EeiSuggestion {
@@ -363,8 +472,68 @@ struct EeiSuggestion {
     var note: String
 }
 
+/// Gemini decides whether the shipment needs an export filing at all, and drafts its codes. No value rule is given to it.
+@Generable
+struct EeiDecision {
+    @Guide(description: "true if Electronic Export Information (EEI) must be filed in the Automated Export System for this shipment under the US Foreign Trade Regulations; false if the shipment is exempt")
+    var required: Bool
+    @Guide(description: "The numbers of the lines that make the filing necessary. Empty when no filing is required.")
+    var lines: [Int]
+    @Guide(description: "One or two sentences: why the filing is or is not required, from the goods, values and destination given")
+    var reason: String
+    @Guide(description: "The section of 15 CFR Part 30 the decision rests on", .anyOf(["15 CFR 30.2(a)(1)", "15 CFR 30.2(a)(1)(iv)", "15 CFR 30.36", "15 CFR 30.37(a)", "to confirm"]))
+    var citation: String
+    @Guide(description: "AES licence code. C33 means no licence required (NLR). Use 'to confirm' if the goods may need a licence.", .anyOf(["C33", "to confirm"]))
+    var licenseCode: String
+    @Guide(description: "AES export information code. OS is the general code for a sale of goods; GS is for gifts; use 'to confirm' if unclear.", .anyOf(["OS", "GS", "to confirm"]))
+    var exportInfoCode: String
+    @Guide(description: "D if the goods were made in the United States, F if foreign-made, ? if it cannot be known from the description.", .anyOf(["D", "F", "?"]))
+    var origin: String
+    @Guide(description: "One short sentence on what the filer must check before filing. No invented numbers.")
+    var note: String
+}
+
+/// Gemini's draft of the dangerous goods sheet for a parcel with lithium batteries. Marks and citations are kept only if
+/// they are on the app's own lists (Station.dgMarks, Station.dgCitations).
+@Generable
+struct DgSuggestion {
+    @Guide(description: "UN number for the lithium cells or batteries in this parcel", .anyOf(["UN3480", "UN3481", "UN3090", "UN3091", "to confirm"]))
+    var unNumber: String
+    @Guide(description: "How the batteries are shipped", .anyOf(["batteries alone", "packed with equipment", "contained in equipment", "to confirm"]))
+    var configuration: String
+    @Guide(description: "How to pack it, at most 35 words: protection against short circuit, movement and accidental activation, and the outer packaging")
+    var packing: String
+    @Guide(description: "Marks and labels needed on the parcel. Each item copied exactly from the list of marks in the prompt.")
+    var marks: [String]
+    @Guide(description: "Limits that apply, at most 30 words, such as state of charge, cargo aircraft only or quantity per package. Write 'to confirm' where the watt-hour rating is not known.")
+    var limits: String
+    @Guide(description: "The rules relied on. Each item copied exactly from the list of rules in the prompt.")
+    var citations: [String]
+}
+
+struct DgDraft: Hashable {
+    var un = ""
+    var configuration = ""
+    var packing = ""
+    var marks: [String] = []
+    var limits = ""
+    var citations: [String] = []
+    /// Marks or citations the model wrote that are not on the app's lists; they are not shown.
+    var dropped = 0
+    var by = ""
+    var ms = 0
+}
+
 struct EeiDraft: Hashable {
     var forRids: [String]
+    /// The values this was decided for.
+    var key = ""
+    var decided = false
+    var required = false
+    var lines: [Int] = []
+    var reason = ""
+    var citation = ""
+    var codeAgrees = true
     var licenseCode = ""
     var exportInfoCode = ""
     var origin = ""
@@ -386,6 +555,8 @@ struct ShipDoc: Identifiable, Hashable {
     var remarksTitle = ""
     var remarks: [String] = []
     var fields: [String] = []         // labels of the lines the shipper fills in
+    var mark = ""                     // dangerous goods sheet: the UN number to draw on the lithium battery mark
+    var photoRid = ""                 // dangerous goods sheet: the receipt whose parcel photo is shown
     var text: String {
         var l = [title.uppercased(), "Reference: \(ref)   Date: \(date)", ""]
         l += boxes.map { "\($0[0]): \($0[1])" }
@@ -411,31 +582,81 @@ extension Station {
         log.notice("[Dock] demo values set for \(self.values.count) parcels")
     }
 
-    /// The typed value changed: the documents follow (and the export filing is drafted if a line crossed the threshold).
+    /// The typed value changed: Gemini decides again whether an export filing is needed, and the documents follow.
     func valuesChanged(_ x: Shipping.Shipment) {
         let done = x.parcels.filter { prepState($0).state == .ready }
         guard !done.isEmpty else { return }
         Task { await draftEEI(x, parcels: done); docs[x.suite] = buildDocs(x, parcels: done) }
     }
 
-    /// Lines worth more than USD 2,500 need Electronic Export Information filed in AES. Gemini, through Firebase AI Logic,
-    /// drafts the codes for those lines; everything it proposes is marked to confirm. The app does not file anything.
+    /// Whether Electronic Export Information has to be filed in AES is decided by Gemini through Firebase AI Logic from the
+    /// lines (goods, tariff number, value, destination). The prompt carries no value rule and the code does not decide:
+    /// a plain comparison is kept only to print a "check this" line when it disagrees. Everything Gemini proposes is
+    /// marked to confirm. The app does not file anything.
     func draftEEI(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) async {
-        let over = parcels.filter { (values[$0.rid] ?? 0) > Self.eeiThreshold }
-        guard !over.isEmpty else { eei[x.suite] = nil; return }
-        guard eei[x.suite]?.forRids != over.map(\.rid) else { return }
+        guard parcels.allSatisfy({ values[$0.rid] != nil }) else { eei[x.suite] = nil; eeiAsked[x.suite] = nil; return }
+        let key = parcels.map { "\($0.rid)=\(Int(values[$0.rid] ?? 0))" }.joined(separator: ",")
+        guard eeiAsked[x.suite] != key else { return }
+        eeiAsked[x.suite] = key
         let t0 = Date()
-        let lines = over.map { p -> String in let s = prepState(p); return "- \(s.goods), quantity \(s.quantity), HS \(s.hs6.isEmpty ? "unknown" : s.hs6), declared value USD \(Int(values[p.rid] ?? 0))" }.joined(separator: "\n")
-        var d = EeiDraft(forRids: over.map(\.rid))
+        let country = Dock.countryFull(x.country)
+        let lines = parcels.enumerated().map { n, p -> String in
+            let s = prepState(p)
+            return "Line \(n + 1): \(s.goods), quantity \(s.quantity), tariff number \(s.usLine.isEmpty ? (s.hs6.isEmpty ? "unknown" : s.hs6) : s.usLine), declared value USD \(Int(values[p.rid] ?? 0))"
+        }.joined(separator: "\n")
+        var d = EeiDraft(forRids: [])
+        d.key = key
         if Cloud.enabled {
             do {
-                let session = LanguageModelSession(model: Cloud.gemini, instructions: "You help a small US freight forwarder prepare Electronic Export Information (EEI) for the Automated Export System. You only suggest codes; a person confirms them before filing. Never invent an ITN, an EIN or a licence number.")
-                let r = try await session.respond(to: "Shipment from the United States to \(Dock.countryFull(x.country)). Lines over USD 2,500:\n\(lines)\nSuggest the EEI codes.", generating: EeiSuggestion.self).content
-                d.licenseCode = r.licenseCode; d.exportInfoCode = r.exportInfoCode; d.origin = r.origin; d.note = r.note; d.by = "Gemini · Firebase AI Logic"; d.ms = Engine.ms(since: t0)
-            } catch { log.error("[Dock] EEI draft failed: \(String(reflecting: error), privacy: .public)") }
+                let session = LanguageModelSession(model: Cloud.gemini, instructions: "You help a small US freight forwarder with export paperwork. From the US Foreign Trade Regulations (15 CFR Part 30), decide whether Electronic Export Information (EEI) must be filed in the Automated Export System for a shipment, and which lines make it necessary. Then suggest the codes for the filing. A person confirms everything before filing. Never invent an ITN, an EIN or a licence number.")
+                let r = try await session.respond(to: "Shipment from the United States to \(country). Each parcel is one tariff line:\n\(lines)\nIs an EEI filing required for this shipment?", generating: EeiDecision.self).content
+                d.decided = true; d.required = r.required; d.reason = r.reason; d.citation = r.citation
+                d.lines = r.required ? r.lines.filter { $0 >= 1 && $0 <= parcels.count } : []
+                if r.required && d.lines.isEmpty { d.lines = Array(1 ... parcels.count) }
+                d.forRids = d.lines.map { parcels[$0 - 1].rid }
+                d.licenseCode = r.licenseCode; d.exportInfoCode = r.exportInfoCode; d.origin = r.origin; d.note = r.note
+                d.by = "Gemini · Firebase AI Logic"; d.ms = Engine.ms(since: t0)
+            } catch { log.error("[Dock] EEI decision failed: \(String(reflecting: error), privacy: .public)") }
         }
+        guard eeiAsked[x.suite] == key else { return }     // the values changed while Gemini was answering
+        let plain = parcels.contains { (values[$0.rid] ?? 0) > Self.eeiCheckValue }
+        d.codeAgrees = !d.decided || plain == d.required
         eei[x.suite] = d
-        log.notice("[Dock] EEI draft suite=\(x.suite, privacy: .public) lines_over_2500=\(over.count) by=\(d.by.isEmpty ? "none (codes left blank)" : d.by, privacy: .public) license=\(d.licenseCode, privacy: .public) code=\(d.exportInfoCode, privacy: .public) ms=\(d.ms)")
+        if !d.decided { eeiAsked[x.suite] = nil }           // ask again next time
+        log.notice("[Dock] EEI need decided by=\(d.decided ? d.by : "nobody (no answer from Gemini)", privacy: .public) required=\(d.required) lines=\(d.lines.map(String.init).joined(separator: ","), privacy: .public) reason=\(d.reason, privacy: .public) citation=\(d.citation, privacy: .public) code_check=\(d.codeAgrees ? "agrees" : "DISAGREES", privacy: .public) values=\(key, privacy: .public) license=\(d.licenseCode, privacy: .public) code=\(d.exportInfoCode, privacy: .public) ms=\(d.ms)")
+    }
+
+    /// The only marks and rules a dangerous goods sheet may show. Anything else the model writes is dropped.
+    static let dgMarks = ["Lithium battery mark with the UN number and a phone number", "Class 9A lithium battery hazard label", "Cargo Aircraft Only label"]
+    static let dgCitations = ["49 CFR 173.185", "IATA DGR Packing Instruction 965", "IATA DGR Packing Instruction 966", "IATA DGR Packing Instruction 967",
+                              "IATA DGR Packing Instruction 968", "IATA DGR Packing Instruction 969", "IATA DGR Packing Instruction 970"]
+
+    /// Gemini, through Firebase AI Logic, drafts the dangerous goods sheet for a parcel with lithium batteries.
+    func draftDG(goods: String, lithium: String, country: String, rid: String) async -> DgDraft {
+        var d = DgDraft()
+        guard Cloud.enabled else { return d }
+        let t0 = Date()
+        let prompt = """
+        Parcel leaving the United States for \(country) by air or ground. Goods: \(goods). Lithium battery status seen on the photo: \(lithium.replacingOccurrences(of: "_", with: " ")).
+        Marks you may choose from:
+        \(Self.dgMarks.map { "- " + $0 }.joined(separator: "\n"))
+        Rules you may cite:
+        \(Self.dgCitations.map { "- " + $0 }.joined(separator: "\n"))
+        Prepare the dangerous goods sheet for this parcel.
+        """
+        do {
+            let session = LanguageModelSession(model: Cloud.gemini, instructions: "You prepare a draft dangerous goods sheet for a parcel that contains lithium cells or batteries, for a small US shipper. Use only the marks and rules listed in the prompt, copied exactly. Do not invent section numbers, watt-hour ratings or phone numbers. Where a fact is not known, write 'to confirm'. A person confirms every item before shipping.")
+            let r = try await session.respond(to: prompt, generating: DgSuggestion.self).content
+            func keep(_ got: [String], _ allowed: [String]) -> [String] {
+                allowed.filter { a in got.contains { $0.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare(a) == .orderedSame } }
+            }
+            d.un = r.unNumber; d.configuration = r.configuration; d.packing = r.packing; d.limits = r.limits
+            d.marks = keep(r.marks, Self.dgMarks); d.citations = keep(r.citations, Self.dgCitations)
+            d.dropped = (r.marks.count - d.marks.count) + (r.citations.count - d.citations.count)
+            d.by = "Gemini · Firebase AI Logic"; d.ms = Engine.ms(since: t0)
+        } catch { log.error("[Dock] DG sheet draft failed: \(String(reflecting: error), privacy: .public)") }
+        log.notice("[Dock] DG sheet \(rid, privacy: .public) by=\(d.by.isEmpty ? "none (left to fill in)" : d.by, privacy: .public) un=\(d.un, privacy: .public) as=\(d.configuration, privacy: .public) marks=\(d.marks.count) citations=\(d.citations.joined(separator: "; "), privacy: .public) dropped=\(d.dropped) ms=\(d.ms)")
+        return d
     }
 
     /// Commercial invoice, packing list, customs declaration and the export filing check for one shipment.
@@ -477,18 +698,28 @@ extension Station {
         cus.remarks = items.map { n, _, s in "Line \(n): HS \(hs(s))" + (s.usLine.isEmpty ? "" : " from US tariff line \(s.usLine)") + (s.rulings.isEmpty ? "" : ", CBP rulings " + s.rulings.prefix(3).joined(separator: ", ")) + "." }
         cus.fields = ["Total value and currency", "Signature of sender and date"]
 
-        var exp = ShipDoc(id: ref + "-export", title: "Export filing check", note: "EEI threshold and destination check per line", ref: ref, date: day)
+        var exp = ShipDoc(id: ref + "-export", title: "Export filing check", note: "export filing decision and destination check per line", ref: ref, date: day)
         exp.boxes = [["Exporter", Self.demoShipper], ["Ultimate consignee", consignee], ["Country of destination", country], ["Port and carrier", "to be filled in"]]
         exp.columns = ["No", "Goods", "HS / Schedule B", "Destination check", "Line value", "EEI needed"]
         exp.widths = [0.06, 0.34, 0.15, 0.19, 0.13, 0.13]
-        func needs(_ p: Shipping.Parcel) -> String { value(p).map { $0 > Self.eeiThreshold ? "YES" : "no" } ?? "value needed" }
-        exp.rows = items.map { n, p, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, usd(value(p)), needs(p)] }
-        exp.remarksTitle = "RULE (UNITED STATES)"
-        let overLines = items.filter { (value($0.1) ?? 0) > Self.eeiThreshold }
-        exp.remarks = ["Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than USD 2,500, or when the goods need an export licence.",
-                       overLines.isEmpty ? (items.allSatisfy { value($0.1) != nil } ? "No line is over USD 2,500: no EEI for value. Exemption citation: NOEEI 30.37(a)." : "Enter the declared value per line to decide.")
-                                         : "Line \(overLines.map { "\($0.0)" }.joined(separator: ", ")) over USD 2,500: see the document \"AES export filing (EEI)\"."]
-            + items.compactMap { (n, _, s) -> String? in s.verdictNote.isEmpty ? nil : "Line \(n): \(s.verdictNote)" }
+        let d0 = eei[x.suite]
+        let decided = d0?.decided == true
+        func needs(_ n: Int, _ p: Shipping.Parcel) -> String { value(p) == nil ? "value needed" : !decided ? "not decided" : d0!.lines.contains(n) ? "YES" : "no" }
+        exp.rows = items.map { n, p, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, usd(value(p)), needs(n, p)] }
+        exp.remarksTitle = "EXPORT FILING DECISION (UNITED STATES)"
+        let overLines = items.filter { decided && d0!.required && d0!.lines.contains($0.0) }
+        var decision: [String] = []
+        if let d = d0, d.decided {
+            decision.append("Decided by \(d.by): an EEI filing in AES is \(d.required ? "required" : "not required"). \(d.reason)")
+            decision.append("Rule cited by the model: \(d.citation) (confirm).")
+            if !overLines.isEmpty { decision.append("Line \(overLines.map { "\($0.0)" }.joined(separator: ", ")): see the document \"AES export filing (EEI)\".") }
+            if !d.codeAgrees { decision.append("CHECK THIS: a plain comparison of the line values gives a different answer. Confirm before shipping.") }
+        } else if items.allSatisfy({ value($0.1) != nil }) {
+            decision.append("Not decided: Gemini did not answer (no connection). Check 15 CFR Part 30 before shipping.")
+        } else {
+            decision.append("Enter the declared value per line. Gemini then decides whether an export filing is needed.")
+        }
+        exp.remarks = decision + items.compactMap { (n, _, s) -> String? in s.verdictNote.isEmpty ? nil : "Line \(n): \(s.verdictNote)" }
         exp.fields = ["ITN or exemption citation", "Filed by and date"]
         var out = [inv, pack, cus, exp]
         if !overLines.isEmpty {
@@ -503,11 +734,33 @@ extension Station {
             e.widths = [0.07, 0.15, 0.34, 0.07, 0.14, 0.13, 0.10]
             e.rows = overLines.map { n, p, s in ["\(n)", s.usLine.isEmpty ? hs(s) : s.usLine, s.goods, "\(s.quantity)", lb(p), usd(value(p)), (d?.origin ?? "").isEmpty ? "?" : d!.origin] }
             e.remarksTitle = "HOW THIS WAS PREPARED"
-            e.remarks = ["Only lines over USD 2,500 are listed. Description, quantity and tariff number come from the shipment prep (Gemini through Firebase AI Logic, checked against the tariff rulings).",
+            e.remarks = ["Why this filing: \(d?.reason ?? "") Rule cited by the model: \(d?.citation ?? "to confirm") (confirm).",
+                         "Lines listed are the ones Gemini found to need the filing. Description, quantity and tariff number come from the shipment prep (Gemini through Firebase AI Logic, checked against the tariff rulings).",
                          (d?.by.isEmpty == false) ? "Codes suggested by \(d!.by)" + (d!.note.isEmpty ? "." : ": \(d!.note)") : "No model suggestion: the codes are left to fill in.",
                          "This app does not file with AES and cannot issue an ITN. Demo data: not a real company, EIN or filing."]
             e.fields = ["Filed in AESDirect by", "ITN and date"]
             out.append(e)
+        }
+        let dgItems = items.filter { $0.2.dg != nil }
+        if let first = dgItems.first {
+            func c(_ v: String) -> String { v.isEmpty ? "to fill in" : v == "to confirm" ? v : v + " (confirm)" }
+            var g = ShipDoc(id: ref + "-dg", title: "Dangerous goods sheet · lithium batteries", note: "UN number, packing, marks · draft, the shipper confirms", ref: ref, date: day)
+            g.boxes = [["Shipper", Self.demoShipper], ["Consignee", consignee], ["Country of destination", country],
+                       ["Status", "DRAFT. The shipper confirms every item. Carrier rules vary."]]
+            g.columns = ["Parcel", "Goods", "UN number", "Shipped as", "Marks and labels needed"]
+            g.widths = [0.09, 0.29, 0.14, 0.17, 0.31]
+            g.rows = dgItems.map { n, _, s in ["\(n)", s.goods, c(s.dg!.un), c(s.dg!.configuration), s.dg!.marks.isEmpty ? "to fill in" : s.dg!.marks.map { $0 + " (confirm)" }.joined(separator: "; ")] }
+            g.remarksTitle = "HOW TO PACK, LIMITS AND THE RULES RELIED ON"
+            g.remarks = dgItems.flatMap { n, _, s -> [String] in
+                let d = s.dg!
+                return ["Parcel \(n), packing (confirm): " + (d.packing.isEmpty ? "to fill in" : d.packing),
+                        "Parcel \(n), limits (confirm): " + (d.limits.isEmpty ? "to fill in" : d.limits),
+                        "Parcel \(n), rules cited (confirm): " + (d.citations.isEmpty ? "to fill in" : d.citations.joined(separator: "; "))]
+            } + [(first.2.dg!.by.isEmpty ? "No model draft: the sheet is left to fill in." : "Drafted by \(first.2.dg!.by) from the contents photo. Rules and marks are limited to a fixed list in the app; anything else the model wrote is not shown."),
+                 "A damaged or defective lithium battery must not be shipped by air."]
+            g.fields = ["Watt-hour rating or lithium content", "Phone number on the lithium battery mark", "Checked by and date"]
+            g.mark = first.2.dg!.un; g.photoRid = first.1.rid
+            out.append(g)
         }
         return out
     }
@@ -630,6 +883,20 @@ struct DocPage: View {
                 }
                 .padding(6 * k).frame(width: inner, alignment: .leading).overlay(Rectangle().stroke(rule, lineWidth: 0.6 * k))
             }
+            if !doc.mark.isEmpty {
+                HStack(alignment: .top, spacing: 14 * k) {
+                    VStack(alignment: .leading, spacing: 3 * k) {
+                        LithiumMark(un: doc.mark, k: k)
+                        Text("Lithium battery mark (drawing for reference)").font(.system(size: 6.5 * k)).foregroundStyle(Color(white: 0.4))
+                    }
+                    if let photo = UIImage(contentsOfFile: ContentsStore.folder.appendingPathComponent(doc.photoRid + ".jpg").path) {
+                        VStack(alignment: .leading, spacing: 3 * k) {
+                            Image(uiImage: photo).resizable().scaledToFit().frame(height: 110 * k).overlay(Rectangle().stroke(rule, lineWidth: 0.6 * k))
+                            Text("Parcel photo taken at receiving · \(doc.photoRid)").font(.system(size: 6.5 * k)).foregroundStyle(Color(white: 0.4))
+                        }
+                    }
+                }
+            }
             VStack(alignment: .leading, spacing: 11 * k) {
                 ForEach(doc.fields, id: \.self) { f in
                     HStack(alignment: .bottom, spacing: 6 * k) {
@@ -647,6 +914,32 @@ struct DocPage: View {
         .background(.white)
         .foregroundStyle(.black)
         .environment(\.colorScheme, .light)
+    }
+}
+
+/// The lithium battery mark, drawn here for reference on the sheet: red hatched border, the battery group symbol, the UN
+/// number, a line for the phone number. The mark put on the parcel is the printed one at regulation size.
+struct LithiumMark: View {
+    let un: String
+    let k: CGFloat
+    var body: some View {
+        VStack(spacing: 4 * k) {
+            HStack(alignment: .bottom, spacing: 5 * k) {
+                ForEach(0 ..< 3, id: \.self) { i in
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Color.black).frame(width: 6 * k, height: 3 * k)
+                        RoundedRectangle(cornerRadius: 2 * k).stroke(Color.black, lineWidth: 1.6 * k).frame(width: 14 * k, height: 26 * k)
+                            .overlay { if i == 2 { Image(systemName: "bolt.fill").font(.system(size: 11 * k)).foregroundStyle(Color.black) } }
+                    }
+                }
+                Image(systemName: "flame.fill").font(.system(size: 24 * k)).foregroundStyle(Color.black)
+            }
+            Text(un.hasPrefix("UN") ? un : "UN ____").font(.system(size: 14 * k, weight: .heavy)).foregroundStyle(Color.black)
+            Text("phone: ______________").font(.system(size: 6 * k)).foregroundStyle(Color.black)
+        }
+        .frame(width: 124 * k, height: 110 * k)
+        .background(Color.white)
+        .overlay(Rectangle().strokeBorder(Color(red: 0.84, green: 0.12, blue: 0.14), style: StrokeStyle(lineWidth: 6 * k, dash: [5 * k, 5 * k])))
     }
 }
 
@@ -721,7 +1014,7 @@ struct StationView: View {
                     header
                     cameraFrame
                     stage(1, "LABEL", done: st.label != nil, active: st.phase == .label) { labelStage }
-                    stage(2, "CONTENTS", done: st.contentsPhoto != nil, active: st.phase == .label && st.label != nil) { contentsStage }
+                    stage(2, "PARCEL", done: st.contentsPhoto != nil, active: st.phase == .label && st.label != nil) { contentsStage }
                     stage(3, "LOCATION", done: st.decision != nil, active: st.phase == .placing) { locationStage }
                     if let e = st.error { Text(e).font(.footnote).foregroundStyle(Theme.accent).frame(maxWidth: .infinity, alignment: .leading) }
                     controls
@@ -781,7 +1074,7 @@ struct StationView: View {
             }
             VStack {
                 HStack {
-                    Text(st.contentsPhoto != nil ? "2 · Contents" : st.labelPhoto != nil ? "1 · Label" : "Live")
+                    Text(st.contentsPhoto != nil ? "2 · Parcel" : st.labelPhoto != nil ? "1 · Label" : "Live")
                         .font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.7), in: .capsule)
                     Spacer()
                     if let b = st.busy {
@@ -833,10 +1126,16 @@ struct StationView: View {
 
     @ViewBuilder var contentsStage: some View {
         if st.contentsPhoto != nil {
-            Text("Photo saved with the receipt").font(.subheadline.weight(.semibold))
-            Label("Not analysed here. Gemini reads it at shipment prep.", systemImage: "clock.fill").font(.caption).foregroundStyle(Theme.accent)
+            if let s = st.look {
+                Label(s.title, systemImage: s.damaged ? "exclamationmark.triangle.fill" : s.battery ? "battery.100percent.bolt" : "checkmark.shield.fill")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(s.damaged || s.battery ? Theme.accent : Color.primary)
+                Text(s.reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if s.source != "none" { deviceTag(s.ms) }
+            } else {
+                Text("Photo saved with the receipt").font(.subheadline.weight(.semibold))
+            }
         } else {
-            Text("Open the box under the camera. The photo is saved, not analysed.").font(.subheadline).foregroundStyle(.secondary)
+            Text("Put the parcel under the camera. Local AI checks it for damage and battery marks.").font(.subheadline).foregroundStyle(.secondary)
         }
     }
 
@@ -867,7 +1166,7 @@ struct StationView: View {
                 Button { st.store() } label: { Label("Store", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton())
             }
         } else {
-            Button { showCamera = true } label: { Label(st.label == nil ? "Capture label" : "Capture contents", systemImage: "camera.fill") }
+            Button { showCamera = true } label: { Label(st.label == nil ? "Capture label" : "Capture parcel", systemImage: "camera.fill") }
                 .buttonStyle(BigButton()).disabled(st.busy != nil)
         }
         Text("\(dock.received.today.count) parcels received today").font(.caption2).foregroundStyle(.secondary)
@@ -981,8 +1280,9 @@ struct PrepView: View {
                         TextField("USD", value: Binding(get: { st.values[p.rid] }, set: { st.values[p.rid] = $0; if let x = st.shipment(dock) { st.valuesChanged(x) } }), format: .currency(code: "USD"))
                             .keyboardType(.decimalPad).font(.subheadline.weight(.semibold)).frame(maxWidth: 130)
                             .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.fill, in: .rect(cornerRadius: 8))
-                        if (st.values[p.rid] ?? 0) > Station.eeiThreshold { Text("over $2,500 · export filing").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
+                        if st.eei.values.contains(where: { $0.forRids.contains(p.rid) }) { Text("export filing needed").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
                     }
+                    if let g = s.dg { Text("Lithium battery · " + (g.un.isEmpty ? "dangerous goods sheet to fill in" : g.un + " · dangerous goods sheet drafted")).font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
                     cloudTag("Gemini · Firebase AI Logic · photo " + String(format: "%.1f s", Double(s.inspectMs) / 1000))
                     if s.retrieved > 0 {
                         Text("HS: \(s.retrieved) passages retrieved on the phone in \(s.retrieveMs) ms, Gemini picked" + (s.rulings.first.map { ", ruling \($0)" } ?? ""))
@@ -1135,6 +1435,7 @@ extension Station {
                 viewing = list.first; await pause(hold + 2)                        // the commercial invoice, on screen
                 viewing = list.count > 1 ? list[1] : nil; await pause(hold + 1.5)   // the packing list
                 if let e = list.first(where: { $0.id.hasSuffix("-eei") }) { viewing = e; await pause(hold + 3.5) }   // the export filing, when a line is over $2,500
+                if let g = list.first(where: { $0.id.hasSuffix("-dg") }) { viewing = g; await pause(hold + 3.5) }    // the dangerous goods sheet, when a parcel has lithium batteries
                 viewing = nil; await pause(1.2)
                 printDocs(list, suite: x.suite); await pause(hold + 3)              // the print sheet
                 UIPrintInteractionController.shared.dismiss(animated: true); await pause(1.2)

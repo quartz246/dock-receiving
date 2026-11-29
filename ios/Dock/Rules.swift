@@ -383,7 +383,8 @@ enum Warehouse {
 
 // MARK: - Shipping (port of app/src/shipping.js)
 // Ready = in the building on a customer shelf or the large box floor, not damaged, not prohibited at the destination.
-// Damage cage, dangerous goods and compliance hold never ship from here: they need a person's decision first.
+// Damage cage and compliance hold never ship from here: they need a person's decision first. Dangerous goods ship with
+// a dangerous goods sheet drafted at shipment prep.
 
 enum Shipping {
     struct Parcel: Hashable, Identifiable {
@@ -412,7 +413,8 @@ enum Shipping {
     static let readyZones: Set<String> = ["shelf", "floor"]
 
     static func isShippable(_ r: Warehouse.Stock) -> Bool {
-        r.status == "stored" && readyZones.contains(r.zone)
+        // A parcel in the dangerous goods area ships too: shipment prep drafts its dangerous goods sheet for the shipper to confirm.
+        ((r.status == "stored" && readyZones.contains(r.zone)) || (r.status == "dg" && r.zone == "dg"))
             && r.condition != "major_damage" && r.condition != "no_parcel"
             && r.destinationVerdict != "prohibited"
     }

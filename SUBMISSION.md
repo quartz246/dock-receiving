@@ -14,7 +14,6 @@ The first has to be fast and private: the label carries a customer's name and ad
 - **Frame 1, the label:** read on the device through Firebase AI Logic's on-device path (text recognition + the on-device model, typed output): customer, carrier, tracking, weight. It never leaves the device.
 - **Frame 2, the contents:** the photo is saved with the receipt. It is not analysed here.
 - **Location:** the same on-device model picks the zone from the label facts. Code keeps hard limits (unknown customer → hold, marked damaged → cage, 50 lb or more → floor) and takes the free cell from live Firestore inventory.
-- The screen carries a counter: **sent to cloud at receiving: 0**.
 
 **2 · Shipment prep (cloud, later).** When a customer's parcels are ready to leave:
 - **Gemini reads each saved contents photo** through Firebase AI Logic (multimodal, JSON schema): the goods, the quantity, the condition, and whether they can go to that country.
@@ -37,7 +36,7 @@ The first has to be fast and private: the label carries a customer's name and ad
 |---|---|---|
 | Label read | on device | 2.5–4.5 s |
 | Location pick | on device | 1.2–1.4 s |
-| Parcel at the station, label to stored | on device | 9–13 s, 0 cloud calls |
+| Parcel at the station, label to stored | on device | 9–13 s |
 | Contents photo | Gemini | 2.1–3.6 s |
 | HS retrieval | on device | 24–27 ms |
 | HS pick | Gemini | 1.1–14.7 s (slow runs triggered a second, hedged request) |

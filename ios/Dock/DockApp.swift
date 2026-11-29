@@ -1618,6 +1618,18 @@ enum Shift {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("demo", isDirectory: true)
     }
 
+    /// DOCK_DEMO_PLAN=classify: three parcels that show what the station sees. An ordinary one goes to the shelf, one with a
+    /// lithium battery mark to the dangerous goods area, a crushed one to the damage cage. "A|B": the first file found.
+    /// B01.jpg is a drawn carton (bench/gen_battery_box.py); pkg1.jpg is the bundled Wikimedia photo (see CREDITS.md).
+    static let classifyPlan = """
+    label L03.jpg
+    contents IMG_7566.jpeg
+    label L03.jpg
+    box B01.jpg
+    label L05.jpg
+    box IMG_7570.jpeg|pkg1.jpg
+    """
+
     static func parse(_ text: String) -> [Step] {
         var out: [Step] = []
         for raw in text.split(whereSeparator: \.isNewline) {
@@ -1634,7 +1646,8 @@ enum Shift {
     static func steps() -> [Step]? {
         if let cached { return cached }
         let custom = try? String(contentsOf: folder.appendingPathComponent("shift.txt"), encoding: .utf8)
-        var s = parse(custom ?? defaultPlan)
+        let classify = ProcessInfo.processInfo.environment["DOCK_DEMO_PLAN"] == "classify"
+        var s = parse(classify ? classifyPlan : custom ?? defaultPlan)
         // DOCK_DEMO_PARCELS="1,4": only these parcels of the plan (1-based), in plan order.
         if let want = ProcessInfo.processInfo.environment["DOCK_DEMO_PARCELS"], !want.isEmpty {
             let keep = Set(want.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
@@ -1647,7 +1660,13 @@ enum Shift {
     }
 
     /// Documents/demo/FILE, else the bundled image of that name; upright and at most 1600 px.
-    static func image(_ file: String) -> UIImage? {
+    static func image(_ files: String) -> UIImage? {
+        let names = files.split(separator: "|").map { String($0).trimmingCharacters(in: .whitespaces) }
+        if names.count > 1 {
+            for n in names { if let img = image(n) { return img } }
+            return nil
+        }
+        let file = names.first ?? files
         var raw = UIImage(contentsOfFile: folder.appendingPathComponent(file).path)
         if raw == nil {
             let ns = file as NSString
