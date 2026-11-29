@@ -164,7 +164,8 @@ object Cloud {
                     val loc = d.get("location") as? Map<*, *>
                     now[d.id] = Stock(d.id, d.getString("suite") ?: "", loc?.get("zone") as? String ?: "", loc?.get("code") as? String ?: "", d.getString("condition") ?: "",
                         d.getString("customs_description")?.takeIf { it.isNotEmpty() }, d.getString("status"), d.getString("destination_verdict"),
-                        (d.get("weight_lb") as? Number)?.toDouble(), d.getString("at"), d.getString("destination"), d.getBoolean("has_photo") == true, d.getString("prep"))
+                        (d.get("weight_lb") as? Number)?.toDouble(), d.getString("at"), d.getString("destination"), d.getBoolean("has_photo") == true, d.getString("prep"),
+                        d.getString("lithium"), d.getString("hs6"), (d.get("quantity") as? Number)?.toInt() ?: 1)
                 }
                 stock.clear(); stock.putAll(now); live = true
                 dlog.notice("[Dock] inventory ${now.size} parcels from_cache=${snap.metadata.isFromCache} pending_writes=${snap.metadata.hasPendingWrites()}")
@@ -204,6 +205,7 @@ object Cloud {
                     "hs6" to Schema.string("Harmonized System code, 6 digits, no dots"),
                     "condition" to Schema.enumeration(listOf("ok", "minor_damage", "major_damage"), "Condition of the goods"),
                     "destination_verdict" to Schema.enumeration(listOf("allowed", "restricted", "prohibited", "unknown"), "May this be imported into the destination country"),
+                    "lithium" to Schema.enumeration(listOf("none", "in_equipment", "with_equipment", "battery_only"), "Lithium batteries visible or certainly inside"),
                     "packing" to Schema.string("How to pack it for international shipping, one sentence")))
             },
             systemInstruction = content("system") { text("You prepare export paperwork at a freight forwarder. You look at a photo of an opened parcel's contents. Describe only what is visible. Never guess a brand or a value.") })
@@ -331,7 +333,8 @@ object Station {
 
     // MARK: Shipment prep (cloud)
 
-    fun prepState(p: Stock): Prep = prep[p.rid] ?: if (!p.goods.isNullOrEmpty() && p.goods.lowercase() != "unknown") Prep("ready", p.goods) else Prep()
+    fun prepState(p: Stock): Prep = prep[p.rid] ?: if (!p.goods.isNullOrEmpty() && p.goods.lowercase() != "unknown")
+        Prep("ready", p.goods, p.qty, p.hs6?.filter { it.isDigit() }?.takeIf { it.length == 6 }?.let { it.take(4) + "." + it.drop(4) } ?: "", verdict = p.verdict ?: "") else Prep()
 
     fun lines(x: Rules.Shipment) = x.parcels.filter { prepState(it).state == "ready" }.map { p -> val s = prepState(p); Rules.Line(p.rid, p.code, s.goods, s.qty, s.hs6, p.weightLb, s.packing, s.hsNote) }
 
@@ -361,7 +364,7 @@ object Station {
                     val st = Prep("ready", goods, r["quantity"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(1) ?: 1, hs, note, s("packing"), s("destination_verdict"), (System.currentTimeMillis() - t0).toInt())
                     prep[p.rid] = st
                     Cloud.update(p.rid, mapOf("prep" to "ready", "package_source" to "in_cloud", "condition" to s("condition"), "contents" to s("contents"), "customs_description" to goods,
-                        "quantity" to st.qty, "hs6" to code, "destination_verdict" to st.verdict, "pack_summary" to st.packing))
+                        "quantity" to st.qty, "hs6" to code, "destination_verdict" to st.verdict, "pack_summary" to st.packing, "lithium" to s("lithium").ifEmpty { "none" }))
                     dlog.notice("[Dock] prep ${p.rid} goods=$goods qty=${st.qty} hs6=$hs in_official_list=${official != null} verdict=${st.verdict} ms=${st.ms}")
                 } catch (e: Throwable) {
                     prep[p.rid] = Prep("failed", error = e.message ?: e.javaClass.simpleName)

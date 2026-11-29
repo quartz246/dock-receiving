@@ -19,7 +19,9 @@ enum class Zone(val title: String, val status: String, val prefix: String) {
 /** One parcel in the building (a Firestore `receipts` document, the fields the app needs). */
 data class Stock(val rid: String, val suite: String, val zone: String, val code: String, val condition: String = "", val goods: String? = null,
                  val status: String? = null, val verdict: String? = null, val weightLb: Double? = null, val at: String? = null,
-                 val destination: String? = null, val hasPhoto: Boolean = false, val prep: String? = null)
+                 val destination: String? = null, val hasPhoto: Boolean = false, val prep: String? = null,
+                 /** none | in_equipment | with_equipment | battery_only, from Gemini's look at the contents photo. */
+                 val lithium: String? = null, val hs6: String? = null, val qty: Int = 1)
 
 data class Decision(val zone: Zone, val code: String, val why: List<String>, val by: String? = null, val ms: Int = 0)
 

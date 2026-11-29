@@ -47,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -259,7 +260,61 @@ fun PrepScreen() {
             }
         }
         Button(onClick = { App.scope.launch { Station.prepare(x) } }, enabled = !Station.prepping) { Text(if (Station.prepping) "Preparing…" else "Prepare the shipment", color = Color.Black, fontWeight = FontWeight.Bold) }
-        Station.docs[x.suite]?.let { docs ->
+        // Checklist, dangerous goods sheet and export filing: built by themselves once every parcel is prepared,
+        // and again when a declared value changes (same as the iPhone and the web app).
+        val allReady = x.parcels.all { Station.prepState(it).state == "ready" }
+        val valueKey = x.parcels.joinToString(",") { "${it.rid}=${(Paperwork.values[it.rid] ?: 0.0).toInt()}" }
+        LaunchedEffect(x.suite, allReady, valueKey) { if (allReady) { kotlinx.coroutines.delay(900); Paperwork.run(x) } }      // waits for the typing to stop
+        if (allReady) {
+            Card("Declared value · a line over USD 2,500 needs an export filing (rule in the app)") {
+                x.parcels.forEachIndexed { i, p ->
+                    var t by remember(p.rid) { mutableStateOf(Paperwork.values[p.rid]?.toInt()?.toString() ?: "") }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
+                        Text("Line ${i + 1} · ${Station.prepState(p).goods}", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        androidx.compose.material3.OutlinedTextField(t, { v -> t = v.filter { it.isDigit() }.take(7); val n = t.toDoubleOrNull(); if (n != null && n > 0) Paperwork.values[p.rid] = n else Paperwork.values.remove(p.rid) },
+                            label = { Text("USD") }, singleLine = true, modifier = Modifier.padding(start = 8.dp).then(Modifier.fillMaxWidth(0.34f)),
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                    }
+                    if ((Paperwork.values[p.rid] ?: 0.0) > Paperwork.EEI_THRESHOLD) Text("over $2,500 · export filing", color = Red, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                val e = Paperwork.eei[x.suite]
+                when {
+                    Paperwork.over(x).isEmpty() -> Text("No line is over USD 2,500: no export filing is needed for value.", color = Gray, fontSize = 13.sp)
+                    e?.prepared == true -> { Text("Export filing needed for line ${e.lines.joinToString(", ")} · prepared, ready to file", color = Green, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text("Licence ${e.license}, code ${e.code}, origin ${e.origin}. ${e.note}", color = Color.White, fontSize = 13.sp)
+                        Text("${Paperwork.BY} · ${e.ms} ms", color = Blue, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    Paperwork.busy[x.suite] == true -> Text("Export filing needed · Gemini is preparing it…", color = Amber, fontSize = 14.sp)
+                    else -> Text("Export filing needed · could not prepare yet", color = Red, fontSize = 14.sp)
+                }
+            }
+            for (p in x.parcels) Paperwork.dg[p.rid]?.let { d ->
+                Card("Dangerous goods sheet · ${p.rid}", if (d.error.isEmpty()) Amber else Red) {
+                    if (d.error.isNotEmpty()) Text(d.error, color = Red, fontSize = 13.sp) else {
+                        Fact("UN number", d.un); Fact("Shipped as", d.configuration)
+                        Text(d.packing, color = Color.White, fontSize = 13.sp)
+                        for (m in d.marks) Text("Mark: $m", color = Color.White, fontSize = 13.sp)
+                        if (d.limits.isNotEmpty()) Text("Limits: ${d.limits}", color = Gray, fontSize = 13.sp)
+                        if (d.citations.isNotEmpty()) Text(d.citations.joinToString(" · "), color = Gray, fontSize = 12.sp)
+                        Text("${Paperwork.BY} · ${d.ms} ms · draft, a person confirms", color = Blue, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Card("Shipment checklist · built by Firebase AI" + if (Paperwork.busy[x.suite] == true) " · working…" else "", Amber) {
+                val list = Paperwork.checklist[x.suite] ?: emptyList()
+                if (list.isEmpty()) Text(if (Paperwork.busy[x.suite] == true) "Gemini is writing the checklist…" else "No checklist yet.", color = Gray, fontSize = 14.sp)
+                list.forEachIndexed { i, c ->
+                    Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                        androidx.compose.material3.Checkbox(c.done, { Paperwork.tick(x, i) })
+                        Column(Modifier.weight(1f).padding(top = 10.dp)) {
+                            Text(c.task, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text("${c.why} · ${c.kind} · ${c.by}", color = Gray, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+        (Station.docs[x.suite] ?: if (allReady) Rules.docs(x, Station.lines(x), java.time.LocalDate.now().toString()) else null)?.let { base ->
+            val docs = base + Paperwork.docs(x, java.time.LocalDate.now().toString())
             Card("Documents · filled in from what Gemini found", Green) {
                 for (d in docs) Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(d.title, color = Color.White, fontSize = 15.sp, modifier = Modifier.weight(1f))
