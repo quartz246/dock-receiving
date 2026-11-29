@@ -10,7 +10,7 @@ The industrial flow of the iPhone app (`../ios/Dock/Station.swift`), in Kotlin a
 
 - Builds; 4 rule tests and 4 screen renderings pass on the JVM (`docs/screenshots/`).
 - **Not run on a phone.** The label reader, the camera, printing and the Gemini call have not been exercised: this box has no emulator access.
-- **No Firebase yet.** The Firebase project has no Android app registered, so there is no `app/google-services.json` and the build is on-premise only (receiving works; stock is per session; shipment prep says so). To connect: register `com.viabox.dock` in the project, put `google-services.json` in `app/`, add the App Check debug token from logcat in the console.
+- **Firebase:** the Android app `com.viabox.dock` is registered in the project (Nov 28). Fetch `app/google-services.json` with `firebase apps:sdkconfig ANDROID` (gitignored). On the first run, add the App Check debug token from logcat in the console. `--es DOCK_DEMO_FIREBASE_CHECK 1` runs the Firebase self-check.
 - Differences from the iPhone app: no tariff-ruling retrieval (the HS code is Gemini's pick checked against the official list); no QR scan for the warehouse code (typed); the full contents photo stays on the device that received the parcel.
 
 ## Build

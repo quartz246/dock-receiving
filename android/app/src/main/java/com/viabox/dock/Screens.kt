@@ -90,6 +90,7 @@ object Demo {
         if (ex.keySet().none { it.startsWith("DOCK_DEMO_") }) return
         App.scope.launch {
             mapOf("receive" to 0, "ship" to 1, "stock" to 2, "settings" to 3)[s("DOCK_DEMO_TAB")]?.let { UI.tab = it }
+            if (s("DOCK_DEMO_FIREBASE_CHECK") == "1") { UI.tab = 3; delay(3000); FirebaseCheck.run() }
             s("DOCK_DEMO_STATION_NAME")?.let { Station.rename(it); dlog.notice("[Dock] settings demo: station name set to $it") }
             s("DOCK_DEMO_WAREHOUSE_JOIN")?.let { val ok = Cloud.join(it); dlog.notice("[Dock] settings demo: warehouse join ok=$ok") }
             if (s("DOCK_DEMO_SHIFT_AUTO") == "1") {
@@ -323,6 +324,10 @@ fun SettingsScreen() {
         Card("Printer on the warehouse network") {
             Button(onClick = { printDocs(ctx, "FireDock test page", "<html><body><h1>FireDock test page</h1><p>${Station.name}</p></body></html>") }) { Text("Choose a printer and print a test page", color = Color.Black) }
             Text("Android's print service finds printers on the local network; no internet needed. The printer you pick there is remembered by Android.", color = Gray, fontSize = 12.sp)
+        }
+        Card("Firebase on this phone") {
+            Button(onClick = { App.scope.launch { FirebaseCheck.run() } }) { Text("Run the Firebase check", color = Color.Black) }
+            for (r in FirebaseCheck.rows) Text("${if (r.ok) "PASS" else "FAIL"} · ${r.name} · ${r.detail} · ${r.ms} ms", color = if (r.ok) Green else Amber, fontSize = 13.sp)
         }
         Card("Receiving station") {
             OutlinedTextField(Station.name, { Station.rename(it) }, label = { Text("Station name") }, singleLine = true, modifier = Modifier.fillMaxWidth())

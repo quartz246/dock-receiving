@@ -1620,6 +1620,7 @@ extension ContentView {
         Live.noIdle = noIdle
         if let tab, let v = ["receive": 0, "ship": Dock.shipTab, "stock": 1, "warehouse": 1, "today": 2][tab] { dock.tab = v }
         if live && Speaker.silent { log.notice("[Dock] DOCK_DEMO_LIVE ignored: no talking agents") }
+        await FirebaseCheck.run()         // DOCK_DEMO_FIREBASE_CHECK=1
         await SettingsDemo.run(dock)      // Settings checks first (inert without their flags)
         if env["DOCK_DEMO_SHIFT_AUTO"] == "1" {
             let hold = env["DOCK_DEMO_HOLD"].flatMap(Double.init) ?? 3.5
