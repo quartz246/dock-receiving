@@ -1,182 +1,78 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1118" />
-  <meta name="description" content="Dock: hybrid AI receiving for package forwarding warehouses. Reads labels on the device, judges parcels in the cloud, tells the worker where the box goes." />
-  <title>FireDock · receiving</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232fd08a'/><path d='M8 12l8-4 8 4v9l-8 4-8-4z' fill='none' stroke='%230b1118' stroke-width='2.4' stroke-linejoin='round'/></svg>" />
-  <link rel="stylesheet" href="/src/style.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FireDock</title>
+<meta name="description" content="FireDock: on-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.">
+<meta property="og:title" content="FireDock">
+<meta property="og:description" content="On-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/icon.png">
+<style>
+  :root { color-scheme: dark; --card: #1c1c1e; --text: #f5f5f7; --muted: #98989d; --line: rgba(255,255,255,.12); --accent: #ff5a1f; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #000; color: var(--text); }
+  body { font: 17px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+  main { max-width: 560px; margin: 0 auto; padding: max(28px, env(safe-area-inset-top)) 20px 44px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
+  header img { width: 64px; height: 64px; border-radius: 15px; }
+  h1 { font-size: 26px; line-height: 1.1; letter-spacing: -.02em; margin: 0; font-weight: 700; }
+  header p { margin: 3px 0 0; color: var(--muted); font-size: 14px; }
+  .video { position: relative; aspect-ratio: 16 / 9; border-radius: 18px; overflow: hidden; background: #111; border: 1px solid var(--line); }
+  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .tag { font-size: 23px; line-height: 1.2; letter-spacing: -.015em; font-weight: 700; margin: 22px 2px 6px; }
+  .sub { color: var(--muted); margin: 0 2px 20px; }
+  h2 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 26px 2px 10px; font-weight: 700; }
+  button, a.btn { display: block; width: 100%; text-align: center; text-decoration: none; font: inherit; font-weight: 650; font-size: 18px; padding: 15px 18px; border-radius: 14px; border: 0; cursor: pointer; color: #fff; background: var(--accent); }
+  button.plain, a.btn.plain { background: var(--card); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; cursor: default; }
+  .opt { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+  .opt p { margin: 0 0 12px; color: var(--muted); font-size: 15px; } .opt b { color: var(--text); }
+  input { width: 100%; font: 15px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 13px 12px; margin-bottom: 10px; background: #000; color: var(--text); border: 1px solid var(--line); border-radius: 12px; }
+  .code { font: 600 17px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; word-break: break-all; background: #000; border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 0 0 12px; user-select: all; }
+  #note { color: var(--muted); font-size: 14px; min-height: 20px; margin: 4px 2px 0; }
+  .now { font-size: 14px; color: var(--muted); margin: 0 2px 12px; } .now b { color: var(--text); }
+  footer { margin-top: 28px; color: var(--muted); font-size: 13px; text-align: center; } footer a { color: var(--muted); }
+  [hidden] { display: none !important; }
+</style>
 </head>
 <body>
-  <header class="top">
-    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#ff5a1f"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></svg>FireDock<small id="station">Receiving</small></div>
-    <div class="status">
-      <span id="sync" class="chip" title="Firestore sync"></span>
-      <span id="device" class="chip" title="On-device model">checking…</span>
-      <button id="voiceToggle" class="icon" aria-label="Spoken feedback"></button>
-    </div>
+<main>
+  <header>
+    <img src="/icon.png" alt="FireDock app icon" width="64" height="64">
+    <div><h1>FireDock</h1><p>iPhone · Android · Web</p></div>
   </header>
+  <div class="video"><iframe id="video" title="FireDock video" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen loading="lazy"></iframe></div>
+  <p class="tag">On-premise AI checks every box. A cloud back office does the paperwork.</p>
+  <p class="sub">Powered by Firebase hybrid AI.</p>
 
-  <main>
-    <!-- RECEIVE -->
-    <section id="tab-receive" class="tab active" aria-label="Receive">
-      <ol class="stepper" id="stepper">
-        <li data-step="scan">Scan</li><li data-step="inspect">Inspect</li><li data-step="putaway">Put away</li><li data-step="done">Done</li>
-      </ol>
-
-      <div class="viewer" id="viewer">
-        <video id="video" playsinline muted></video>
-        <img id="still" alt="Captured photo" hidden />
-        <div class="frame" aria-hidden="true"></div>
-        <div id="hint" class="hint">Point at the shipping label</div>
-      </div>
-      <div class="capture" id="captureBar">
-        <label class="btn ghost">Upload<input id="file" type="file" accept="image/*" capture="environment" hidden /></label>
-        <button id="shutter" class="shutter" aria-label="Take photo"><span></span></button>
-        <button id="sample" class="btn ghost">Sample</button>
-      </div>
-
-      <article class="card putaway" id="putCard" hidden>
-        <header><h2>Put away</h2><span id="putZone" class="zone-name"></span></header>
-        <div class="loc" id="loc"><small id="locZone"></small><b id="locCode"></b></div>
-        <ul id="putWhy" class="why"></ul>
-        <div class="map-wrap"><svg id="miniMap" class="map" role="img" aria-label="Warehouse map"></svg></div>
-        <div class="label-preview"><iframe id="labelPreview" title="Receiving label preview"></iframe></div>
-        <div class="row">
-          <button id="printReceiving" class="btn">Print receiving label</button>
-          <button id="printContents" class="btn ghost">Contents label</button>
-        </div>
-      </article>
-
-      <article class="card" id="custCard" hidden>
-        <header><h2>Customer</h2><span class="src" id="labelSrc"></span></header>
-        <img id="labelThumb" class="label-thumb" alt="Scanned label" hidden />
-        <div class="cust">
-          <div><div id="custName" class="name"></div><div id="custSuite" class="code"></div></div>
-          <div id="custDest" class="dest"></div>
-        </div>
-        <div id="custStatus" class="tag"></div>
-        <dl id="labelFields" class="kv"></dl>
-        <div id="labelWhy" class="alert" hidden></div>
-        <div id="consent" class="consent" hidden>
-          <p>The device could not verify this label. Send the label photo to the cloud to re-read it? It shows the customer's name and address.</p>
-          <div class="row"><button id="consentYes" class="btn primary">Re-read in cloud</button><button id="consentNo" class="btn ghost">Continue</button></div>
-        </div>
-      </article>
-
-      <article class="card" id="pkgCard" hidden>
-        <header><h2>Parcel</h2><span class="src" id="pkgSrc"></span></header>
-        <div id="cond" class="cond"></div>
-        <p id="damage" class="muted"></p>
-        <dl id="pkgFields" class="kv"></dl>
-        <div id="applyLabels" class="marks"></div>
-      </article>
-
-      <article class="card result" id="contentsCard" hidden>
-        <header><h2>Contents</h2><span id="hsAgree" class="note"></span></header>
-        <div id="contentsText" class="big-line"></div>
-        <div id="hsLine" class="hs-line"></div>
-      </article>
-
-      <article class="card result" id="packCard" hidden>
-        <header><h2>Pack as</h2></header>
-        <div id="packSummary" class="big-line"></div>
-        <div id="packChips" class="marks"></div>
-        <div id="packBattery" class="alert" hidden></div>
-        <ul id="packNotes" class="why"></ul>
-      </article>
-
-      <article class="card" id="customsCard" hidden>
-        <header><h2>Customs</h2><span id="verdict" class="verdict"></span></header>
-        <dl id="customsFields" class="kv"></dl>
-        <div id="htsList" class="hts"></div>
-        <div id="htsNote" class="note"></div>
-        <div id="ragSteps" class="note muted rag"></div>
-        <p id="destNote" class="muted"></p>
-      </article>
-
-
-      <article class="card done" id="doneCard" hidden>
-        <svg class="check" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#2fd08a"/><path d="M6.5 12.5l3.5 3.5 7.5-8" stroke="#000" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <div id="doneText" class="done-text"></div>
-        <div id="doneSub" class="muted"></div>
-        <h3 class="section">Just received</h3>
-        <ul id="doneList" class="list"></ul>
-      </article>
-    </section>
-
-    <!-- WAREHOUSE -->
-    <section id="tab-warehouse" class="tab" aria-label="Warehouse">
-      <div class="legend" id="legend"></div>
-      <div id="mapBanner" class="banner" hidden></div>
-      <div class="map-wrap big"><svg id="bigMap" class="map" role="img" aria-label="Live warehouse map"></svg></div>
-      <div id="cellInfo" class="card" hidden></div>
-      <div id="zoneLists"></div>
-    </section>
-
-    <!-- SHIP -->
-    <section id="tab-ship" class="tab" aria-label="Ship">
-      <article class="card" id="shipCard">
-        <header><h2>Next shipment</h2><span id="shipCount" class="muted small"></span></header>
-        <div id="shipEmpty" class="muted" hidden>No shipments ready. Damaged, dangerous-goods and held parcels wait for a decision first.</div>
-        <div id="shipBody">
-          <div class="cust"><div><div id="shipName" class="name"></div><div id="shipSuite" class="code"></div></div><div id="shipDest" class="dest"></div></div>
-          <div id="shipMeta" class="muted"></div>
-          <div class="map-wrap"><svg id="shipMap" class="map" role="img" aria-label="Pick path"></svg></div>
-          <ol id="pickList" class="picks"></ol>
-          <div id="shipHeld" class="alert" hidden></div>
-        </div>
-      </article>
-      <h3 class="section">Queue</h3>
-      <ul id="shipQueue" class="list"></ul>
-    </section>
-
-    <!-- TODAY -->
-    <section id="tab-today" class="tab" aria-label="Today">
-      <div class="meters">
-        <div><b id="mDevice">0</b><span>on device</span></div>
-        <div><b id="mCloud">0</b><span>cloud calls</span></div>
-        <div><b id="mPII">0</b><span>labels to cloud</span></div>
-        <div><b id="mAvg">–</b><span>avg label read</span></div>
-      </div>
-      <p class="muted small" id="hybridNote">Labels are read on this device; only parcel photos go to the cloud. A label goes to the cloud only when the worker allows it.</p>
-      <h3 class="section">Received today <span id="todayCount"></span></h3>
-      <ul id="todayList" class="list"></ul>
-    </section>
-  </main>
-
-  <div class="actionbar" id="actionbar">
-    <button id="mic" class="mic" aria-label="Hold to talk to Dock"><span></span></button>
-    <button id="primary" class="btn primary big">Snap label</button>
+  <h2>Open a warehouse</h2>
+  <p class="now" id="now"></p>
+  <div class="opt" id="haveOne" hidden>
+    <p><b>This browser is already in a warehouse.</b> Its code adds a phone or another computer to it:</p>
+    <div class="code" id="myCode"></div>
+    <button id="enter">Go to receiving</button>
   </div>
-
-  <nav class="tabs">
-    <button data-tab="receive" class="active">Receive</button>
-    <button data-tab="warehouse">Stock <span id="stockCount" class="count"></span></button>
-    <button data-tab="ship">Ship <span id="shipBadge" class="count"></span></button>
-    <button data-tab="today">Today <span id="recvCount" class="count"></span></button>
-    <a href="office.html">Paperwork</a>
-  </nav>
-
-  <div id="voicePanel" class="sheet" hidden>
-    <div class="sheet-h"><b>FireDock</b><button id="voiceClose" class="icon" aria-label="Close">✕</button></div>
-    <p id="heard" class="heard"></p>
-    <p id="answer" class="answer"></p>
-    <form id="askForm" class="ask"><input id="askInput" autocomplete="off" placeholder="Type a question or command" aria-label="Ask Dock" /><button class="btn primary" aria-label="Send">Ask</button></form>
-    <p class="muted small">Say or type “confirm”, “next”, “damaged”, “next shipment”, “picked” — or ask “anything going to Brazil?”</p>
+  <div class="opt">
+    <p><b>Try the sample warehouse.</b> Demo parcels and customers, shared with everyone who opens it. Nothing to set up.</p>
+    <button id="sample" class="plain">Use the sample warehouse</button>
   </div>
-  <div id="detail" class="modal" hidden role="dialog" aria-modal="true" aria-label="Parcel details">
-    <div class="modal-card">
-      <div class="sheet-h"><b id="dTitle">Parcel</b><button id="dClose" class="icon" aria-label="Close">✕</button></div>
-      <img id="dPhoto" alt="Parcel photo" hidden />
-      <div id="dLoc" class="loc"></div>
-      <dl id="dFields" class="kv"></dl>
-    </div>
+  <div class="opt">
+    <p><b>Create your own warehouse.</b> Empty, and private to whoever holds its code. No login.</p>
+    <button id="create">Create a warehouse</button>
   </div>
-  <div id="toast" class="toast" hidden></div>
+  <div class="opt">
+    <p><b>Join a warehouse</b> with the code from a phone or another computer.</p>
+    <input id="code" placeholder="warehouse code" autocomplete="off" autocapitalize="characters" spellcheck="false">
+    <button id="join" class="plain">Join with this code</button>
+  </div>
+  <p id="note"></p>
 
-  <script type="module" src="/src/main.js"></script>
+  <h2>On the phone</h2>
+  <a class="btn plain" id="get" rel="noopener">Get the iPhone and Android apps on GitHub</a>
+  <footer><a href="print.html">Print station</a> · Demo data only. Filings are prepared, never submitted.</footer>
+</main>
+<script type="module" src="/src/landing.js"></script>
 </body>
 </html>

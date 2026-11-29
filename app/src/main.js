@@ -1,7 +1,7 @@
 // Dock: receiving station. Scan (device) → Inspect (cloud) → Put away (rules + live Firestore inventory) → Done.
 import { readBarcodes } from 'zxing-wasm/full';
 import { collection, doc, setDoc, getDoc, updateDoc, writeBatch, onSnapshot, query, where, getDocs, serverTimestamp } from 'firebase/firestore';
-import { cloudEnabled, db, signIn, loadSettings, settings } from './firebase.js';
+import { cloudEnabled, db, signIn, loadSettings, settings, wcol, wdoc, warehouseLabel } from './firebase.js';
 import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, inspectInCloud, inspectDraftOnDevice, askDock, htsPickRag, quotaPaused, cloudQuota } from './ai.js';
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, loadHtsRag, pounds, packingPlan } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
@@ -9,6 +9,7 @@ import { readyShipments, pickStops, pickOrder } from './shipping.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
 import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
 setVoice(false);      // this app does not speak: text and cards only
+document.getElementById('station').textContent = warehouseLabel();
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -236,8 +237,8 @@ async function confirmPutaway() {
   const { customer_name, ...stored } = rec; // never store the recipient's name; the suite identifies the customer
   if (cloudEnabled) {
     // Not awaited: Firestore's persistent cache keeps the write through dead spots and syncs when signal returns.
-    setDoc(doc(db, 'receipts', rec.rid), { ...stored, has_photo: !!S.thumb, createdAt: serverTimestamp() }).catch(e => toast('Save failed: ' + e.code));
-    if (S.thumb) setDoc(doc(db, 'photos', rec.rid), { rid: rec.rid, jpg: S.thumb, at: rec.at }).catch(e => console.warn('photo', e.code));
+    setDoc(wdoc('receipts', rec.rid), { ...stored, has_photo: !!S.thumb, createdAt: serverTimestamp() }).catch(e => toast('Save failed: ' + e.code));
+    if (S.thumb) setDoc(wdoc('photos', rec.rid), { rid: rec.rid, jpg: S.thumb, at: rec.at }).catch(e => console.warn('photo', e.code));
   } else {
     const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]'); all.push(stored); localStorage.setItem('dock.receipts', JSON.stringify(all.slice(-1000))); loadLocal();
   }
@@ -340,13 +341,13 @@ function renderMeters() {
 function subscribe() {
   if (!cloudEnabled) return loadLocal();
   const sortNew = a => a.sort((x, y) => String(y.at).localeCompare(String(x.at)));
-  onSnapshot(query(collection(db, 'receipts'), where('status', 'in', ['stored', 'dg', 'damage', 'hold'])), { includeMetadataChanges: true }, snap => {
+  onSnapshot(query(wcol('receipts'), where('status', 'in', ['stored', 'dg', 'damage', 'hold'])), { includeMetadataChanges: true }, snap => {
     inStock = sortNew(snap.docs.map(d => d.data())); renderWarehouse();
     const pending = snap.metadata.hasPendingWrites;
     $('sync').textContent = pending ? (navigator.onLine ? 'Syncing…' : 'Offline · saved') : snap.metadata.fromCache ? 'Cached' : 'Live';
     $('sync').className = 'chip ' + (pending ? 'warn' : snap.metadata.fromCache ? '' : 'ok');
   }, e => { console.error(e); $('sync').textContent = 'Sync error'; $('sync').className = 'chip warn'; });
-  onSnapshot(query(collection(db, 'receipts'), where('day', '==', today)), snap => { todayList = sortNew(snap.docs.map(d => d.data())); renderToday(); });
+  onSnapshot(query(wcol('receipts'), where('day', '==', today)), snap => { todayList = sortNew(snap.docs.map(d => d.data())); renderToday(); });
 }
 function loadLocal() {
   const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
@@ -372,7 +373,7 @@ async function drainQueue() {
       }
       count(r.source, 0, false);
     count(r.source, 0, false);
-      const rid = q.ridRef(); if (rid) setDoc(doc(db, 'receipts', rid), { condition: r.data.condition, contents: r.data.contents, customs_description: r.data.customs_description, hs6: r.data.hs6, package_source: 'in_cloud' }, { merge: true });
+      const rid = q.ridRef(); if (rid) setDoc(wdoc('receipts', rid), { condition: r.data.condition, contents: r.data.contents, customs_description: r.data.customs_description, hs6: r.data.hs6, package_source: 'in_cloud' }, { merge: true });
     }
   } finally { draining = false; }
 }
@@ -555,7 +556,7 @@ async function markPicked() {
   const s = shipments[0]; if (!s) return announce(['no_shipments'], 'No shipments ready.');
   if (cloudEnabled) {
     const b = writeBatch(db);
-    for (const p of s.parcels) b.update(doc(db, 'receipts', p.rid), { status: 'shipped', shipped_at: new Date().toISOString(), shipment: `S-${s.suite}-${today}` });
+    for (const p of s.parcels) b.update(wdoc('receipts', p.rid), { status: 'shipped', shipped_at: new Date().toISOString(), shipment: `S-${s.suite}-${today}` });
     b.commit().catch(e => toast('Save failed: ' + e.code));
   } else {
     const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
@@ -617,7 +618,7 @@ async function thumbOf(b64) {
 const thumbCache = new Map();
 function thumb(rid) {
   if (!cloudEnabled) return Promise.resolve(null);
-  if (!thumbCache.has(rid)) thumbCache.set(rid, getDoc(doc(db, 'photos', rid)).then(d => d.exists() ? d.data() : null).catch(() => null));
+  if (!thumbCache.has(rid)) thumbCache.set(rid, getDoc(wdoc('photos', rid)).then(d => d.exists() ? d.data() : null).catch(() => null));
   return thumbCache.get(rid);
 }
 function loadThumbs(root) {
@@ -632,7 +633,7 @@ function loadThumbs(root) {
 // ---------- parcel detail (tap any received parcel) ----------
 async function openDetail(rid) {
   let r = [...inStock, ...todayList].find(x => x.rid === rid);
-  if (cloudEnabled) { const d = await getDoc(doc(db, 'receipts', rid)).catch(() => null); if (d?.exists()) r = { ...r, ...d.data() }; }
+  if (cloudEnabled) { const d = await getDoc(wdoc('receipts', rid)).catch(() => null); if (d?.exists()) r = { ...r, ...d.data() }; }
   if (!r) return;
   const z = ZONES[r.location?.zone] || { name: '', color: '#888' };
   $('dTitle').textContent = `${r.rid} · ${r.suite || 'no suite'}`;

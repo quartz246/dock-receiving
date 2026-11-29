@@ -5,7 +5,7 @@
 import { initializeApp } from 'firebase/app';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { getAuth, signInAnonymously } from 'firebase/auth';
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager } from 'firebase/firestore';
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc } from 'firebase/firestore';
 import { getRemoteConfig, fetchAndActivate, getValue } from 'firebase/remote-config';
 import { getAI, GoogleAIBackend } from 'firebase/ai';
 
@@ -57,3 +57,10 @@ export async function loadSettings() {
   }
   return settings;
 }
+
+// The warehouse this browser works in: none = the sample warehouse (top-level collections, demo data); a 26-character
+// code = that warehouse, the same code the phone apps use. The code is the only key; there is no login.
+export const warehouseCode = () => { const c = (localStorage.getItem('warehouse.code') || '').toUpperCase().replace(/[^0-9A-Z]/g, ''); return c.length === 26 ? c : ''; };
+export const wcol = name => warehouseCode() ? collection(db, 'warehouses', warehouseCode(), name) : collection(db, name);
+export const wdoc = (name, id) => warehouseCode() ? doc(db, 'warehouses', warehouseCode(), name, id) : doc(db, name, id);
+export const warehouseLabel = () => warehouseCode() ? `Warehouse ${warehouseCode().slice(0, 4)}…` : 'Sample warehouse';

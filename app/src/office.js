@@ -134,7 +134,9 @@ async function paperwork(x) {
     st.eei = await draftEEI(x, x.parcels, values, dest);
     for (const p of x.parcels.filter(hasLithium)) if (!st.dg[p.rid]) { try { st.dg[p.rid] = await draftDG(p, dest); } catch (e) { st.dg[p.rid] = { error: String(e?.message || e).slice(0, 160), marks: [], citations: [] }; } }
     st.checklist = await draftChecklist(x, x.parcels, values, dest, !!st.eei?.required, st.checklist || first.checklist || []);
-    if (st.checklist.length) await updateDoc(doc(col('receipts'), first.rid), { checklist: st.checklist });
+    // saved only when Gemini wrote it, or when nothing was saved before: a refused call must not replace a good list
+    if (st.checklist.some(i => i.by !== 'rule') || !(first.checklist || []).length) { if (st.checklist.length) await updateDoc(doc(col('receipts'), first.rid), { checklist: st.checklist }); }
+    else if ((first.checklist || []).length) st.checklist = first.checklist;
   } catch (e) { console.error('[Dock] paperwork failed', e); }
   st.busy = false; render();
 }

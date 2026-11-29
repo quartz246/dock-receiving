@@ -75,8 +75,9 @@ Settings → "Run the Firebase check" tests sign-in, Firestore, App Check and bo
 
 ### Web app
 
-The same warehouse in a browser: receiving (`app/index.html`), paperwork and stock (`app/office.html`) and the print
-station (`app/print.html`). Firebase AI Logic is called from `app/src/ai.js` (label on the device with Chrome's built-in
+The same warehouse in a browser. The front page (`app/index.html`) shows the video and opens a warehouse: the sample
+one, a new one of your own, or one joined with a code from a phone. Then receiving (`app/receiving.html`), paperwork
+and stock (`app/office.html`) and the print station (`app/print.html`). The web app does not speak or listen. Firebase AI Logic is called from `app/src/ai.js` (label on the device with Chrome's built-in
 model, parcel check with Gemini) and `app/src/paperwork.js` (checklist, dangerous-goods sheet, export filing).
 
 ```sh
