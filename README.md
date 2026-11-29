@@ -99,8 +99,10 @@ Measured numbers are in [SUBMISSION.md](SUBMISSION.md). The iPhone app is the on
   text read on the box; shipment prep, the checklist (2.0 s), the dangerous-goods sheet (2.3 s) and the export filing
   (2.8 s) ran on Gemini through Firebase AI Logic. That phone has no on-device model, so visible damage is the
   worker's call there and the storage zone comes from the rules.
-- **Web** (Chrome on a desktop, Nov 29): receiving, stock, shipment prep, the checklist, both extra documents and the
-  print station ran against the live project.
+- **Web** (the hosted site in Chrome, Nov 29): a new warehouse was created from the front page and a sample parcel
+  went through label, parcel check, tariff line and put-away; shipment prep, the checklist and the extra documents ran
+  on Gemini with App Check on. The label is read on the device only in a Chrome that has the built-in model; in a
+  browser without one it is read by Gemini and the page marks it "Cloud".
 - The export filing is prepared, not submitted to any government system.
 
 ## Credits
