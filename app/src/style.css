@@ -184,3 +184,8 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .btn.primary { background:var(--accent); color:#fff; }
 .tabs a { display:grid; place-items:center; color:var(--dim); text-decoration:none; font-weight:700; font-size:14px; }
 .tabs button.active { box-shadow:inset 0 3px 0 var(--accent); }
+
+/* The camera never pushes the shutter off the screen: header, steps, camera, shutter row, action bar and tabs all fit
+   in one phone screen. The camera gives up height first. */
+.viewer { max-height:calc(100dvh - 360px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); min-height:150px; }
+.viewer.compact { max-height:none; }
