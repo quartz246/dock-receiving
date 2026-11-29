@@ -610,6 +610,13 @@ enum ContentsStore {
 
 // MARK: - Receiving station screen
 
+/// FireDock look: black, the system's own type, one accent. No outlined boxes, no monospace.
+enum Theme {
+    static let accent = Color(hex: 0xFF5A1F)
+    static let card = Color(white: 0.11)
+    static let fill = Color(white: 0.17)
+}
+
 struct StationView: View {
     let dock: Dock
     @State private var st = Station.shared
@@ -624,7 +631,7 @@ struct StationView: View {
                     stage(1, "LABEL", done: st.label != nil, active: st.phase == .label) { labelStage }
                     stage(2, "CONTENTS", done: st.contentsPhoto != nil, active: st.phase == .label && st.label != nil) { contentsStage }
                     stage(3, "LOCATION", done: st.decision != nil, active: st.phase == .placing) { locationStage }
-                    if let e = st.error { Text(e).font(.footnote).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading) }
+                    if let e = st.error { Text(e).font(.footnote).foregroundStyle(Theme.accent).frame(maxWidth: .infinity, alignment: .leading) }
                     controls
                 }
                 .padding(14)
@@ -643,28 +650,27 @@ struct StationView: View {
 
     var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "video.fill").font(.title3).foregroundStyle(.green)
+            Image(systemName: "video.fill").font(.title3).foregroundStyle(Theme.accent)
             VStack(alignment: .leading, spacing: 1) {
-                Text("\(st.stationName) · OVERHEAD CAMERA").font(.caption.weight(.heavy)).tracking(0.6)
-                Text("On device only · Firebase AI Logic").font(.caption2).foregroundStyle(.secondary)
+                Text("\(st.stationName) · Overhead camera").font(.subheadline.weight(.semibold))
+                Text("On device only · Firebase AI Logic").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 1) {
                 Text("\(st.cloudCallsAtReceiving)").font(.title2.monospacedDigit().weight(.heavy)).foregroundStyle(st.cloudCallsAtReceiving == 0 ? .green : .orange)
-                Text("SENT TO CLOUD").font(.system(size: 9, weight: .heavy)).foregroundStyle(.secondary)
+                Text("sent to cloud").font(.caption2).foregroundStyle(.secondary)
             }
         }
-        .padding(12).background(Color.green.opacity(0.10), in: .rect(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.green.opacity(0.45), lineWidth: 1))
+        .padding(14).background(Theme.card, in: .rect(cornerRadius: 16))
     }
 
     /// What the overhead camera sees: the label frame, then the contents frame.
     var cameraFrame: some View {
         let photo = st.contentsPhoto ?? st.labelPhoto
         return ZStack {
-            RoundedRectangle(cornerRadius: 14).fill(.black)
+            RoundedRectangle(cornerRadius: 20).fill(Theme.card)
             if let photo {
-                Image(uiImage: photo).resizable().scaledToFit().clipShape(.rect(cornerRadius: 14))
+                Image(uiImage: photo).resizable().scaledToFit().clipShape(.rect(cornerRadius: 20))
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "shippingbox").font(.system(size: 44)).foregroundStyle(.secondary)
@@ -679,12 +685,12 @@ struct StationView: View {
                     for (x, y, dx, dy) in corners {
                         p.move(to: CGPoint(x: x + L * dx, y: y)); p.addLine(to: CGPoint(x: x, y: y)); p.addLine(to: CGPoint(x: x, y: y + L * dy))
                     }
-                }.stroke(Color.green.opacity(0.9), lineWidth: 3)
+                }.stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
             }
             VStack {
                 HStack {
-                    Text(st.contentsPhoto != nil ? "FRAME 2 · CONTENTS" : st.labelPhoto != nil ? "FRAME 1 · LABEL" : "LIVE")
-                        .font(.caption2.weight(.heavy)).padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.7), in: .capsule)
+                    Text(st.contentsPhoto != nil ? "2 · Contents" : st.labelPhoto != nil ? "1 · Label" : "Live")
+                        .font(.caption.weight(.semibold)).padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.7), in: .capsule)
                     Spacer()
                     if let b = st.busy {
                         HStack(spacing: 6) { ProgressView().controlSize(.small).tint(.white); Text(b).font(.caption2.weight(.semibold)) }
@@ -700,33 +706,33 @@ struct StationView: View {
     func stage<V: View>(_ n: Int, _ title: String, done: Bool, active: Bool, @ViewBuilder _ content: () -> V) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: done ? "checkmark.circle.fill" : "\(n).circle").font(.title2)
-                .foregroundStyle(done ? Color.green : active ? Color.white : Color.secondary)
+                .foregroundStyle(done ? Color.green : active ? Color.white : Color(white: 0.35))
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+                Text(title.capitalized).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                 content()
             }
             Spacer(minLength: 0)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(done ? 0.07 : 0.03), in: .rect(cornerRadius: 14))
+        .background(Theme.card, in: .rect(cornerRadius: 16))
     }
 
     func deviceTag(_ ms: Int?) -> some View {
         HStack(spacing: 4) {
             Image(systemName: "cpu.fill").font(.system(size: 9, weight: .bold))
             Text("On device · Firebase AI Logic" + (ms.map { " · " + String(format: "%.1f s", Double($0) / 1000) } ?? "")).font(.system(size: 10, weight: .bold))
-        }.foregroundStyle(.green)
+        }.foregroundStyle(.secondary)
     }
 
     @ViewBuilder var labelStage: some View {
         if let l = st.label {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(l.read.suite.isEmpty ? "No suite" : l.read.suite).font(.title3.monospaced().weight(.heavy))
+                Text(l.read.suite.isEmpty ? "No suite" : l.read.suite).font(.title3.weight(.heavy))
                 Text(st.known ? st.shortName : "not on file").font(.subheadline.weight(.semibold)).foregroundStyle(st.known ? Color.primary : Color.orange)
                 if let c = st.customer?.country { Text("→ " + Dock.countryFull(c)).font(.subheadline).foregroundStyle(.secondary) }
             }
             Text([l.read.carrier, l.read.tracking.isEmpty ? "" : "…" + String(l.read.tracking.suffix(6)), l.read.weight].filter { !$0.isEmpty }.joined(separator: " · "))
-                .font(.caption.monospaced()).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(.secondary)
             deviceTag(l.ms)
         } else {
             Text("Customer, carrier, tracking and weight, read on this device.").font(.subheadline).foregroundStyle(.secondary)
@@ -736,7 +742,7 @@ struct StationView: View {
     @ViewBuilder var contentsStage: some View {
         if st.contentsPhoto != nil {
             Text("Photo saved with the receipt").font(.subheadline.weight(.semibold))
-            Label("Not analysed here. Gemini reads it at shipment prep.", systemImage: "clock.fill").font(.caption).foregroundStyle(.orange)
+            Label("Not analysed here. Gemini reads it at shipment prep.", systemImage: "clock.fill").font(.caption).foregroundStyle(Theme.accent)
         } else {
             Text("Open the box under the camera. The photo is saved, not analysed.").font(.subheadline).foregroundStyle(.secondary)
         }
@@ -745,7 +751,7 @@ struct StationView: View {
     @ViewBuilder var locationStage: some View {
         if let d = st.decision {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(d.code).font(.system(size: 44, weight: .heavy, design: .monospaced)).foregroundStyle(d.zone.color).minimumScaleFactor(0.5).lineLimit(1)
+                Text(d.code).font(.system(size: 44, weight: .heavy, design: .rounded)).foregroundStyle(.white).minimumScaleFactor(0.5).lineLimit(1)
                 Text(d.zone.name).font(.subheadline.weight(.semibold))
             }
             Text(d.why.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
@@ -765,8 +771,8 @@ struct StationView: View {
         } else if st.decision != nil {
             HStack(spacing: 10) {
                 Button { st.toggleDamaged() } label: { Label(st.damaged ? "Damaged" : "Mark damaged", systemImage: "exclamationmark.triangle") }
-                    .buttonStyle(BigButton(color: Zone.cage.color, prominent: st.damaged))
-                Button { st.store() } label: { Label("Store", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton(color: .green))
+                    .buttonStyle(BigButton(prominent: st.damaged))
+                Button { st.store() } label: { Label("Store", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton())
             }
         } else {
             Button { showCamera = true } label: { Label(st.label == nil ? "Capture label" : "Capture contents", systemImage: "camera.fill") }
@@ -792,7 +798,7 @@ struct PrepView: View {
                             VStack(spacing: 10) {
                                 Image(systemName: "checkmark.seal.fill").font(.system(size: 64)).foregroundStyle(.green)
                                 Text("Shipped").font(.title2.weight(.heavy))
-                                Text(done).font(.headline.monospaced())
+                                Text(done).font(.headline)
                                 Text("Receipts marked shipped in Firestore").font(.caption).foregroundStyle(.secondary)
                                 Button { st.shipped = nil } label: { Label("Next shipment", systemImage: "arrow.right") }.buttonStyle(BigButton())
                             }.frame(maxWidth: .infinity).padding(.vertical, 20).card().id("shipped")
@@ -817,21 +823,20 @@ struct PrepView: View {
 
     var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "cloud.fill").font(.title3).foregroundStyle(.orange)
+            Image(systemName: "cloud.fill").font(.title3).foregroundStyle(Theme.accent)
             VStack(alignment: .leading, spacing: 1) {
-                Text("SHIPMENT PREP · CLOUD").font(.caption.weight(.heavy)).tracking(0.6)
+                Text("Shipment prep · Cloud").font(.subheadline.weight(.semibold))
                 Text("Gemini · Firebase AI Logic reads the saved contents photos").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
         }
-        .padding(12).background(Color.orange.opacity(0.10), in: .rect(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+        .padding(14).background(Theme.card, in: .rect(cornerRadius: 16))
     }
 
     func shipmentCard(_ x: Shipping.Shipment) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text(x.suite).font(.title2.monospaced().weight(.heavy))
+                Text(x.suite).font(.title2.weight(.heavy))
                 Spacer()
                 Text("→ " + Dock.countryFull(x.country)).font(.headline)
             }
@@ -839,7 +844,7 @@ struct PrepView: View {
             if !st.allReady(x) {
                 Button { Task { await st.prepare(x) } } label: {
                     Label(st.prepping ? "Gemini is reading the contents…" : "Prepare shipment", systemImage: "wand.and.stars")
-                }.buttonStyle(BigButton(color: .orange)).disabled(st.prepping)
+                }.buttonStyle(BigButton()).disabled(st.prepping)
             }
         }.card()
     }
@@ -848,7 +853,7 @@ struct PrepView: View {
         HStack(spacing: 4) {
             Image(systemName: "cloud.fill").font(.system(size: 9, weight: .bold))
             Text(text).font(.system(size: 10, weight: .bold))
-        }.foregroundStyle(.orange)
+        }.foregroundStyle(Theme.accent)
     }
 
     func parcelRow(_ p: Shipping.Parcel) -> some View {
@@ -857,9 +862,9 @@ struct PrepView: View {
             ParcelThumb(rid: p.rid, width: 96, height: 72, alwaysTile: true)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text(p.stock.code).font(.caption.monospaced().weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
+                    Text(p.stock.code).font(.caption.weight(.bold)).padding(.horizontal, 6).padding(.vertical, 2)
                         .foregroundStyle(.black).background((Zone(rawValue: p.stock.zone) ?? .shelf).color, in: .rect(cornerRadius: 5))
-                    Text(p.rid).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    Text(p.rid).font(.caption2).foregroundStyle(.secondary)
                 }
                 switch s.state {
                 case .waiting:
@@ -868,14 +873,14 @@ struct PrepView: View {
                     HStack(spacing: 6) { ProgressView().controlSize(.small); Text(s.goods.isEmpty ? "Gemini is reading the photo…" : "Finding the harmonized code…").font(.caption) }
                     if !s.goods.isEmpty { Text("\(s.goods) × \(s.quantity)").font(.subheadline.weight(.semibold)) }
                 case .failed(let why):
-                    Label(why, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    Label(why, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(Theme.accent)
                 case .ready where s.earlier:
                     Text(s.goods).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     Text("Prepared earlier").font(.caption).foregroundStyle(.secondary)
                 case .ready:
                     Text("\(s.goods) × \(s.quantity)").font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
-                        Text("HS " + (s.hs6.isEmpty ? "?" : s.hs6)).font(.subheadline.monospaced().weight(.heavy)).foregroundStyle(.orange)
+                        Text("HS " + (s.hs6.isEmpty ? "?" : s.hs6)).font(.subheadline.weight(.heavy)).foregroundStyle(Theme.accent)
                         if s.verdict == "prohibited" || s.verdict == "restricted" { Text(s.verdict.uppercased()).font(.caption2.weight(.heavy)).foregroundStyle(.red) }
                     }
                     if !s.packing.isEmpty { Text(s.packing).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -892,10 +897,10 @@ struct PrepView: View {
 
     func docsCard(_ list: [ShipDoc], _ x: Shipping.Shipment) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("DOCUMENTS READY", systemImage: "doc.text.fill").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.orange)
+            Label("Documents ready", systemImage: "doc.text.fill").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.accent)
             ForEach(list) { d in
                 HStack(spacing: 10) {
-                    Image(systemName: "doc.richtext.fill").font(.title3).foregroundStyle(.orange)
+                    Image(systemName: "doc.richtext.fill").font(.title3).foregroundStyle(Theme.accent)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(d.title).font(.subheadline.weight(.semibold))
                         Text(d.note).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -922,12 +927,12 @@ struct PrepView: View {
     func pickCard(_ x: Shipping.Shipment) -> some View {
         let stops = dock.stops(x), choice = dock.pathChoice(x)
         return VStack(alignment: .leading, spacing: 10) {
-            Text(stops.count > 1 ? "PICK PATH" : "PICK").font(.caption.weight(.heavy)).tracking(0.8).foregroundStyle(.secondary)
+            Text(stops.count > 1 ? "Pick path" : "Pick").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
             WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }))
             HStack(spacing: 6) {
                 ForEach(Array(stops.enumerated()), id: \.element.id) { i, s in
                     if i > 0 { Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary) }
-                    Text(s.code).font(.subheadline.monospaced().weight(.bold)).padding(.horizontal, 8).padding(.vertical, 4)
+                    Text(s.code).font(.subheadline.weight(.bold)).padding(.horizontal, 8).padding(.vertical, 4)
                         .foregroundStyle(.black).background((Zone(rawValue: s.zone) ?? .shelf).color, in: .rect(cornerRadius: 6))
                 }
             }
@@ -937,7 +942,7 @@ struct PrepView: View {
                     Text((c.source == .cloud ? "Gemini" : "On device") + " · Firebase AI Logic · " + String(format: "%.1f s", Double(c.ms) / 1000) + " · " + c.reason).font(.system(size: 10, weight: .bold))
                 }.foregroundStyle(c.source == .cloud ? .orange : .green)
             }
-            Button { st.ship(x, dock: dock) } label: { Label("All picked · ship it", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton(color: .green))
+            Button { st.ship(x, dock: dock) } label: { Label("All picked · ship it", systemImage: "checkmark.circle.fill") }.buttonStyle(BigButton())
         }
         .card()
         .task(id: x.suite) { st.requestPath(x, dock: dock) }

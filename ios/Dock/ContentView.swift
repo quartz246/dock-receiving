@@ -1523,7 +1523,7 @@ struct ContentView: View {
             Tab("Today", systemImage: "chart.bar.xaxis", value: 2) { TodayView(dock: dock) }
             Tab("Settings", systemImage: "gearshape.fill", value: 4) { SettingsView(dock: dock) }
         }
-        .tint(Color(hex: 0x5aa9ff))
+        .tint(Theme.accent)
         .id(dock.business)     // area names and wording come from the business profile
         .sheet(isPresented: Bindable(dock).pickingBusiness) { BusinessPicker(dock: dock) }
         .task {
@@ -1638,7 +1638,7 @@ extension ContentView {
 // MARK: - Shared pieces
 
 struct BigButton: ButtonStyle {
-    var color: Color = Color(hex: 0x5aa9ff)
+    var color: Color = Theme.accent
     var prominent = true
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
@@ -1646,9 +1646,8 @@ struct BigButton: ButtonStyle {
             .font(.headline)
             .frame(maxWidth: .infinity, minHeight: 58)
             .padding(.horizontal, 12)
-            .foregroundStyle(prominent ? Color.black : color)
-            .background(prominent ? color : color.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(prominent ? .clear : color.opacity(0.5)))
+            .foregroundStyle(.white)
+            .background(prominent ? color : Theme.fill, in: RoundedRectangle(cornerRadius: 16))
             .opacity(enabled ? (configuration.isPressed ? 0.75 : 1) : 0.35)
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .contentShape(RoundedRectangle(cornerRadius: 14))
@@ -1657,7 +1656,7 @@ struct BigButton: ButtonStyle {
 
 extension View {
     func card() -> some View {
-        padding(16).frame(maxWidth: .infinity, alignment: .leading).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+        padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 
@@ -2068,7 +2067,7 @@ struct ReceiveView: View {
                 .accessibilityAddTraits(.isButton)
             HStack(spacing: 8) {
                 Button { showCamera = true } label: { Label("Rescan", systemImage: "camera.viewfinder").frame(maxWidth: .infinity, minHeight: 44) }
-                    .buttonStyle(.bordered).tint(Color(hex: 0x5aa9ff))
+                    .buttonStyle(.bordered).tint(Theme.accent)
                 Button { loadSample() } label: { Label("Sample", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity, minHeight: 44) }
                     .buttonStyle(.bordered).tint(.secondary)
             }
@@ -2101,7 +2100,7 @@ struct ReceiveView: View {
                     Label("No box in that photo. Retake the box photo.", systemImage: "camera.badge.ellipsis")
                         .font(.headline).foregroundStyle(.orange)
                     Button { showCamera = true } label: { Label("Retake the box photo", systemImage: "camera") }
-                        .buttonStyle(BigButton(color: .orange))
+                        .buttonStyle(BigButton())
                 }.card()
             } else {
                 if dock.contentsUnknown && !dock.contentsCheck { openBoxCard }
@@ -2148,10 +2147,10 @@ struct ReceiveView: View {
             }
             if dock.condition != "major_damage" {
                 Button { dock.markDamaged() } label: { Label("Mark damaged", systemImage: "exclamationmark.triangle") }
-                    .buttonStyle(BigButton(color: Zone.cage.color, prominent: false))
+                    .buttonStyle(BigButton(prominent: false))
             }
             Button { dock.confirm() } label: { Label("Confirm put away", systemImage: "checkmark.circle.fill") }
-                .buttonStyle(BigButton(color: .green))
+                .buttonStyle(BigButton())
                 .accessibilityHint("Saves the receipt with location \(loc.code)")
         }
     }
@@ -2204,7 +2203,7 @@ struct ReceiveView: View {
             Label("Contents unknown. Open the box and photograph what is inside.", systemImage: "shippingbox")
                 .font(.headline).foregroundStyle(.orange)
             Button { dock.contentsMode = true; showCamera = true } label: { Label("Photograph contents", systemImage: "camera") }
-                .buttonStyle(BigButton(color: .orange))
+                .buttonStyle(BigButton())
                 .disabled(dock.busy != nil)
         }.card()
     }
@@ -2287,7 +2286,7 @@ struct ReceiveView: View {
                 }
                 HStack(spacing: 8) {
                     Button { showCamera = true } label: { Label(retake, systemImage: icon).frame(minHeight: 44) }
-                        .buttonStyle(.bordered).tint(Color(hex: 0x5aa9ff))
+                        .buttonStyle(.bordered).tint(Theme.accent)
                     Button { loadSample() } label: { Label("Sample", systemImage: "photo.on.rectangle").frame(minHeight: 44) }
                         .buttonStyle(.bordered).tint(.secondary)
                 }
@@ -2475,7 +2474,7 @@ struct ReceiveView: View {
                     if dock.claimBusy { HStack(spacing: 8) { ProgressView(); Text("Firebase AI is writing the claim…") } }
                     else { Label("Write the damage claim", systemImage: "doc.text.fill") }
                 }
-                .buttonStyle(BigButton(color: .orange)).disabled(dock.claimBusy)
+                .buttonStyle(BigButton()).disabled(dock.claimBusy)
             }
         }.card()
     }
@@ -2911,7 +2910,7 @@ struct ShipView: View {
                         header(x, ready: all.count).id("shipTop")
                         WarehouseMap(occupancy: dock.inventory.perCell, targets: Set(stops.map { Warehouse.cell($0.code) }), onTapCell: { dock.openCell($0) })
                             .padding(10)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
                         if x.held > 0 {
                             Label("\(x.held) more parcel\(x.held > 1 ? "s" : "") for \(x.suite) wait in the cage or on hold: not in this shipment.",
                                   systemImage: "exclamationmark.triangle.fill")
@@ -2926,7 +2925,7 @@ struct ShipView: View {
                         pickList(stops)
                         if all.count > 1 { queue(Array(all.dropFirst().prefix(7))) }
                         Button { dock.markShipmentPicked() } label: { Label("Picked · ready to pack", systemImage: "checkmark.circle.fill") }
-                            .buttonStyle(BigButton(color: .green))
+                            .buttonStyle(BigButton())
                     } else {
                         ContentUnavailableView("No shipments ready", systemImage: "shippingbox",
                                                description: Text("Parcels on the shelf or the large box floor appear here, oldest customer first."))
