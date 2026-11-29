@@ -2,7 +2,8 @@
 // No login: an anonymous Firebase user and the same warehouse code as the apps (none = the demo warehouse).
 // Receiving is not here on purpose: labels are read on the dock devices and never go to a cloud model.
 import { collection, doc, getDoc, getDocFromServer, onSnapshot, query, updateDoc, where, writeBatch } from 'firebase/firestore';
-import { db, cloudEnabled, signIn, loadSettings } from './firebase.js';
+import { app, ai, db, appCheck, cloudEnabled, signIn, loadSettings, settings } from './firebase.js';
+import { firebaseCheck, checkHtml } from './fbcheck.js';
 import { buildModels, inspectInCloud } from './ai.js';
 import { readyShipments } from './shipping.js';
 import { cleanCode, jobs } from './print.js';
@@ -154,6 +155,10 @@ if (typeof document !== 'undefined' && $('prep')) {
     } catch (e) { $('note').textContent = 'Could not join: a connection is needed. (' + (e.code || e.message) + ')'; }
   };
   $('leave').onclick = () => { code = ''; localStorage.removeItem('warehouse.code'); $('note').textContent = 'Back on the demo warehouse.'; listen(); };
+  const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+  const runCheck = () => { $('checkRows').innerHTML = '<p class="muted">running…</p>'; return firebaseCheck({ app, db, ai, appCheck, model: settings.cloud_model,
+    scratch: () => ['warehouses', Array.from({ length: 26 }, () => A[Math.floor(Math.random() * 32)]).join(''), 'meta', 'check'] }, (_, rows) => { $('checkRows').innerHTML = checkHtml(rows); }); };
+  $('runCheck').onclick = runCheck;
   if (!cloudEnabled) { $('state').textContent = 'no Firebase project in this build'; $('state').className = 'chip warn'; }
-  else (async () => { await loadSettings().catch(() => {}); buildModels(); await signIn(); listen(); })().catch(e => { $('state').textContent = 'start failed: ' + (e.code || e.message); $('state').className = 'chip warn'; });
+  else (async () => { await loadSettings().catch(() => {}); buildModels(); await signIn(); listen(); if (new URLSearchParams(location.search).has('check')) { tab('settings'); await runCheck(); } })().catch(e => { $('state').textContent = 'start failed: ' + (e.code || e.message); $('state').className = 'chip warn'; });
 }

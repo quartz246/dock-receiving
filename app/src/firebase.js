@@ -15,10 +15,11 @@ const config = raw ? JSON.parse(raw) : { apiKey: 'demo', projectId: 'demo-receiv
 
 export const app = initializeApp(config);
 
+export let appCheck = null;
 if (cloudEnabled) {
   // Dev only: a registered App Check debug token (from .env.development.local, never in a production build).
   if (import.meta.env.DEV && import.meta.env.VITE_APPCHECK_DEBUG) self.FIREBASE_APPCHECK_DEBUG_TOKEN = import.meta.env.VITE_APPCHECK_DEBUG === 'true' ? true : import.meta.env.VITE_APPCHECK_DEBUG;
-  initializeAppCheck(app, {
+  appCheck = initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(import.meta.env.VITE_RECAPTCHA_SITE_KEY || 'debug-only'),
     isTokenAutoRefreshEnabled: true,
   });
