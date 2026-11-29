@@ -316,6 +316,10 @@ final class Station {
     var eei: [String: EeiDraft] = [:]
     /// The values the latest question to Gemini was asked for; an older answer is dropped.
     @ObservationIgnored var eeiAsked: [String: String] = [:]
+    /// The practice run of the filing agent (FilingAgent.swift): which shipment's sheet is open, and the demo flag's state.
+    var filingFor: String?
+    var filingAuto = false
+    var practiceDone = false
     /// Not used to decide. Only to print a "check this" line when a plain value comparison disagrees with the model.
     static let eeiCheckValue = 2500.0
 
@@ -1310,6 +1314,14 @@ struct PrepView: View {
                         .accessibilityLabel("Print \(d.title)")
                 }
             }
+            if list.contains(where: { $0.id.hasSuffix("-eei") }) {
+                Button { st.filingFor = x.suite } label: { Label("Practice run: Firebase AI fills the filing form", systemImage: "wand.and.stars").frame(maxWidth: .infinity, minHeight: 40) }
+                    .buttonStyle(.bordered)
+                    .sheet(isPresented: Binding(get: { st.filingFor == x.suite }, set: { if !$0 { st.filingFor = nil } })) {
+                        let f = st.filingData(x)
+                        FilingSheet(suite: x.suite, data: f.data, missing: f.missing, lineCount: f.lines, auto: st.filingAuto)
+                    }
+            }
             HStack(spacing: 10) {
                 Button { st.printDocs(list, suite: x.suite) } label: { Label("Print all", systemImage: "printer.fill").frame(maxWidth: .infinity, minHeight: 40) }
                     .buttonStyle(.borderedProminent).tint(.orange)
@@ -1437,6 +1449,13 @@ extension Station {
                 if let e = list.first(where: { $0.id.hasSuffix("-eei") }) { viewing = e; await pause(hold + 3.5) }   // the export filing, when a line is over $2,500
                 if let g = list.first(where: { $0.id.hasSuffix("-dg") }) { viewing = g; await pause(hold + 3.5) }    // the dangerous goods sheet, when a parcel has lithium batteries
                 viewing = nil; await pause(1.2)
+                // DOCK_DEMO_FILING=1: the practice run of the filing agent, on the practice form (never ACE)
+                if ProcessInfo.processInfo.environment["DOCK_DEMO_FILING"] == "1", list.contains(where: { $0.id.hasSuffix("-eei") }) {
+                    practiceDone = false; filingAuto = true; filingFor = x.suite
+                    await settle({ self.practiceDone }, max: 180)
+                    await pause(hold + 2)
+                    filingFor = nil; filingAuto = false; await pause(1.5)
+                }
                 printDocs(list, suite: x.suite); await pause(hold + 3)              // the print sheet
                 UIPrintInteractionController.shared.dismiss(animated: true); await pause(1.2)
                 queuePrint(x); await pause(hold)
