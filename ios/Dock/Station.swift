@@ -237,6 +237,11 @@ final class Station {
     /// What happened to the documents: sent to a printer on the warehouse network, or queued in Firestore.
     var printNote: [String: String] = [:]
     var viewing: ShipDoc?
+    /// Declared value per parcel line, USD (typed at shipment prep; demo: DOCK_DEMO_VALUES="tops=180,drums=3200").
+    var values: [String: Double] = [:]
+    /// The export filing draft per shipment, when a line is worth more than USD 2,500.
+    var eei: [String: EeiDraft] = [:]
+    static let eeiThreshold = 2500.0
 
     func prepState(_ p: Shipping.Parcel) -> Prep {
         if let s = prep[p.rid] { return s }
@@ -314,7 +319,9 @@ final class Station {
         }
         let done = x.parcels.filter { prepState($0).state == .ready }
         if !done.isEmpty {
+            applyDemoValues(done)
             declarations[x.suite] = declaration(x, parcels: done)
+            await draftEEI(x, parcels: done)
             docs[x.suite] = buildDocs(x, parcels: done)
             log.notice("[Dock] prep documents suite=\(x.suite, privacy: .public) n=\(self.docs[x.suite]?.count ?? 0)")
         }
@@ -343,6 +350,29 @@ final class Station {
 /// One shipping document, filled in by the app from the typed results and laid out as a form: parties in boxes, a
 /// ruled table, lines to fill in. Demo data only: the shipper block says so, and value, origin and signature are left
 /// for the shipper. `text` is the same content as plain lines (what is queued in Firestore).
+/// What Gemini suggests for the export filing. Suggestions only: a person confirms each code before filing.
+@Generable
+struct EeiSuggestion {
+    @Guide(description: "AES licence code. C33 means no licence required (NLR). Use 'to confirm' if the goods may need a licence.", .anyOf(["C33", "to confirm"]))
+    var licenseCode: String
+    @Guide(description: "AES export information code. OS is the general code for a sale of goods; GS is for gifts; use 'to confirm' if unclear.", .anyOf(["OS", "GS", "to confirm"]))
+    var exportInfoCode: String
+    @Guide(description: "D if the goods were made in the United States, F if foreign-made, ? if it cannot be known from the description.", .anyOf(["D", "F", "?"]))
+    var origin: String
+    @Guide(description: "One short sentence on what the filer must check before filing. No invented numbers.")
+    var note: String
+}
+
+struct EeiDraft: Hashable {
+    var forRids: [String]
+    var licenseCode = ""
+    var exportInfoCode = ""
+    var origin = ""
+    var note = ""
+    var by = ""
+    var ms = 0
+}
+
 struct ShipDoc: Identifiable, Hashable {
     let id: String
     let title: String
@@ -370,6 +400,44 @@ struct ShipDoc: Identifiable, Hashable {
 extension Station {
     static let demoShipper = "FireDock Demo Forwarding\n(demo data, not a real company)"
 
+    /// DOCK_DEMO_VALUES="tops=180,drums=3200": a declared value for the parcel whose description contains the word.
+    func applyDemoValues(_ parcels: [Shipping.Parcel]) {
+        guard let flag = ProcessInfo.processInfo.environment["DOCK_DEMO_VALUES"], !flag.isEmpty else { return }
+        for part in flag.split(separator: ",") {
+            let kv = part.split(separator: "=").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard kv.count == 2, let v = Double(kv[1]) else { continue }
+            for p in parcels where values[p.rid] == nil && prepState(p).goods.lowercased().contains(kv[0].lowercased()) { values[p.rid] = v }
+        }
+        log.notice("[Dock] demo values set for \(self.values.count) parcels")
+    }
+
+    /// The typed value changed: the documents follow (and the export filing is drafted if a line crossed the threshold).
+    func valuesChanged(_ x: Shipping.Shipment) {
+        let done = x.parcels.filter { prepState($0).state == .ready }
+        guard !done.isEmpty else { return }
+        Task { await draftEEI(x, parcels: done); docs[x.suite] = buildDocs(x, parcels: done) }
+    }
+
+    /// Lines worth more than USD 2,500 need Electronic Export Information filed in AES. Gemini, through Firebase AI Logic,
+    /// drafts the codes for those lines; everything it proposes is marked to confirm. The app does not file anything.
+    func draftEEI(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) async {
+        let over = parcels.filter { (values[$0.rid] ?? 0) > Self.eeiThreshold }
+        guard !over.isEmpty else { eei[x.suite] = nil; return }
+        guard eei[x.suite]?.forRids != over.map(\.rid) else { return }
+        let t0 = Date()
+        let lines = over.map { p -> String in let s = prepState(p); return "- \(s.goods), quantity \(s.quantity), HS \(s.hs6.isEmpty ? "unknown" : s.hs6), declared value USD \(Int(values[p.rid] ?? 0))" }.joined(separator: "\n")
+        var d = EeiDraft(forRids: over.map(\.rid))
+        if Cloud.enabled {
+            do {
+                let session = LanguageModelSession(model: Cloud.gemini, instructions: "You help a small US freight forwarder prepare Electronic Export Information (EEI) for the Automated Export System. You only suggest codes; a person confirms them before filing. Never invent an ITN, an EIN or a licence number.")
+                let r = try await session.respond(to: "Shipment from the United States to \(Dock.countryFull(x.country)). Lines over USD 2,500:\n\(lines)\nSuggest the EEI codes.", generating: EeiSuggestion.self).content
+                d.licenseCode = r.licenseCode; d.exportInfoCode = r.exportInfoCode; d.origin = r.origin; d.note = r.note; d.by = "Gemini · Firebase AI Logic"; d.ms = Engine.ms(since: t0)
+            } catch { log.error("[Dock] EEI draft failed: \(String(reflecting: error), privacy: .public)") }
+        }
+        eei[x.suite] = d
+        log.notice("[Dock] EEI draft suite=\(x.suite, privacy: .public) lines_over_2500=\(over.count) by=\(d.by.isEmpty ? "none (codes left blank)" : d.by, privacy: .public) license=\(d.licenseCode, privacy: .public) code=\(d.exportInfoCode, privacy: .public) ms=\(d.ms)")
+    }
+
     /// Commercial invoice, packing list, customs declaration and the export filing check for one shipment.
     func buildDocs(_ x: Shipping.Shipment, parcels: [Shipping.Parcel]) -> [ShipDoc] {
         let country = Dock.countryFull(x.country)
@@ -382,11 +450,13 @@ extension Station {
         func hs(_ s: Prep) -> String { s.hs6.isEmpty ? "to confirm" : s.hs6 }
         let total = String(format: "%.1f lb", parcels.reduce(0) { $0 + ($1.stock.weightLb ?? 0) })
 
-        var inv = ShipDoc(id: ref + "-invoice", title: "Commercial invoice", note: "\(items.count) line\(items.count == 1 ? "" : "s") · value left for the shipper", ref: ref, date: day)
+        var inv = ShipDoc(id: ref + "-invoice", title: "Commercial invoice", note: "\(items.count) line\(items.count == 1 ? "" : "s")" + (items.allSatisfy { values[$0.1.rid] != nil } ? " · values as declared" : " · value left for the shipper"), ref: ref, date: day)
         inv.boxes = [["Shipper / exporter", Self.demoShipper], ["Consignee", consignee], ["Country of destination", country], ["Total gross weight", total]]
         inv.columns = ["No", "Description of goods", "Qty", "HS code", "Weight", "Unit value", "Total"]
         inv.widths = [0.06, 0.38, 0.07, 0.14, 0.13, 0.11, 0.11]
-        inv.rows = items.map { n, p, s in ["\(n)", s.goods, "\(s.quantity)", hs(s), lb(p), "", ""] }
+        func usd(_ v: Double?) -> String { v.map { String(format: "$%.2f", $0) } ?? "" }
+        func value(_ p: Shipping.Parcel) -> Double? { values[p.rid] }
+        inv.rows = items.map { n, p, s in ["\(n)", s.goods, "\(s.quantity)", hs(s), lb(p), usd(value(p).map { $0 / Double(max(s.quantity, 1)) }), usd(value(p))] }
         inv.fields = ["Currency and total value", "Country of origin", "Reason for export", "Terms of sale (Incoterms)", "Signature and date"]
 
         var pack = ShipDoc(id: ref + "-packing", title: "Packing list", note: "how to pack each parcel, labels, pick location", ref: ref, date: day)
@@ -411,13 +481,35 @@ extension Station {
         exp.boxes = [["Exporter", Self.demoShipper], ["Ultimate consignee", consignee], ["Country of destination", country], ["Port and carrier", "to be filled in"]]
         exp.columns = ["No", "Goods", "HS / Schedule B", "Destination check", "Line value", "EEI needed"]
         exp.widths = [0.06, 0.34, 0.15, 0.19, 0.13, 0.13]
-        exp.rows = items.map { n, _, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, "", "yes / no"] }
+        func needs(_ p: Shipping.Parcel) -> String { value(p).map { $0 > Self.eeiThreshold ? "YES" : "no" } ?? "value needed" }
+        exp.rows = items.map { n, p, s in ["\(n)", s.goods, hs(s), s.verdict.isEmpty ? "not checked" : s.verdict, usd(value(p)), needs(p)] }
         exp.remarksTitle = "RULE (UNITED STATES)"
+        let overLines = items.filter { (value($0.1) ?? 0) > Self.eeiThreshold }
         exp.remarks = ["Electronic Export Information (EEI) is filed in AES when one Schedule B line is worth more than USD 2,500, or when the goods need an export licence.",
-                       "The app does not know the value: enter it per line, then decide."]
+                       overLines.isEmpty ? (items.allSatisfy { value($0.1) != nil } ? "No line is over USD 2,500: no EEI for value. Exemption citation: NOEEI 30.37(a)." : "Enter the declared value per line to decide.")
+                                         : "Line \(overLines.map { "\($0.0)" }.joined(separator: ", ")) over USD 2,500: see the document \"AES export filing (EEI)\"."]
             + items.compactMap { (n, _, s) -> String? in s.verdictNote.isEmpty ? nil : "Line \(n): \(s.verdictNote)" }
         exp.fields = ["ITN or exemption citation", "Filed by and date"]
-        return [inv, pack, cus, exp]
+        var out = [inv, pack, cus, exp]
+        if !overLines.isEmpty {
+            let d = eei[x.suite]
+            func sug(_ v: String?) -> String { (v ?? "").isEmpty ? "to fill in" : v! + " (suggested, confirm)" }
+            var e = ShipDoc(id: ref + "-eei", title: "AES export filing (EEI)", note: "prepared for ACE AESDirect · not filed", ref: ref, date: day)
+            e.boxes = [["U.S. Principal Party in Interest (USPPI)", Self.demoShipper + "\nEIN: to fill in"], ["Ultimate consignee", consignee],
+                       ["Country of ultimate destination", country], ["Date of export · Mode of transport", "\(day) · to fill in (air / vessel)"],
+                       ["Export information code", sug(d?.exportInfoCode)], ["Licence code", sug(d?.licenseCode)],
+                       ["ITN", "__________________  issued by AES when filed"], ["Status", "PREPARED FOR FILING IN ACE AESDIRECT. NOT FILED."]]
+            e.columns = ["Line", "Schedule B / HTS", "Commodity description", "Qty", "Shipping weight", "Value (USD)", "D/F"]
+            e.widths = [0.07, 0.15, 0.34, 0.07, 0.14, 0.13, 0.10]
+            e.rows = overLines.map { n, p, s in ["\(n)", s.usLine.isEmpty ? hs(s) : s.usLine, s.goods, "\(s.quantity)", lb(p), usd(value(p)), (d?.origin ?? "").isEmpty ? "?" : d!.origin] }
+            e.remarksTitle = "HOW THIS WAS PREPARED"
+            e.remarks = ["Only lines over USD 2,500 are listed. Description, quantity and tariff number come from the shipment prep (Gemini through Firebase AI Logic, checked against the tariff rulings).",
+                         (d?.by.isEmpty == false) ? "Codes suggested by \(d!.by)" + (d!.note.isEmpty ? "." : ": \(d!.note)") : "No model suggestion: the codes are left to fill in.",
+                         "This app does not file with AES and cannot issue an ITN. Demo data: not a real company, EIN or filing."]
+            e.fields = ["Filed in AESDirect by", "ITN and date"]
+            out.append(e)
+        }
+        return out
     }
 
     /// Print on the warehouse network: AirPrint needs the local network only, no internet.
@@ -884,6 +976,13 @@ struct PrepView: View {
                         if s.verdict == "prohibited" || s.verdict == "restricted" { Text(s.verdict.uppercased()).font(.caption2.weight(.heavy)).foregroundStyle(.red) }
                     }
                     if !s.packing.isEmpty { Text(s.packing).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    HStack(spacing: 6) {
+                        Text("Declared value").font(.caption).foregroundStyle(.secondary)
+                        TextField("USD", value: Binding(get: { st.values[p.rid] }, set: { st.values[p.rid] = $0; if let x = st.shipment(dock) { st.valuesChanged(x) } }), format: .currency(code: "USD"))
+                            .keyboardType(.decimalPad).font(.subheadline.weight(.semibold)).frame(maxWidth: 130)
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(Theme.fill, in: .rect(cornerRadius: 8))
+                        if (st.values[p.rid] ?? 0) > Station.eeiThreshold { Text("over $2,500 · export filing").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent) }
+                    }
                     cloudTag("Gemini · Firebase AI Logic · photo " + String(format: "%.1f s", Double(s.inspectMs) / 1000))
                     if s.retrieved > 0 {
                         Text("HS: \(s.retrieved) passages retrieved on the phone in \(s.retrieveMs) ms, Gemini picked" + (s.rulings.first.map { ", ruling \($0)" } ?? ""))
@@ -1035,6 +1134,7 @@ extension Station {
             if let list = docs[x.suite] {
                 viewing = list.first; await pause(hold + 2)                        // the commercial invoice, on screen
                 viewing = list.count > 1 ? list[1] : nil; await pause(hold + 1.5)   // the packing list
+                if let e = list.first(where: { $0.id.hasSuffix("-eei") }) { viewing = e; await pause(hold + 3.5) }   // the export filing, when a line is over $2,500
                 viewing = nil; await pause(1.2)
                 printDocs(list, suite: x.suite); await pause(hold + 3)              // the print sheet
                 UIPrintInteractionController.shared.dismiss(animated: true); await pause(1.2)
