@@ -37,7 +37,6 @@ the paperwork.
 |---|---|
 | iPhone (Swift) | `ios/Dock/Cloud.swift` (model setup), `ios/Dock/Engine.swift` (on-device and cloud calls, retries), `ios/Dock/Station.swift` (parcel look, checklist, dangerous-goods sheet, export filing), `ios/Dock/FilingAgent.swift`, `ios/Dock/FirebaseCheck.swift` (self-test) |
 | Android (Kotlin) | `android/app/src/main/java/com/viabox/dock/Station.kt`, `FirebaseCheck.kt` |
-| Web back office | `app/src/ai.js`, `app/src/firebase.js`, `app/src/fbcheck.js` |
 
 Also used: Firebase Authentication (anonymous), Cloud Firestore, App Check, Hosting.
 
@@ -73,14 +72,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 Settings → "Run the Firebase check" tests sign-in, Firestore, App Check and both AI paths on the phone. Details:
 [android/README.md](android/README.md).
 
-### Web back office
+### Web
 
-```sh
-cd app
-npm install
-# app/.env.local:  VITE_FIREBASE_CONFIG={"apiKey":"…","projectId":"…","appId":"…"}   (your web app's config, never committed)
-npm run dev
-```
+FireDock is a phone app. The site is one landing page (`site/index.html`: the video and a link here) plus the print
+station, a page a computer on the warehouse network keeps open to print queued labels (`app/print.html`, built with
+`npx vite build -c vite.print.config.js` in `app/`). The rest of `app/` is an earlier browser version; it is not part of
+this submission.
 
 Firestore rules and indexes are in `firestore.rules` and `firestore.indexes.json`.
 
