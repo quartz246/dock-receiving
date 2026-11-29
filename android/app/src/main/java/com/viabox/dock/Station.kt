@@ -234,6 +234,9 @@ object Station {
     var labelMs by mutableStateOf(0); private set
     var customer by mutableStateOf<Customer?>(null); private set
     var damaged by mutableStateOf(false); private set
+    /** What the device read on the box itself: a lithium battery mark or UN number sends it to dangerous goods. */
+    var battery by mutableStateOf(false); private set
+    var un by mutableStateOf(""); private set
     var decision by mutableStateOf<Decision?>(null); private set
     var busy by mutableStateOf<String?>(null); private set
     var error by mutableStateOf<String?>(null); private set
@@ -253,13 +256,13 @@ object Station {
 
     fun rename(v: String) { name = v.uppercase(); App.ctx.getSharedPreferences("dock", Context.MODE_PRIVATE).edit().putString("station.name", name.ifEmpty { "STATION 01" }).apply() }
 
-    fun reset() { gen++; phase = Phase.waiting; labelPhoto = null; contentsPhoto = null; label = null; customer = null; damaged = false; decision = null; busy = null; error = null; rid = "" }
+    fun reset() { gen++; phase = Phase.waiting; labelPhoto = null; contentsPhoto = null; label = null; customer = null; damaged = false; battery = false; un = ""; decision = null; busy = null; error = null; rid = "" }
 
     /** The camera delivered a frame: the first is the label, the second the contents. */
     fun frame(img: Bitmap) {
         when (phase) {
             Phase.waiting, Phase.stored -> { reset(); started = System.currentTimeMillis(); labelPhoto = img; phase = Phase.label; readLabel(img) }
-            Phase.label -> if (label != null) { contentsPhoto = img; phase = Phase.contents; place() } else { labelPhoto = img; readLabel(img) }
+            Phase.label -> if (label != null) { contentsPhoto = img; phase = Phase.contents; look(img) } else { labelPhoto = img; readLabel(img) }
             else -> contentsPhoto = img
         }
     }
@@ -286,6 +289,24 @@ object Station {
         }
     }
 
+    /** The device looks at the parcel itself: the text printed on the box is read on the device (ML Kit), and a lithium
+     *  battery mark (UN3480, UN3481, UN3090, UN3091, or the words) sends the parcel to dangerous goods. The photo never
+     *  leaves the phone at receiving. Visible damage stays the worker's call on a phone with no on-device image model. */
+    private fun look(img: Bitmap) {
+        val g = gen
+        busy = "Looking at the parcel on this device…"
+        App.scope.launch {
+            val t0 = System.currentTimeMillis()
+            val printed = try { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).process(InputImage.fromBitmap(img, 0)).await().text.uppercase() } catch (e: Throwable) { "" }
+            if (g != gen) return@launch
+            val squeezed = printed.replace(" ", "")
+            un = listOf("UN3480", "UN3481", "UN3090", "UN3091").firstOrNull { squeezed.contains(it) } ?: ""
+            battery = un.isNotEmpty() || printed.contains("LITHIUM")
+            dlog.notice("[Dock] station look source=text read on device class=${if (battery) "lithium_battery" else "ordinary"} un=${un.ifEmpty { "-" }} chars=${printed.length} ms=${System.currentTimeMillis() - t0}")
+            place()
+        }
+    }
+
     /** The on-device model picks the zone from the label facts; code keeps the limits and finds the free cell. */
     fun place() {
         val l = label ?: return
@@ -303,8 +324,11 @@ object Station {
             if (g != gen) return@launch
             val ok = Rules.allowed(known, damaged, lb)
             if (zone != null && zone !in ok) { dlog.error("[Dock] station placement outside the limits: zone=${zone!!.name}"); zone = null }
-            val z = zone ?: Rules.limitZone(known, damaged, lb)
-            val d = Rules.assign(z, listOf(if (zone == null) Rules.limitReason(z) else reason.ifEmpty { Rules.limitReason(z) }), l.suite, Cloud.stock.values)
+            // limits the model cannot move: a lithium battery mark means dangerous goods (damage, to the cage, comes first)
+            val dgHere = battery && !damaged
+            val z = if (dgHere) Zone.dg else zone ?: Rules.limitZone(known, damaged, lb)
+            if (dgHere) zone = null
+            val d = Rules.assign(z, listOf(if (dgHere) "lithium battery mark${if (un.isNotEmpty()) " $un" else ""} read on the box" else if (zone == null) Rules.limitReason(z) else reason.ifEmpty { Rules.limitReason(z) }), l.suite, Cloud.stock.values)
             decision = d.copy(by = if (zone == null) null else "on_device", ms = (System.currentTimeMillis() - t0).toInt())
             busy = null
             dlog.notice("[Dock] station placement source=${if (zone == null) "limits" else "on-device"} zone=${d.zone.name} cell=${d.code} ms=${System.currentTimeMillis() - t0}")
@@ -323,6 +347,7 @@ object Station {
             "label_source" to "on_device", "package_source" to "", "condition" to if (damaged) "major_damage" else "not_inspected", "contents" to "", "customs_description" to "",
             "prep" to "pending", "destination" to country, "destination_verdict" to "", "location" to mapOf("zone" to loc.zone.name, "code" to loc.code),
             "status" to loc.zone.status, "platform" to "android", "placed_by" to (loc.by ?: "limits"), "station" to name, "at" to at, "day" to at.take(10), "has_photo" to (contentsPhoto != null))
+        if (battery) { doc["seen"] = mapOf("class" to "lithium_battery", "battery" to "lithium", "un" to un, "source" to "text read on device"); doc["lithium"] = "seen_on_box" }
         Cloud.save(rid, doc)
         contentsPhoto?.let { Contents.save(rid, it) }
         Cloud.stock[rid] = Stock(rid, l.suite, loc.zone.name, loc.code, if (damaged) "major_damage" else "", null, loc.zone.status, null, lb, at, country, contentsPhoto != null, "pending")
@@ -356,6 +381,7 @@ object Station {
                     val r = Cloud.inspect(photo, country)
                     fun s(k: String) = r[k]?.jsonPrimitive?.contentOrNull?.trim() ?: ""
                     val goods = s("customs_description").takeIf { it.isNotEmpty() && it.lowercase() != "unknown" } ?: s("contents")
+                    if (goods.isEmpty() || goods.lowercase() == "unknown") throw IllegalStateException("Gemini could not tell what is in the photo: open the parcel and take the contents again")
                     val code = s("hs6").filter { it.isDigit() }.take(6)
                     val official = Hs.title(code)
                     // The code is Gemini's; the app checks that it exists in the official list and prints that heading.
@@ -364,7 +390,7 @@ object Station {
                     val st = Prep("ready", goods, r["quantity"]?.jsonPrimitive?.intOrNull?.coerceAtLeast(1) ?: 1, hs, note, s("packing"), s("destination_verdict"), (System.currentTimeMillis() - t0).toInt())
                     prep[p.rid] = st
                     Cloud.update(p.rid, mapOf("prep" to "ready", "package_source" to "in_cloud", "condition" to s("condition"), "contents" to s("contents"), "customs_description" to goods,
-                        "quantity" to st.qty, "hs6" to code, "destination_verdict" to st.verdict, "pack_summary" to st.packing, "lithium" to s("lithium").ifEmpty { "none" }))
+                        "quantity" to st.qty, "hs6" to code, "destination_verdict" to st.verdict, "pack_summary" to st.packing, "lithium" to s("lithium").ifEmpty { "none" }.let { if (it == "none" && p.lithium == "seen_on_box") "seen_on_box" else it }))
                     dlog.notice("[Dock] prep ${p.rid} goods=$goods qty=${st.qty} hs6=$hs in_official_list=${official != null} verdict=${st.verdict} ms=${st.ms}")
                 } catch (e: Throwable) {
                     prep[p.rid] = Prep("failed", error = e.message ?: e.javaClass.simpleName)

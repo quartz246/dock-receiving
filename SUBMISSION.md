@@ -55,6 +55,9 @@ The first has to be fast and private: the label carries a customer's name and ad
 - **Grounding.** A free-form HS guess is not good enough for customs. Retrieval plus the reject rule replaced it.
 - **Privacy.** The label is the one thing with a name and address on it, so it is the one thing no cloud model ever sees.
 
+## Three platforms, one warehouse
+FireDock runs as an iPhone app, an Android app and a web app on the same Firestore data and the same Firebase AI Logic calls. Measured on Nov 29: on a moto g 5G (Android 13) a full shift ran on the phone, with labels read on the device in 0.2 to 0.8 s and no cloud call at receiving; a box with a UN3481 lithium mark went to dangerous goods from the text read on the box; the checklist (2.0 s), the dangerous-goods sheet (2.3 s) and the export filing (2.8 s) came from Gemini. That phone has no on-device model, so visible damage is the worker's call there. In Chrome on a desktop the web app did receiving, stock, shipment prep, the checklist and the documents against the live project.
+
 ## What's next
 A fixed camera with automatic frame capture, carrier label printing, destination duty estimates, and filing the prepared export form in the shipper's own ACE account. An Android build is in the repo (Gemini Nano on device); it has not been run on a phone yet.
 

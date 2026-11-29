@@ -91,9 +91,16 @@ Firestore rules and indexes are in `firestore.rules` and `firestore.indexes.json
 
 ## What was measured, and what was not
 
-Measured numbers are in [SUBMISSION.md](SUBMISSION.md). The iPhone app is the one shown in the video. The Android app
-starts, signs in, reads the shared stock and reaches Gemini on a real phone; its camera and paperwork flow has not been
-run on a device. The export filing is prepared, not submitted to any government system.
+Measured numbers are in [SUBMISSION.md](SUBMISSION.md). The iPhone app is the one shown in the video.
+
+- **Android** (moto g 5G 2022, Android 13, Nov 29): a full shift ran on the phone. Labels read on the device in
+  0.2 to 0.8 s with no cloud call at receiving; a box with a UN3481 lithium mark was sent to dangerous goods from the
+  text read on the box; shipment prep, the checklist (2.0 s), the dangerous-goods sheet (2.3 s) and the export filing
+  (2.8 s) ran on Gemini through Firebase AI Logic. That phone has no on-device model, so visible damage is the
+  worker's call there and the storage zone comes from the rules.
+- **Web** (Chrome on a desktop, Nov 29): receiving, stock, shipment prep, the checklist, both extra documents and the
+  print station ran against the live project.
+- The export filing is prepared, not submitted to any government system.
 
 ## Credits
 
