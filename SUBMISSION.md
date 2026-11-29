@@ -1,6 +1,6 @@
 # FireDock: Devpost submission text (#BuildHybridAI)
 
-**Tagline:** FireDock: on-premise AI and a cloud back office to run your warehouse. Powered by Firebase hybrid AI.
+**Tagline:** FireDock: on-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.
 
 ## Inspiration
 A small freight forwarder, a pack-and-ship store, a mailbox shop: a few people and no back office. Every parcel that comes in raises two kinds of work:
