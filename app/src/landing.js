@@ -3,7 +3,7 @@
 import { doc, getDocFromServer, setDoc } from 'firebase/firestore';
 import { db, cloudEnabled, signIn, warehouseCode } from './firebase.js';
 
-const VIDEO_ID = '2zN3VuHst-Y';
+const VIDEO_ID = 'D5IQXWStzbE';
 const REPO = 'https://github.com/quartz246/dock-receiving';
 const $ = id => document.getElementById(id);
 const A = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';          // the apps' alphabet: no I, L, O, U
