@@ -4,17 +4,40 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>FireDock · print station</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    body { font: 15px/1.45 system-ui, sans-serif; margin: 0; background: #0b0d10; color: #e8eaed; }
-    header { display: flex; align-items: center; gap: 12px; padding: 12px 18px; background: #14171c; border-bottom: 1px solid #262b33; }
-    header b { color: #ffb648; letter-spacing: .04em; } .chip { font-size: 12px; padding: 3px 9px; border-radius: 99px; background: #262b33; }
-    .ok { background: #173d27; color: #5fe08f; } .warn { background: #44351a; color: #ffb648; }
-    main { max-width: 860px; margin: 0 auto; padding: 18px; }
-    .job { background: #171a1f; border-radius: 12px; padding: 14px 16px; margin-bottom: 12px; }
-    .job h2 { margin: 0 0 4px; font-size: 18px; } .muted { color: #8e8e93; font-size: 13px; }
-    button { font: inherit; font-weight: 700; border: 0; border-radius: 99px; padding: 9px 18px; background: #ffb648; color: #000; cursor: pointer; margin: 8px 8px 0 0; }
-    button.ghost { background: transparent; color: #e8eaed; border: 1px solid #3a4049; }
-    input { font: 14px ui-monospace, monospace; padding: 8px 10px; width: 300px; background: #0b0d10; color: #e8eaed; border: 1px solid #3a4049; border-radius: 8px; }
+    :root { color-scheme: light; --bg:#F4F1EC; --card:#fff; --soft:#F8F6F2; --line:#E6E0D6; --ink:#14213D; --dim:#6B7280; --accent:#FF5A1F; --accent2:#E8480F; --dev:#0E9F6E; --cloud:#2563EB; --bad:#DC2626; --warn:#B45309;
+      --shadow:0 1px 2px rgba(20,33,61,.06), 0 10px 30px rgba(20,33,61,.07); }
+    body { font: 15px/1.5 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; background: var(--bg); color: var(--ink); -webkit-font-smoothing: antialiased; }
+    header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 20px; background: rgba(244,241,236,.88); backdrop-filter: saturate(1.4) blur(14px); border-bottom: 1px solid var(--line); }
+    header b { font-family: "Archivo", sans-serif; font-size: 19px; letter-spacing: -.01em; color: var(--ink); display: flex; align-items: center; gap: 8px; }
+    header b img { width: 28px; height: 28px; border-radius: 7px; }
+    .chip { font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 99px; background: #14213D0d; color: var(--dim); }
+    .ok { background: #0E9F6E14; color: var(--dev); } .warn { background: #B4530914; color: var(--warn); }
+    h1 { font-family: "Archivo", sans-serif; font-size: 28px; letter-spacing: -.02em; margin: 2px 0 6px; }
+    .k { color: var(--accent); font-size: 12px; font-weight: 800; letter-spacing: .08em; }
+    .card { background: var(--card); border-radius: 18px; padding: 18px 20px; margin: 14px 0; box-shadow: var(--shadow); }
+    .muted { color: var(--dim); font-size: 13px; }
+    button { font: inherit; font-weight: 650; border: 0; border-radius: 12px; padding: 10px 18px; background: var(--accent); color: #fff; cursor: pointer; margin: 8px 8px 0 0; box-shadow: 0 6px 18px rgba(255,90,31,.25); }
+    button:hover { background: var(--accent2); }
+    button.ghost { background: #fff; color: var(--ink); border: 1px solid var(--line); box-shadow: 0 1px 2px rgba(20,33,61,.06); }
+    button.ghost:hover { background: var(--soft); }
+    button.go { background: var(--dev); box-shadow: 0 6px 18px rgba(14,159,110,.25); }
+    button:disabled { opacity: .45; cursor: default; }
+    input { font: 14px ui-monospace, SFMono-Regular, monospace; padding: 10px 12px; width: 320px; max-width: 100%; background: #fff; color: var(--ink); border: 1px solid var(--line); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; } td, th { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); font-size: 14px; vertical-align: top; } th { color: var(--dim); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+    .code { font-family: ui-monospace, SFMono-Regular, monospace; font-weight: 700; color: var(--accent); }
+    .good { color: var(--dev); } .bad { color: var(--bad); }
+    main { max-width: 860px; margin: 0 auto; padding: 22px 20px 60px; }
+    .job { background: #fff; border-radius: 18px; padding: 16px 20px; margin-bottom: 14px; box-shadow: var(--shadow); }
+    .job h2 { margin: 0 0 4px; font-size: 18px; font-family: "Archivo", sans-serif; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; overflow: hidden; } body { display: flex; flex-direction: column; height: 100dvh; }
+    main { flex: 1; min-height: 0; width: 100%; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; } main > * { flex: none; }
+    #queue.fillbox { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+    .pager { display: flex; align-items: center; justify-content: center; gap: 14px; padding-top: 6px; flex: none; }
+    .pager button { margin: 0; width: 42px; padding: 6px 0; font-size: 20px; line-height: 1; } .pager span { font-size: 13px; color: var(--dim); min-width: 92px; text-align: center; }
+    @media (max-height: 760px), (max-width: 700px) { .intro { display: none; } header .chip { display: none; } }
     pre.doc { display: none; }
     @media print {
       body { background: #fff; color: #000; } header, main { display: none; }
@@ -25,11 +48,11 @@
   </style>
 </head>
 <body>
-  <header><b>FIREDOCK</b> <span>Print station</span> <span id="state" class="chip">starting…</span> <span id="where" class="chip"></span></header>
+  <header><b><img src="/icon.png" alt="">FireDock</b> <span class="chip">Print station</span> <span id="state" class="chip">starting…</span> <span id="where" class="chip"></span></header>
   <main>
-    <p class="muted">The office computer by the printer. Documents queued at shipment prep on any device arrive here from Firestore; this page prints them on the printer this computer is connected to and marks them printed. The queued copy never carries the consignee's name.</p>
+    <p class="muted intro">The office computer by the printer. Documents queued at shipment prep on any device arrive here from Firestore; this page prints them on the printer this computer is connected to and marks them printed. The queued copy never carries the consignee's name.</p>
     <p><input id="code" placeholder="warehouse code (empty = demo warehouse)" autocomplete="off" /> <button id="join" class="ghost">Use this warehouse</button></p>
-    <div id="queue"></div>
+    <div id="queue" class="fillbox"></div>
     <h3 class="muted">Printed today</h3>
     <div id="done" class="muted"></div>
   </main>

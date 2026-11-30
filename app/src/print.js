@@ -4,6 +4,7 @@
 // No login: an anonymous Firebase user, and the same warehouse code as the apps (empty = the demo warehouse).
 import { collection, doc, onSnapshot, query, where, writeBatch } from 'firebase/firestore';
 import { db, cloudEnabled, signIn } from './firebase.js';
+import { fit } from './fit.js';
 
 const $ = id => document.getElementById(id);
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -42,6 +43,7 @@ function listen() {
       const b = document.createElement('button'); b.textContent = 'Print and mark printed'; b.disabled = !j.docs.length; b.onclick = () => print(j);
       el.appendChild(b); $('queue').appendChild(el);
     }
+    requestAnimationFrame(() => fit($('queue')));
   }, e => { $('state').textContent = 'cannot read the queue: ' + e.code; $('state').className = 'chip warn'; }));
   const today = new Date().toISOString().slice(0, 10);
   stop.push(onSnapshot(query(col(), where('print_status', '==', 'printed'), where('printed_day', '==', today)), snap => {

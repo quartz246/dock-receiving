@@ -3,15 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1118" />
+  <meta name="theme-color" content="#F4F1EC" />
   <meta name="description" content="Dock: hybrid AI receiving for package forwarding warehouses. Reads labels on the device, judges parcels in the cloud, tells the worker where the box goes." />
   <title>FireDock · receiving</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%232fd08a'/><path d='M8 12l8-4 8 4v9l-8 4-8-4z' fill='none' stroke='%230b1118' stroke-width='2.4' stroke-linejoin='round'/></svg>" />
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
   <header class="top">
-    <div class="brand"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#ff5a1f"/><path d="M8 12l8-4 8 4v9l-8 4-8-4z" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/><path d="M8 12l8 4 8-4M16 16v9" fill="none" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></svg>FireDock<small id="station">Receiving</small></div>
+    <div class="brand"><img src="/icon.png" alt="">FireDock<small id="station">Receiving</small></div>
     <div class="status">
       <span id="sync" class="chip" title="Firestore sync"></span>
       <span id="device" class="chip" title="On-device model">checking…</span>
@@ -31,6 +32,7 @@
         <img id="still" alt="Captured photo" hidden />
         <div class="frame" aria-hidden="true"></div>
         <div id="hint" class="hint">Point at the shipping label</div>
+        <div id="result" class="result" hidden aria-live="polite"></div>
       </div>
       <div class="capture" id="captureBar">
         <label class="btn ghost">Upload<input id="file" type="file" accept="image/*" capture="environment" hidden /></label>

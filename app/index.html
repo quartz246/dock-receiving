@@ -9,70 +9,73 @@
 <meta property="og:description" content="On-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="/icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  :root { color-scheme: dark; --card: #1c1c1e; --text: #f5f5f7; --muted: #98989d; --line: rgba(255,255,255,.12); --accent: #ff5a1f; }
+  :root { color-scheme: light; --bg:#F4F1EC; --card:#fff; --line:#E6E0D6; --ink:#14213D; --dim:#6B7280; --accent:#FF5A1F; --accent2:#E8480F;
+    --shadow:0 1px 2px rgba(20,33,61,.06), 0 12px 34px rgba(20,33,61,.08); }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: #000; color: var(--text); }
-  body { font: 17px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-font-smoothing: antialiased; }
-  main { max-width: 560px; margin: 0 auto; padding: max(28px, env(safe-area-inset-top)) 20px 44px; }
-  header { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
-  header img { width: 64px; height: 64px; border-radius: 15px; }
-  h1 { font-size: 26px; line-height: 1.1; letter-spacing: -.02em; margin: 0; font-weight: 700; }
-  header p { margin: 3px 0 0; color: var(--muted); font-size: 14px; }
-  .video { position: relative; aspect-ratio: 16 / 9; border-radius: 18px; overflow: hidden; background: #111; border: 1px solid var(--line); }
-  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
-  .tag { font-size: 23px; line-height: 1.2; letter-spacing: -.015em; font-weight: 700; margin: 22px 2px 6px; }
-  .sub { color: var(--muted); margin: 0 2px 20px; }
-  h2 { font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 26px 2px 10px; font-weight: 700; }
-  button, a.btn { display: block; width: 100%; text-align: center; text-decoration: none; font: inherit; font-weight: 650; font-size: 18px; padding: 15px 18px; border-radius: 14px; border: 0; cursor: pointer; color: #fff; background: var(--accent); }
-  button.plain, a.btn.plain { background: var(--card); border: 1px solid var(--line); }
-  button:disabled { opacity: .5; cursor: default; }
-  .opt { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
-  .opt p { margin: 0 0 12px; color: var(--muted); font-size: 15px; } .opt b { color: var(--text); }
-  input { width: 100%; font: 15px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 13px 12px; margin-bottom: 10px; background: #000; color: var(--text); border: 1px solid var(--line); border-radius: 12px; }
-  .code { font: 600 17px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; word-break: break-all; background: #000; border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin: 0 0 12px; user-select: all; }
-  #note { color: var(--muted); font-size: 14px; min-height: 20px; margin: 4px 2px 0; }
-  .now { font-size: 14px; color: var(--muted); margin: 0 2px 12px; } .now b { color: var(--text); }
-  footer { margin-top: 28px; color: var(--muted); font-size: 13px; text-align: center; } footer a { color: var(--muted); }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); }
+  body { font: 16px/1.45 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+  .page { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; max-width: 1180px; margin: 0 auto;
+    padding: max(16px, env(safe-area-inset-top)) 18px max(12px, env(safe-area-inset-bottom)); }
+  header { display: flex; align-items: center; gap: 12px; }
+  header img { width: 44px; height: 44px; border-radius: 11px; box-shadow: 0 4px 12px rgba(255,90,31,.3); }
+  header h1 { font: 800 24px/1 "Archivo", sans-serif; letter-spacing: -.02em; margin: 0; }
+  header p { margin: 3px 0 0; color: var(--dim); font-size: 13px; font-weight: 500; }
+  .pill { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent); background: #FF5A1F14; padding: 6px 10px; border-radius: 99px; white-space: nowrap; }
+  .hero { min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 14px; }
+  .video { min-height: 0; display: flex; align-items: center; justify-content: center; }
+  .frame { position: relative; height: 100%; max-height: 100%; aspect-ratio: 16 / 9; max-width: 100%; border-radius: 20px; overflow: hidden; background: #E9E4DB; box-shadow: var(--shadow); }
+  .frame iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .copy h2 { font: 800 clamp(21px, 2.6vw, 40px)/1.12 "Archivo", sans-serif; letter-spacing: -.025em; margin: 0; }
+  .copy h2 em { font-style: normal; color: var(--accent); }
+  .copy p { margin: 6px 0 0; color: var(--dim); font-size: 14px; }
+  .actions { display: grid; gap: 8px; margin-top: 12px; }
+  .actions .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button, a.btn { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; text-decoration: none; font: inherit; font-weight: 650; font-size: 16px;
+    min-height: 50px; padding: 10px 14px; border-radius: 14px; border: 0; cursor: pointer; color: #fff; background: var(--accent); box-shadow: 0 8px 20px rgba(255,90,31,.3); }
+  button:hover { background: var(--accent2); }
+  button.plain { background: var(--card); color: var(--ink); box-shadow: var(--shadow); } button.plain:hover { background: #fff; outline: 2px solid var(--line); }
+  button:disabled { opacity: .55; cursor: default; }
+  input { width: 100%; font: 600 15px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 13px 12px; background: #fff; color: var(--ink); border: 1px solid var(--line); border-radius: 12px; text-transform: uppercase; }
+  .panel { background: var(--card); border-radius: 18px; padding: 14px; box-shadow: var(--shadow); display: grid; gap: 10px; }
+  .panel b { font-size: 15px; } .panel small { color: var(--dim); font-size: 13px; }
+  .code { font: 700 16px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; word-break: break-all; background: #F8F6F2; border-radius: 10px; padding: 10px 12px; user-select: all; }
+  #note { color: var(--dim); font-size: 13px; min-height: 18px; margin: 0; text-align: center; }
+  footer { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--dim); }
+  footer a { color: var(--ink); font-weight: 600; text-decoration: none; } footer a:hover { color: var(--accent); }
   [hidden] { display: none !important; }
+  @media (min-width: 900px) {
+    .hero { grid-template-rows: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); align-items: center; gap: 44px; }
+    .copy { order: -1; } .frame { height: auto; width: 100%; }
+    .copy p { font-size: 16px; } .actions { margin-top: 22px; max-width: 440px; }
+  }
+  @media (max-height: 640px) { .copy p { display: none; } }
 </style>
 </head>
 <body>
-<main>
+<div class="page">
   <header>
-    <img src="/icon.png" alt="FireDock app icon" width="64" height="64">
+    <img src="/icon.png" alt="FireDock app icon">
     <div><h1>FireDock</h1><p>iPhone · Android · Web</p></div>
+    <span class="pill">Firebase hybrid AI</span>
   </header>
-  <div class="video"><iframe id="video" title="FireDock video" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen loading="lazy"></iframe></div>
-  <p class="tag">On-premise AI checks every box. A cloud back office does the paperwork.</p>
-  <p class="sub">Powered by Firebase hybrid AI.</p>
-
-  <h2>Open a warehouse</h2>
-  <p class="now" id="now"></p>
-  <div class="opt" id="haveOne" hidden>
-    <p><b>This browser is already in a warehouse.</b> Its code adds a phone or another computer to it:</p>
-    <div class="code" id="myCode"></div>
-    <button id="enter">Go to receiving</button>
-  </div>
-  <div class="opt">
-    <p><b>Try the sample warehouse.</b> Demo parcels and customers, shared with everyone who opens it. Nothing to set up.</p>
-    <button id="sample" class="plain">Use the sample warehouse</button>
-  </div>
-  <div class="opt">
-    <p><b>Create your own warehouse.</b> Empty, and private to whoever holds its code. No login.</p>
-    <button id="create">Create a warehouse</button>
-  </div>
-  <div class="opt">
-    <p><b>Join a warehouse</b> with the code from a phone or another computer.</p>
-    <input id="code" placeholder="warehouse code" autocomplete="off" autocapitalize="characters" spellcheck="false">
-    <button id="join" class="plain">Join with this code</button>
-  </div>
-  <p id="note"></p>
-
-  <h2>On the phone</h2>
-  <a class="btn plain" id="get" rel="noopener">Get the iPhone and Android apps on GitHub</a>
-  <footer><a href="print.html">Print station</a> · Demo data only. Filings are prepared, never submitted.</footer>
-</main>
+  <section class="hero">
+    <div class="video"><div class="frame"><iframe id="video" title="FireDock video" allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div></div>
+    <div class="copy">
+      <h2><em>On-premise AI</em> checks every box. A cloud back office does the paperwork.</h2>
+      <p>Labels are read where the parcel is. Gemini, through Firebase AI Logic, prepares the checklist, the dangerous goods sheet and the export filing.</p>
+      <div class="actions" id="choose">
+        <div class="panel" id="haveOne" hidden><div><b>Your warehouse</b> <small>· code for another phone or computer:</small></div><div class="code" id="myCode"></div><button id="enter">Go to receiving  →</button></div>
+        <button id="sample">Try the sample warehouse  →</button>
+        <div class="two"><button id="create" class="plain">Create a warehouse</button><button id="joinOpen" class="plain">Join with a code</button></div>
+        <div class="panel" id="joinBox" hidden><input id="code" placeholder="Warehouse code" autocomplete="off" spellcheck="false"><div class="two"><button id="join">Join</button><button id="joinCancel" class="plain">Cancel</button></div></div>
+        <p id="note"></p>
+      </div>
+    </div>
+  </section>
+  <footer><a id="get" rel="noopener">Get the iPhone and Android apps on GitHub</a><a href="print.html">Print station</a><span>Demo data only</span></footer>
+</div>
 <script type="module" src="/src/landing.js"></script>
 </body>
 </html>

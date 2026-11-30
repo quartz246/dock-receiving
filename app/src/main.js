@@ -57,10 +57,12 @@ async function blobToB64(blob) {
 // ---------- step machine ----------
 const STEPS = ['scan', 'inspect', 'putaway', 'done'];
 function setStep(step) {
+  clearResult();
   S.step = step;
   const i = STEPS.indexOf(step);
   document.querySelectorAll('#stepper li').forEach((li, j) => { li.classList.toggle('active', j === i); li.classList.toggle('done', j < i); });
   const capture = step === 'scan' || step === 'inspect';
+  if (capture) $('putCard').hidden = true; else if (step === 'putaway' && S.loc) $('putCard').hidden = false;
   $('captureBar').hidden = !capture; $('viewer').hidden = !capture;
   $('viewer').classList.toggle('compact', step === 'inspect');
   $('primary').textContent = { scan: 'Snap label', inspect: 'Snap parcel', putaway: 'Confirm put away', done: 'Next parcel' }[step];
@@ -71,7 +73,30 @@ function hint(t, spinning = false) { $('hint').innerHTML = (spinning ? '<span cl
 function setBusy(on, msg) { S.busy = on; if (on && msg) hint(msg, true); $('shutter').disabled = on; $('sample').disabled = on; updatePrimary(); }
 function updatePrimary() { $('primary').disabled = S.busy || (S.step === 'scan' && !$('consent').hidden); }
 
-function take(b64) { if (!b64 || S.busy) return; if (S.step === 'scan') doLabel(b64); else if (S.step === 'inspect') doParcel(b64); }
+// ---------- after each snap: what was read, which AI read it, and a Next button ----------
+function aiLine(source, ms) {
+  const t = ms ? ` · ${(ms / 1000).toFixed(1)} s` : '';
+  return { on_device: `Read on this device · Gemini Nano · Firebase AI Logic${t}`, in_cloud: `Read by Gemini in the cloud · Firebase AI Logic${t}`,
+    queued: 'Quick look on this device · checked by Gemini when online' }[source] || 'Not read';
+}
+function showResult(kind, ok, title, lines, source, ms) {
+  S.review = { kind, ok };
+  const el = $('result'); el.hidden = false; el.className = 'result ' + (ok ? 'ok' : 'bad');
+  el.innerHTML = `<div class="ai ${esc(source || '')}"><span>${ok ? '✓' : '!'}</span>${esc(aiLine(source, ms))}</div><div class="rt">${esc(title)}</div>` +
+    lines.filter(Boolean).map(l => `<div class="rl">${esc(l)}</div>`).join('');
+  $('hint').hidden = true; $('viewer').classList.remove('compact');
+  $('putCard').hidden = true;                    // shown on the next screen, never under the photo
+  $('primary').textContent = ok ? (kind === 'label' ? 'Next: snap the parcel  →' : 'Next: put it away  →') : (kind === 'label' ? 'Retake the label' : 'Retake the parcel');
+  updatePrimary();
+}
+function clearResult() { S.review = null; $('result').hidden = true; $('hint').hidden = false; }
+function next() {
+  const r = S.review; clearResult();
+  if (!r.ok) { setStep(S.step); return; }                                // retake: back to the live camera, same step
+  setStep(r.kind === 'label' ? 'inspect' : 'putaway');
+}
+
+function take(b64) { if (!b64 || S.busy) return; if (S.review) clearResult(); if (S.step === 'scan') doLabel(b64); else if (S.step === 'inspect') doParcel(b64); }
 
 // ---------- 1 · scan label (on device) ----------
 async function doLabel(b64) {
@@ -87,6 +112,7 @@ async function doLabel(b64) {
 
 function applyLabel(res, barcode) {
   const l = res.data; S.labelSource = res.source; S.labelMs = res.ms;
+  if (l && !l._raw) for (const k of Object.keys(l)) if (l[k] === 'null' || l[k] === null) l[k] = '';      // a model may write the word null
   if (l && !l._raw) l.tracking = fixTracking(l.carrier, l.tracking);
   S.label = l; S.barcode = barcode;
   S.match = l && !l._raw ? matchCustomer(customers, l.suite, l.recipient) : { status: 'unknown' };
@@ -102,7 +128,16 @@ function applyLabel(res, barcode) {
   const extra = S.why.some(w => /tracking|barcode/.test(w)) ? ['check_label'] : [];
   if (!l || l._raw) announce(['unreadable'], 'Label unreadable. Try again.');
   else announce(['suite', ...codeClips(l.suite), status, ...extra], `Suite ${l.suite}. ${S.why.length ? 'Check: ' + S.why.join(', ') : 'Customer on file'}.`);
-  if (!offerCloud) setStep('inspect');
+  const unreadable = !l || l._raw || (!l.suite && !l.tracking);
+  if (unreadable) showResult('label', false, 'No shipping label read in that photo', ['Point the camera at the label and snap again.'], res.source, res.ms);
+  else showResult('label', true, `${custName() || 'Name not read'} · Suite ${l.suite || '—'}`, [known() ? `✓ Customer on file  →  ${countryName(country())}` : '✗ Suite not on file: the parcel goes to hold',
+    [l.carrier, l.tracking].filter(Boolean).join(' · '), S.why.length ? 'Check: ' + S.why.join(' · ') : ''], res.source, res.ms);
+  if (offerCloud && !unreadable) {        // the cloud re-read question sits on the result, not in a card below
+    const a = document.createElement('div'); a.className = 'act';
+    a.innerHTML = '<button class="btn">Re-read with Gemini</button><button class="btn primary">Continue</button>';
+    a.children[0].onclick = () => $('consentYes').click(); a.children[1].onclick = () => { $('consentNo').click(); next(); };
+    $('result').appendChild(a);
+  }
 }
 
 function renderCustomer(res) {
@@ -140,16 +175,18 @@ async function doParcel(b64) {
     }
   }
   setBusy(false);
-  if (!r || r.data?._raw) { hint('Could not inspect: try another photo'); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
+  if (!r || r.data?._raw) { showResult('parcel', false, 'Could not check the parcel', ['Try another photo of the whole box.'], r?.source, r?.ms); announce(['inspect_failed'], 'Could not inspect. Try another photo.'); return; }
   S.pkg = r.data; S.pkgSource = r.source; S.pkgMs = r.ms;
   if (S.pkg.condition === 'no_parcel') {
     // No box in the photo: never put anything away. Stay on Inspect and ask for a retake.
-    renderParcel(); hint('No box in that photo: retake it'); announce(['no_parcel'], 'No parcel in the photo.');
+    renderParcel(); showResult('parcel', false, 'No box in that photo', ['Show the whole parcel, label side up, and snap again.'], S.pkgSource, S.pkgMs); announce(['no_parcel'], 'No parcel in the photo.');
     toast('No box in that photo. Retake it.'); return;
   }
   renderParcel(); renderContents(); renderPack();
   computePutaway();
-  setStep('putaway');
+  const marks0 = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: S.pkg }).map(x => x.title);
+  showResult('parcel', true, `${(S.pkg.condition || '').replace('_', ' ').replace(/^./, c => c.toUpperCase())} · ${S.pkg.contents || 'contents not seen'}`,
+    [`Goes to ${ZONES[S.loc.zone].name} · ${S.loc.code}`, marks0.length ? 'Marks: ' + marks0.join(', ') : ''], S.pkgSource, S.pkgMs);
   const MARK_CLIP = { HEAVY: 'heavy', LITHIUM: 'lithium', FRAGILE: 'fragile', THIS: 'this_side_up' };
   const marks = shipLabels({ weight: S.label?.weight, fragile: S.label?.fragile, pkg: S.pkg }).map(x => MARK_CLIP[x.title.split(' ')[0]]).filter(Boolean);
   announce([S.pkg.condition, ...new Set(marks), 'z_' + S.loc.zone, ...codeClips(S.loc.code)],
@@ -438,7 +475,7 @@ function askContext() {
 // ---------- ui plumbing ----------
 function srcBadge(el, source, ms) {
   el.className = 'src ' + source;
-  el.textContent = ({ on_device: 'ON DEVICE', in_cloud: 'CLOUD', queued: 'ON DEVICE · PRELIMINARY' }[source] || 'ERROR') + (ms ? ` · ${(ms / 1000).toFixed(1)} s` : '');
+  el.textContent = ({ on_device: 'ON DEVICE · GEMINI NANO', in_cloud: 'GEMINI · FIREBASE AI LOGIC', queued: 'ON DEVICE · PRELIMINARY' }[source] || 'NOT READ') + (ms ? ` · ${(ms / 1000).toFixed(1)} s` : '');
 }
 function toast(t) { const el = $('toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => el.hidden = true, 2600); }
 const SPEAKER = on => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/>${on ? '<path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>' : '<path d="M17 9l5 6M22 9l-5 6"/>'}</svg>`;
@@ -452,15 +489,14 @@ $('sample').onclick = async () => {
   const list = SAMPLES[S.step]; if (!list) return;
   take(await blobToB64(await (await fetch(`/data/${list[sampleI[S.step]++ % list.length]}.jpg`)).blob()));
 };
-$('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? markPicked() : ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
+$('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? markPicked() : S.review ? next() : ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
   $('consent').hidden = true; setBusy(true, 'Re-reading label in the cloud…');
   const r = await rereadLabelInCloud(S.labelB64).catch(() => null); setBusy(false);
   if (!r) return toast('Cloud re-read failed');
   stats.pii++; count(r.source, r.ms, false); applyLabel(r, S.barcode);
-  if (S.step === 'scan') setStep('inspect');
 };
-$('consentNo').onclick = () => { $('consent').hidden = true; setStep('inspect'); };
+$('consentNo').onclick = () => { $('consent').hidden = true; updatePrimary(); };
 $('printReceiving').onclick = printReceiving;
 $('printContents').onclick = printContents;
 $('mic').onclick = talk;
@@ -471,11 +507,37 @@ $('voiceToggle').onclick = () => { setVoice(!voiceEnabled()); renderVoiceToggle(
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
-  $('actionbar').hidden = !['receive', 'ship'].includes(b.dataset.tab);
+  $('actionbar').hidden = !['receive', 'ship'].includes(b.dataset.tab); document.body.classList.toggle('nobar', $('actionbar').hidden);
   if (b.dataset.tab === 'ship') { renderShip(); setShipPrimary(); speakShipment(); } else if (b.dataset.tab === 'receive') setStep(S.step);
   if (b.dataset.tab === 'warehouse') renderWarehouse();
 });
 window.addEventListener('online', () => drainQueue());
+
+// ---------- one screen, never a scroll: a list shows the rows that fit, and pages with ‹ › ----------
+let fitting = false;
+function fitList(ul) {
+  if (!ul || !ul.offsetParent) return;
+  fitting = true;
+  ul.querySelector(':scope > .pager')?.remove();
+  const items = [...ul.children]; items.forEach(li => li.hidden = false);
+  const avail = ul.clientHeight, need = ul.scrollHeight;
+  if (!items.length || need <= avail + 1) { fitting = false; return; }
+  const gap = parseFloat(getComputedStyle(ul).rowGap) || 6, h = Math.max(...items.slice(0, 4).map(li => li.offsetHeight)) + gap;
+  const per = Math.max(1, Math.floor((avail - 46) / h)), pages = Math.ceil(items.length / per);
+  let pg = Math.min(+(ul.dataset.page || 0), pages - 1);
+  const pager = document.createElement('li'); pager.className = 'pager';
+  pager.innerHTML = '<button aria-label="Previous">‹</button><span></span><button aria-label="Next">›</button>';
+  const show = () => { fitting = true; items.forEach((li, i) => li.hidden = Math.floor(i / per) !== pg); ul.dataset.page = pg;
+    pager.children[1].textContent = `${pg * per + 1}–${Math.min(items.length, (pg + 1) * per)} of ${items.length}`;
+    pager.children[0].disabled = pg === 0; pager.children[2].disabled = pg === pages - 1; queueMicrotask(() => fitting = false); };
+  pager.children[0].onclick = e => { e.stopPropagation(); pg = Math.max(0, pg - 1); show(); };
+  pager.children[2].onclick = e => { e.stopPropagation(); pg = Math.min(pages - 1, pg + 1); show(); };
+  ul.appendChild(pager); show();
+}
+const FIT = ['doneList', 'todayList', 'pickList'];
+let fitT; const fitAll = () => { clearTimeout(fitT); fitT = setTimeout(() => { FIT.forEach(id => fitList($(id))); document.querySelectorAll('#cellInfo .list').forEach(fitList); }, 30); };
+new MutationObserver(() => { if (!fitting) fitAll(); }).observe(document.querySelector('main'), { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] });
+window.addEventListener('resize', fitAll);
 
 // ---------- boot ----------
 (async () => {
