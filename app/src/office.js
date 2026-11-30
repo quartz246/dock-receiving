@@ -49,7 +49,7 @@ export function buildDocs(x, date, named = true) {
   ];
 }
 export const docText = d => [d.title.toUpperCase(), '', ...d.boxes.map(b => `${b[0]}: ${String(b[1]).replace(/\n/g, ', ')}`), '', d.columns.join(' | '), ...d.rows.map(r => r.join(' | ')), ...(d.remarks || [])].join('\n');
-const paper = d => `<div class="paper"><h2>${esc(d.title)}</h2><table class="b">${chunk(d.boxes, 2).map(r => `<tr>${r.map(b => `<td><div class="l">${esc(b[0])}</div>${esc(b[1]).replace(/\n/g, '<br>')}</td>`).join('')}${r.length < 2 ? '<td></td>' : ''}</tr>`).join('')}</table>
+export const paper = d => `<div class="paper"><h2>${esc(d.title)}</h2><table class="b">${chunk(d.boxes, 2).map(r => `<tr>${r.map(b => `<td><div class="l">${esc(b[0])}</div>${esc(b[1]).replace(/\n/g, '<br>')}</td>`).join('')}${r.length < 2 ? '<td></td>' : ''}</tr>`).join('')}</table>
   <table><tr>${d.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>${d.rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</table>
   ${d.remarks?.length ? `<div class="l">${esc(d.remarksTitle)}</div>${d.remarks.map(r => `<div>${esc(r)}</div>`).join('')}` : ''}${d.fields.map(f => `<div class="f">${esc(f)}</div>`).join('')}</div>`;
 const chunk = (a, n) => a.reduce((o, v, i) => (i % n ? o[o.length - 1].push(v) : o.push([v]), o), []);

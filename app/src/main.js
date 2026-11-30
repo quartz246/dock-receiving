@@ -6,6 +6,9 @@ import { buildModels, deviceStatus, warmDevice, readLabel, rereadLabelInCloud, i
 import { fixTracking, matchCustomer, escalations, shipLabels, htsClassify, loadHtsRag, pounds, packingPlan } from './rules.js';
 import { DEFAULT_LAYOUT, ZONES, assignLocation, receiptId } from './warehouse.js';
 import { readyShipments, pickStops, pickOrder } from './shipping.js';
+import { draftChecklist, draftDG, draftEEI, eeiDoc, dgDoc, hasLithium } from './paperwork.js';
+import { buildDocs, paper as paperHtml } from './office.js';
+import { fit, showPaper } from './fit.js';
 import { receivingLabelHtml, contentsLabelHtml, printLabels, previewDoc, shortName } from './labels.js';
 import { announce, speak, codeClips, repeat, setVoice, voiceEnabled, parseCommand, listen, canListen, loadBank, unlockAudio } from './voice.js';
 setVoice(false);      // this app does not speak: text and cards only
@@ -609,7 +612,7 @@ window.addEventListener('resize', fitAll);
   subscribe();
   deviceState = await deviceStatus();
   const pill = $('device');
-  pill.textContent = { available: 'Nano ready', downloadable: 'Get Nano', downloading: 'Nano…', unavailable: 'Cloud only' }[deviceState] || deviceState;
+  pill.textContent = { available: 'AI: Gemini Nano on this device', downloadable: 'AI: get Gemini Nano', downloading: 'Gemini Nano…', unavailable: 'AI: Gemini in the cloud' }[deviceState] || deviceState;
   pill.className = 'chip ' + (deviceState === 'available' ? 'ok' : deviceState === 'unavailable' ? 'cloud' : 'warn');
   if (deviceState !== 'available') $('hybridNote').textContent = 'This browser has no on-device model, so Gemini in the cloud reads the labels here too. In the iPhone and Android apps the label is read on the phone and never leaves it.';
   if (deviceState === 'downloadable' || deviceState === 'downloading') pill.onclick = () => warmDevice(p => {
@@ -653,25 +656,84 @@ function renderShip() {
   if (!s) { setShipPrimary(); return; }
   if (ship.suite !== s.suite) Object.assign(ship, { suite: s.suite, stop: 0, picked: new Set(), phase: 'pick' });
   const stops = pickStops(s.parcels); ship.stops = stops; ship.s = s;
+  preparePaperwork(s);
   const head = `<div class="shiphead"><div><b>${esc(s.name || s.suite)}</b><span>${esc(s.suite)} → ${esc(countryName(s.country || '?'))} · ${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''}</span></div><em>${shipments.length > 1 ? `1 of ${shipments.length}` : ''}</em></div>`;
   const dots = `<div class="dots">${stops.map((st, i) => `<i class="${ship.picked.has(i) ? 'done' : i === ship.stop && ship.phase === 'pick' ? 'on' : ''}"></i>`).join('')}</div>`;
   if (ship.phase === 'pick') {
     const st = stops[ship.stop];
-    $('shipBody').innerHTML = head + `<div class="stopcard"><small>Stop ${ship.stop + 1} of ${stops.length} · go to</small>
+    $('shipBody').innerHTML = head + paperStrip(s) + `<div class="stopcard"><small>Stop ${ship.stop + 1} of ${stops.length} · go to</small>
       <div class="bigcode">${esc(st.code)}</div><div class="where">${esc(whereText(st.code))}</div>
       <div class="map-wrap"><svg class="map zoom" id="shipZoom"></svg></div>
       <div class="take">${st.parcels.map(p => `<div><img data-rid="${esc(p.rid)}" alt="" hidden><span><b>${esc(p.customs_description || p.contents || 'parcel')}${(p.quantity || 1) > 1 ? ' × ' + p.quantity : ''}</b><small>${esc(p.rid)}${p.weight_lb ? ' · ' + Math.round(p.weight_lb) + ' lb' : ''}</small></span></div>`).join('')}</div>
-      <button class="btn ghost skip" id="notHere">Not here</button></div>` + dots;
+      <button class="btn ghost skip" id="notHere">Not here</button></div>` + '';
     zoomMap($('shipZoom'), st.code); loadThumbs($('shipBody'));
     $('notHere').onclick = () => { toast(`${st.code} skipped: tell the office`); nextStop(); };
   } else {
-    $('shipBody').innerHTML = head + `<div class="stopcard packcard"><small>All picked</small><div class="bigcode ok">${s.parcels.length} / ${s.parcels.length}</div>
-      <div class="where">Pack them for ${esc(countryName(s.country || '?'))}, then print the paperwork.</div>
-      <a class="btn" href="office.html">Open the paperwork  →</a>
-      <ul class="packlist">${s.parcels.map(p => `<li>${esc(p.pack_summary || 'Standard box')}<small>${esc(p.customs_description || p.rid)}</small></li>`).join('')}</ul></div>` + dots;
+    const P = paperwork[s.suite] || { state: 'working', steps: [] };
+    const done = (P.checklist || []).filter(c => c.done).length;
+    $('shipBody').innerHTML = head + paperStrip(s) + `<div class="stopcard packcard"><small>All ${s.parcels.length} picked · pack and check the paperwork</small>
+      <ul class="steps">${P.steps.map(x => `<li class="by-${x.by}"><span title="${BY[x.by][1]}">${BY[x.by][0]}</span><div><b>${esc(x.what)}</b><small>${BY[x.by][1]}${x.ms ? ' · ' + (x.ms / 1000).toFixed(1) + ' s' : ''}</small></div></li>`).join('') || '<li class="by-gemini"><span class="spin"></span><div><b>Gemini is working…</b></div></li>'}</ul>
+      <div class="docbtns">${P.checklist ? `<button class="btn" id="ckOpen">Checklist ${done}/${P.checklist.length}</button>` : ''}${(P.docs || []).map((d, i) => `<button class="btn ghost" data-doc="${i}">${esc(d.title.split(' ·')[0])}</button>`).join('')}</div></div>` + '';
+    $('ckOpen') && ($('ckOpen').onclick = () => openChecklist(s));
+    $('shipBody').querySelectorAll('[data-doc]').forEach(b => b.onclick = () => showPaper(paperHtml(P.docs[+b.dataset.doc]), () => printLabels([paperHtml(P.docs[+b.dataset.doc])], P.docs[+b.dataset.doc].title)));
+    requestAnimationFrame(() => fit($('shipBody').querySelector('.steps')));
   }
+  $('paperRetry') && ($('paperRetry').onclick = () => { delete paperwork[s.suite]; preparePaperwork(s); });
   setShipPrimary();
 }
+// The cloud back office, inside Ship: as soon as a shipment is next, Gemini prepares its paperwork while the worker
+// picks. Every step says who did it: Gemini (Firebase AI Logic), a rule in the app, or the app laying out a form.
+const paperwork = {};      // suite -> { state, steps: [{ what, by, ms }], checklist, dg, eei, docs, error }
+const SHIPPER = 'FireDock Demo Forwarding\n(demo data, not a real company)';
+async function preparePaperwork(s) {
+  if (paperwork[s.suite] && paperwork[s.suite].state !== 'failed') return;
+  const P = paperwork[s.suite] = { state: 'working', steps: [], dg: {}, docs: [] }; renderShip();
+  const dest = countryName(s.country || '?'), date = new Date().toISOString().slice(0, 10), ms = t => Math.round(performance.now() - t);
+  try {
+    for (const p of s.parcels) if (!p.customs_description || /^unknown$/i.test(p.customs_description)) {
+      const ph = await getDoc(wdoc('photos', p.rid)).catch(() => null); if (!ph?.exists()) continue;
+      const t = performance.now(), r = (await inspectInCloud(ph.data().jpg, dest)).data;
+      Object.assign(p, { customs_description: r.customs_description || r.contents, hs6: String(r.hs6 || '').replace(/\D/g, ''), lithium: r.lithium || 'none', pack_summary: r.pack_summary || r.packing || '' });
+      P.steps.push({ what: `Contents of ${p.rid}: ${p.customs_description}`, by: 'gemini', ms: ms(t) }); renderShip();
+    }
+    for (const p of s.parcels.filter(hasLithium)) {
+      P.dg[p.rid] = await draftDG(p, dest);
+      P.steps.push({ what: `Dangerous goods sheet · ${P.dg[p.rid].un}`, by: 'gemini', ms: P.dg[p.rid].ms }); renderShip();
+    }
+    P.eei = await draftEEI(s, s.parcels, {}, dest);
+    P.steps.push(P.eei ? { what: 'Export filing (EEI) prepared', by: 'gemini', ms: P.eei.ms } : { what: 'Export filing: not needed, no line over USD 2,500', by: 'rule' });
+    const t = performance.now();
+    P.checklist = await draftChecklist(s, s.parcels, {}, dest, !!P.eei?.required, s.parcels[0].checklist || []);
+    const fromGemini = P.checklist.filter(i => i.by !== 'rule').length;
+    P.steps.push({ what: `Shipment checklist · ${P.checklist.length} items`, by: fromGemini ? 'gemini' : 'rule', ms: fromGemini ? ms(t) : 0 });
+    if (fromGemini && cloudEnabled) updateDoc(wdoc('receipts', s.parcels[0].rid), { checklist: P.checklist }).catch(() => {});
+    P.docs = [...buildDocs(s, date), ...s.parcels.filter(p => P.dg[p.rid]?.un).map(p => dgDoc(s, p, P.dg[p.rid], dest, date)), ...(P.eei?.required ? [eeiDoc(s, P.eei, s.parcels, {}, dest, SHIPPER, date)] : [])];
+    P.steps.push({ what: `${P.docs.length} documents filled in: ${P.docs.map(d => d.title.split(' ·')[0]).join(', ')}`, by: 'app' });
+    P.state = P.steps.some(x => x.by === 'gemini') ? 'ready' : 'failed';
+    if (P.state === 'failed') P.error = 'Gemini did not answer: the checklist came from the rules only.';
+  } catch (e) { P.state = 'failed'; P.error = /401|403|App Check/i.test(String(e?.message || e)) ? 'Gemini refused this browser (App Check).' : 'Gemini did not answer: ' + String(e?.message || e).slice(0, 90); }
+  renderShip();
+}
+const BY = { gemini: ['☁', 'Gemini · Firebase AI Logic'], rule: ['§', 'Rule in the app'], app: ['▦', 'Laid out by the app'] };
+function paperStrip(s) {
+  const P = paperwork[s.suite];
+  if (!P || P.state === 'working') return `<div class="aistrip working"><span class="spin"></span><b>Gemini is preparing the paperwork while you pick</b><small>${P?.steps.length ? esc(P.steps[P.steps.length - 1].what) : 'Firebase AI Logic · cloud'}</small></div>`;
+  if (P.state === 'failed') return `<div class="aistrip bad"><b>! ${esc(P.error)}</b><button class="btn ghost" id="paperRetry">Retry</button></div>`;
+  const g = P.steps.filter(x => x.by === 'gemini');
+  return `<div class="aistrip ok"><b>☁ Paperwork ready · Gemini did ${g.length} step${g.length === 1 ? '' : 's'}</b><small>Firebase AI Logic · ${(g.reduce((a, x) => a + (x.ms || 0), 0) / 1000).toFixed(1)} s in the cloud</small></div>`;
+}
+function openChecklist(s) {
+  const P = paperwork[s.suite]; if (!P?.checklist) return;
+  const m = document.createElement('div'); m.className = 'sheetmodal';
+  const draw = () => { m.innerHTML = `<div class="sheetcard"><header><b>Shipment checklist</b><small>☁ Written by Gemini · Firebase AI Logic from the contents, destination and customs rules</small></header>
+    <ul class="checks">${P.checklist.map((c, i) => `<li class="${c.done ? 'done' : ''}" data-i="${i}"><i>${c.done ? '✓' : ''}</i><div><b>${esc(c.task)}</b><small>${esc(c.why)} · ${c.by === 'rule' ? 'added by a rule' : 'Gemini'}</small></div></li>`).join('')}</ul>
+    <button class="btn primary" id="ckClose">Done</button></div>`;
+    m.querySelectorAll('.checks li').forEach(li => li.onclick = () => { const c = P.checklist[+li.dataset.i]; c.done = !c.done; if (cloudEnabled) updateDoc(wdoc('receipts', s.parcels[0].rid), { checklist: P.checklist }).catch(() => {}); draw(); });
+    m.querySelector('#ckClose').onclick = () => { m.remove(); renderShip(); };
+    requestAnimationFrame(() => fit(m.querySelector('.checks'))); };
+  document.body.appendChild(m); draw();
+}
+
 function nextStop() { if (ship.stop < ship.stops.length - 1) ship.stop++; else ship.phase = 'packed'; renderShip(); }
 async function shipAction() {
   if (ship.phase === 'shipped') { ship.phase = 'pick'; ship.suite = null; return renderShip(); }
