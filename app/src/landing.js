@@ -17,7 +17,7 @@ $('get').href = REPO;
 
 function show() {
   const c = warehouseCode();
-  $('haveOne').hidden = !c; $('sample').classList.toggle('plain', !!c);
+  $('haveOne').hidden = !c; $('sample').classList.toggle('plain', !!c); document.querySelector('.copy p').hidden = !!c;
   if (c) $('myCode').textContent = grouped(c);
 }
 $('joinOpen').onclick = () => { $('joinBox').hidden = false; $('joinOpen').parentElement.hidden = true; $('code').focus(); };

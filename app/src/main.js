@@ -42,10 +42,19 @@ async function startCamera() {
 }
 function showLive() { if (!stream) return; $('video').hidden = false; $('still').hidden = true; $('viewer').classList.remove('has-still'); }
 function showStill(b64) { $('still').src = 'data:image/jpeg;base64,' + b64; $('still').hidden = false; $('video').hidden = true; $('viewer').classList.add('has-still'); }
+/** True when a photo shows nothing: too dark or one flat colour (lens covered, phone face down). Checked before any AI call. */
+function blankPhoto(canvas) {
+  const t = document.createElement('canvas'); t.width = 48; t.height = 36; const g = t.getContext('2d'); g.drawImage(canvas, 0, 0, 48, 36);
+  const d = g.getImageData(0, 0, 48, 36).data; let sum = 0, sq = 0; const n = d.length / 4;
+  for (let i = 0; i < d.length; i += 4) { const y = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; sum += y; sq += y * y; }
+  const mean = sum / n, sd = Math.sqrt(Math.max(0, sq / n - mean * mean));
+  return mean < 22 || sd < 9;
+}
 function frameToB64() {
-  const v = $('video'); if (!v.videoWidth) return null;
+  const v = $('video'); if (!v.videoWidth) { toast('The camera is not ready yet'); return null; }
   const c = document.createElement('canvas'); const s = Math.min(1, 1280 / v.videoWidth);
   c.width = v.videoWidth * s; c.height = v.videoHeight * s; c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  if (blankPhoto(c)) { showResult(S.step === 'scan' ? 'label' : 'parcel', false, 'The camera sees nothing', ['Too dark, or the lens is covered. Point it at the ' + (S.step === 'scan' ? 'label' : 'parcel') + ' and snap again.'], 'none', 0); return null; }
   return c.toDataURL('image/jpeg', 0.88).split(',')[1];
 }
 async function blobToB64(blob) {
@@ -77,7 +86,7 @@ function updatePrimary() { $('primary').disabled = S.busy || (S.step === 'scan' 
 function aiLine(source, ms) {
   const t = ms ? ` · ${(ms / 1000).toFixed(1)} s` : '';
   return { on_device: `Read on this device · Gemini Nano · Firebase AI Logic${t}`, in_cloud: `Read by Gemini in the cloud · Firebase AI Logic${t}`,
-    queued: 'Quick look on this device · checked by Gemini when online' }[source] || 'Not read';
+    queued: 'Quick look on this device · checked by Gemini when online', none: 'Checked on this phone · no AI call made' }[source] || 'Not read';
 }
 function showResult(kind, ok, title, lines, source, ms) {
   S.review = { kind, ok };
@@ -100,7 +109,7 @@ function take(b64) { if (!b64 || S.busy) return; if (S.review) clearResult(); if
 
 // ---------- 1 · scan label (on device) ----------
 async function doLabel(b64) {
-  resetCards(); S.labelB64 = b64; showStill(b64); setBusy(true, 'Reading label on this device…');
+  resetCards(); S.labelB64 = b64; showStill(b64); setBusy(true, deviceState === 'available' ? 'Reading the label on this device…' : 'Gemini is reading the label…');
   const [res, codes] = await Promise.all([
     readLabel(b64).catch(e => ({ data: { _raw: String(e) }, ms: 0, source: 'error' })),
     readBarcodes(Uint8Array.from(atob(b64), c => c.charCodeAt(0)), { formats: ['Code128', 'DataMatrix', 'PDF417', 'QRCode'], tryHarder: true }).catch(() => []),
@@ -128,7 +137,7 @@ function applyLabel(res, barcode) {
   const extra = S.why.some(w => /tracking|barcode/.test(w)) ? ['check_label'] : [];
   if (!l || l._raw) announce(['unreadable'], 'Label unreadable. Try again.');
   else announce(['suite', ...codeClips(l.suite), status, ...extra], `Suite ${l.suite}. ${S.why.length ? 'Check: ' + S.why.join(', ') : 'Customer on file'}.`);
-  const unreadable = !l || l._raw || (!l.suite && !l.tracking);
+  const unreadable = !l || l._raw || l.label_found === false || (!l.suite && !l.tracking);
   if (unreadable) showResult('label', false, 'No shipping label read in that photo', ['Point the camera at the label and snap again.'], res.source, res.ms);
   else showResult('label', true, `${custName() || 'Name not read'} · Suite ${l.suite || '—'}`, [known() ? `✓ Customer on file  →  ${countryName(country())}` : '✗ Suite not on file: the parcel goes to hold',
     [l.carrier, l.tracking].filter(Boolean).join(' · '), S.why.length ? 'Check: ' + S.why.join(' · ') : ''], res.source, res.ms);
@@ -160,12 +169,12 @@ function renderCustomer(res) {
 async function doParcel(b64) {
   showStill(b64); thumbOf(b64).then(t => S.thumb = t);
   let r;
-  if (!navigator.onLine || !cloudEnabled) {
+  if (!cloudEnabled) {
     setBusy(true, 'Offline: quick look on this device…');
     r = await inspectDraftOnDevice(b64).catch(() => null);
     if (r) { count(r.source, 0, false); r = { ...r, source: 'queued', data: { ...r.data, preliminary: true } }; queue.push({ b64, ridRef: () => S.rec?.rid }); }
   } else {
-    setBusy(true, 'Inspecting in the cloud…');
+    setBusy(true, 'Gemini is checking the parcel…');
     r = await inspectInCloud(b64, country()).catch(e => { console.error(e); return null; });
     if (r) count(r.source, 0, false);
     else { // cloud down after a retry: quick on-device look, preliminary only, re-checked in the cloud later
@@ -285,7 +294,7 @@ async function confirmPutaway() {
   $('doneSub').textContent = `${ZONES[rec.location.zone].name} · ${rec.suite || 'no suite'} · ${rec.condition.replace('_', ' ')}`;
   navigator.vibrate?.(60);
   announce(['stored', ...codeClips(rec.location.code)], `Stored. ${rec.location.code}.`);
-  clearTimeout(nextTimer); nextTimer = setTimeout(() => S.step === 'done' && nextParcel(), 3500);
+  // no automatic jump: the worker reads where it went and taps Next parcel
 }
 let nextTimer;
 
@@ -557,6 +566,7 @@ window.addEventListener('resize', fitAll);
   const pill = $('device');
   pill.textContent = { available: 'Nano ready', downloadable: 'Get Nano', downloading: 'Nano…', unavailable: 'Cloud only' }[deviceState] || deviceState;
   pill.className = 'chip ' + (deviceState === 'available' ? 'ok' : deviceState === 'unavailable' ? 'cloud' : 'warn');
+  if (deviceState !== 'available') $('hybridNote').textContent = 'This browser has no on-device model, so Gemini in the cloud reads the labels here too. In the iPhone and Android apps the label is read on the phone and never leaves it.';
   if (deviceState === 'downloadable' || deviceState === 'downloading') pill.onclick = () => warmDevice(p => {
     pill.textContent = `Nano ${Math.round(p * 100)}%`; if (p >= 1) { deviceState = 'available'; pill.textContent = 'Nano ready'; pill.className = 'chip ok'; }
   });

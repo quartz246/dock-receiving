@@ -10,20 +10,25 @@ import { ragContext, RAG_PROMPT } from './htsRag.js';
 const LABEL_PROMPT = `This is a photo of a shipping label on a parcel arriving at a package forwarding warehouse.
 Read the label exactly. recipient = the person name under SHIP TO. suite = the customer suite/locker code line (like VBX-12345).
 tracking = the tracking number without spaces. carrier = shipping company. sender = the FROM company name.
-weight = weight with unit. fragile = true only if the label says FRAGILE.`;
+weight = weight with unit. fragile = true only if the label says FRAGILE.
+label_found = true only if a shipping label is clearly visible and readable in this photo. If it is not (a dark, blurred or empty
+photo, a room, a person, a box with no label), set label_found to false and leave every other field empty.
+Never invent a name, a suite, a tracking number or a carrier: copy only what is printed on this label.`;
 
 const labelJson = {
   type: 'object',
   properties: {
+    label_found: { type: 'boolean' },
     carrier: { type: 'string' }, tracking: { type: 'string' }, recipient: { type: 'string' }, suite: { type: 'string' },
     street: { type: 'string' }, city: { type: 'string' }, state: { type: 'string' }, zip: { type: 'string' },
     sender: { type: 'string' }, weight: { type: 'string' }, fragile: { type: 'boolean' },
   },
-  required: ['carrier', 'tracking', 'recipient', 'suite', 'zip', 'sender', 'weight', 'fragile'],
+  required: ['label_found', 'carrier', 'tracking', 'recipient', 'suite', 'zip', 'sender', 'weight', 'fragile'],
 };
 
 const labelSchema = Schema.object({
   properties: {
+    label_found: Schema.boolean(),
     carrier: Schema.string(), tracking: Schema.string(), recipient: Schema.string(), suite: Schema.string(),
     street: Schema.string(), city: Schema.string(), state: Schema.string(), zip: Schema.string(),
     sender: Schema.string(), weight: Schema.string(), fragile: Schema.boolean(),

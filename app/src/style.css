@@ -271,3 +271,5 @@ body.nobar main { padding-bottom:calc(var(--nav) + 10px + env(safe-area-inset-bo
 .result.bad { box-shadow:0 0 0 2px #DC262688, 0 10px 30px rgba(20,33,61,.28); } .result.bad .ai { color:var(--bad); } .result.bad .ai span { background:var(--bad); }
 .result .rt { font:800 19px/1.25 "Archivo","Inter",sans-serif; margin-top:6px; }
 .result .rl { font-size:14px; color:var(--dim); margin-top:3px; }
+
+#doneCard .check circle { fill:var(--dev); } #doneCard .check path { stroke:#fff; }
