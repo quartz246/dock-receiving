@@ -531,7 +531,7 @@ function renderVoiceToggle() { $('voiceToggle').innerHTML = SPEAKER(voiceEnabled
 
 $('shutter').onclick = () => snapSample();
 $('file').onchange = async e => { const f = e.target.files[0]; if (f) take(await blobToB64(f)); e.target.value = ''; };
-const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg2', 'pkg1', 'B01', 'pkg3'] };
+const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg1', 'C01', 'B01', 'pkg2', 'pkg3'] };
 const sampleI = { scan: 0, inspect: 0 };
 function sampleName() { const list = SAMPLES[S.step]; return list ? list[sampleI[S.step] % list.length] : null; }
 function showPreview() {
