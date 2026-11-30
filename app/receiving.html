@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#F4F1EC" />
+  <meta name="theme-color" content="#111418" />
   <meta name="description" content="Dock: hybrid AI receiving for package forwarding warehouses. Reads labels on the device, judges parcels in the cloud, tells the worker where the box goes." />
   <title>FireDock · receiving</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -42,9 +42,9 @@
 
       <article class="card putaway" id="putCard" hidden>
         <header><h2>Put away</h2><span id="putZone" class="zone-name"></span></header>
-        <div class="loc" id="loc"><small id="locZone"></small><b id="locCode"></b></div>
+        <div class="loc" id="loc"><small id="locZone"></small><b id="locCode"></b><span id="locWhere" class="where"></span></div>
         <ul id="putWhy" class="why"></ul>
-        <div class="map-wrap"><svg id="miniMap" class="map" role="img" aria-label="Warehouse map"></svg></div>
+        <div class="map-wrap"><svg id="miniMap" class="map zoom" role="img" aria-label="Where it goes"></svg></div>
         <div class="label-preview"><iframe id="labelPreview" title="Receiving label preview"></iframe></div>
         <div class="row">
           <button id="printReceiving" class="btn">Print receiving label</button>
@@ -109,30 +109,18 @@
       </article>
     </section>
 
-    <!-- WAREHOUSE -->
-    <section id="tab-warehouse" class="tab" aria-label="Warehouse">
-      <div class="legend" id="legend"></div>
+    <!-- STOCK: zones, then the locations in the chosen zone -->
+    <section id="tab-warehouse" class="tab" aria-label="Stock">
+      <div class="zonetiles" id="zoneTiles"></div>
       <div id="mapBanner" class="banner" hidden></div>
-      <div class="map-wrap big"><svg id="bigMap" class="map" role="img" aria-label="Live warehouse map"></svg></div>
+      <ul id="zoneList" class="list loclist"></ul>
       <div id="cellInfo" class="card" hidden></div>
-      <div id="zoneLists"></div>
     </section>
 
-    <!-- SHIP -->
+    <!-- SHIP: one stop at a time, then paperwork, then shipped -->
     <section id="tab-ship" class="tab" aria-label="Ship">
-      <article class="card" id="shipCard">
-        <header><h2>Next shipment</h2><span id="shipCount" class="muted small"></span></header>
-        <div id="shipEmpty" class="muted" hidden>No shipments ready. Damaged, dangerous-goods and held parcels wait for a decision first.</div>
-        <div id="shipBody">
-          <div class="cust"><div><div id="shipName" class="name"></div><div id="shipSuite" class="code"></div></div><div id="shipDest" class="dest"></div></div>
-          <div id="shipMeta" class="muted"></div>
-          <div class="map-wrap"><svg id="shipMap" class="map" role="img" aria-label="Pick path"></svg></div>
-          <ol id="pickList" class="picks"></ol>
-          <div id="shipHeld" class="alert" hidden></div>
-        </div>
-      </article>
-      <h3 class="section">Queue</h3>
-      <ul id="shipQueue" class="list"></ul>
+      <div id="shipEmpty" class="emptybox" hidden><b>No shipment is ready</b><span>Parcels show up here once they are put away for a customer on file. Damaged, dangerous-goods and held parcels wait for a decision first.</span></div>
+      <div id="shipBody" class="shipbody"></div>
     </section>
 
     <!-- TODAY -->

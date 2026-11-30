@@ -7,11 +7,11 @@
 <meta name="description" content="FireDock: on-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.">
 <meta property="og:title" content="FireDock">
 <meta property="og:description" content="On-premise AI checks every box. A cloud back office does the paperwork. Powered by Firebase hybrid AI.">
-<meta name="theme-color" content="#000000">
+<meta name="theme-color" content="#111418">
 <link rel="icon" href="/icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800;900&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
-  :root { color-scheme: light; --bg:#F4F1EC; --card:#fff; --line:#E6E0D6; --ink:#14213D; --dim:#6B7280; --accent:#FF5A1F; --accent2:#E8480F;
+  :root { color-scheme: light; --bg:#EEF0F3; --card:#fff; --line:#DADDE3; --ink:#111418; --dim:#5B6470; --accent:#FFC800; --accent2:#F0B400;
     --shadow:0 1px 2px rgba(20,33,61,.06), 0 12px 34px rgba(20,33,61,.08); }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); }
@@ -19,22 +19,22 @@
   .page { height: 100dvh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 14px; max-width: 1180px; margin: 0 auto;
     padding: max(16px, env(safe-area-inset-top)) 18px max(12px, env(safe-area-inset-bottom)); }
   header { display: flex; align-items: center; gap: 12px; }
-  header img { width: 44px; height: 44px; border-radius: 11px; box-shadow: 0 4px 12px rgba(255,90,31,.3); }
+  header img { width: 44px; height: 44px; border-radius: 11px; }
   header h1 { font: 800 24px/1 "Archivo", sans-serif; letter-spacing: -.02em; margin: 0; }
   header p { margin: 3px 0 0; color: var(--dim); font-size: 13px; font-weight: 500; }
-  .pill { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent); background: #FF5A1F14; padding: 6px 10px; border-radius: 99px; white-space: nowrap; }
+  .pill { margin-left: auto; font-size: 12px; font-weight: 700; color: var(--ink); background: var(--accent); padding: 6px 10px; border-radius: 99px; white-space: nowrap; }
   .hero { min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; gap: 14px; }
   .video { min-height: 0; min-width: 0; container-type: size; display: flex; align-items: center; justify-content: center; }
   .frame { position: relative; width: min(100cqw, 100cqh * 16 / 9); aspect-ratio: 16 / 9; border-radius: 20px; overflow: hidden; background: #E9E4DB; box-shadow: var(--shadow); }
   .frame iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
   .copy { min-width: 0; }
   .copy h2 { font: 800 clamp(21px, 2.6vw, 40px)/1.12 "Archivo", sans-serif; letter-spacing: -.025em; margin: 0; }
-  .copy h2 em { font-style: normal; color: var(--accent); }
+  .copy h2 em { font-style: normal; background: var(--accent); padding: 0 6px; border-radius: 6px; }
   .copy p { margin: 6px 0 0; color: var(--dim); font-size: 14px; }
   .actions { display: grid; gap: 8px; margin-top: 12px; }
   .actions .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   button, a.btn { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; text-decoration: none; font: inherit; font-weight: 650; font-size: 16px;
-    min-height: 50px; padding: 10px 14px; border-radius: 14px; border: 0; cursor: pointer; color: #fff; background: var(--accent); box-shadow: 0 8px 20px rgba(255,90,31,.3); }
+    min-height: 50px; padding: 10px 14px; border-radius: 14px; border: 0; cursor: pointer; color: var(--ink); font-weight: 800; background: var(--accent); box-shadow: 0 4px 0 #C99A00; }
   button:hover { background: var(--accent2); }
   button.plain { background: var(--card); color: var(--ink); box-shadow: var(--shadow); } button.plain:hover { background: #fff; outline: 2px solid var(--line); }
   button:disabled { opacity: .55; cursor: default; }

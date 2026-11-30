@@ -40,7 +40,7 @@ async function startCamera() {
     $('video').srcObject = stream; await $('video').play(); showLive();
   } catch { $('hint').textContent = 'No camera here: upload a photo or use a sample'; }
 }
-function showLive() { if (!stream) return; $('video').hidden = false; $('still').hidden = true; $('viewer').classList.remove('has-still'); }
+function showLive() { if (!stream) return showPreview(); $('video').hidden = false; $('still').hidden = true; $('viewer').classList.remove('has-still'); }
 function showStill(b64) { $('still').src = 'data:image/jpeg;base64,' + b64; $('still').hidden = false; $('video').hidden = true; $('viewer').classList.add('has-still'); }
 /** True when a photo shows nothing: too dark or one flat colour (lens covered, phone face down). Checked before any AI call. */
 function blankPhoto(canvas) {
@@ -75,7 +75,7 @@ function setStep(step) {
   $('captureBar').hidden = !capture; $('viewer').hidden = !capture;
   $('viewer').classList.toggle('compact', step === 'inspect');
   $('primary').textContent = { scan: 'Snap label', inspect: 'Snap parcel', putaway: 'Confirm put away', done: 'Next parcel' }[step];
-  if (capture) { showLive(); hint(step === 'scan' ? 'Point at the shipping label' : 'Show the whole parcel, label side up'); }
+  if (capture) { hint(step === 'scan' ? 'Point at the shipping label' : 'Show the whole parcel, label side up'); showLive(); }
   updatePrimary();
 }
 function hint(t, spinning = false) { $('hint').innerHTML = (spinning ? '<span class="spin"></span>' : '') + esc(t); }
@@ -249,7 +249,8 @@ function computePutaway() {
   $('loc').style.background = z.color; $('locZone').textContent = z.name; $('locCode').textContent = S.loc.code;
   $('putZone').textContent = z.name; $('putZone').style.color = z.color;
   $('putWhy').innerHTML = S.loc.why.map(w => `<li>${esc(w)}</li>`).join('');
-  drawMap($('miniMap'), S.loc.code);
+  $('locWhere').textContent = whereText(S.loc.code);
+  zoomMap($('miniMap'), S.loc.code);
   S.rec = buildReceipt(S.rec?.rid);
   refreshPreview();
 }
@@ -323,6 +324,41 @@ function occupancy() {
   }
   return m;
 }
+/** Where a location code is, in words: "Aisle E · Bay 7 · Level 1 (bottom shelf)". */
+function whereText(code) {
+  const m = /^([A-Z])-(\d\d)-(\d)$/.exec(code || '');
+  if (m) { const lv = +m[3]; return `Aisle ${m[1]} · Bay ${+m[2]} · Level ${lv}${lv === 1 ? ' (bottom shelf)' : lv === layout.shelf.levels ? ' (top shelf)' : ''}`; }
+  const f = /^([A-Z]{2})-(\d\d)$/.exec(code || ''); if (!f) return '';
+  return { FL: 'Large box floor', DG: 'Dangerous goods cage', DC: 'Damage cage', HD: 'Compliance hold' }[f[1]] + ' · spot ' + (+f[2]);
+}
+/** A close-up of the one place a parcel goes or comes from, drawn big enough to read from arm's length:
+ *  for a shelf, the aisle with its bay numbers and the level stack of the target bay; for the other zones, their numbered spots. */
+function zoomMap(svg, code) {
+  const out = [], Y = '#FFC800', INK = '#111418', EMPTY = '#E7EAEE';
+  const m = /^([A-Z])-(\d\d)-(\d)$/.exec(code || '');
+  if (m) {
+    // phone-sized: the aisle's bays in two rows of six, the target bay's levels stacked beside them
+    const bays = layout.shelf.bays, levels = layout.shelf.levels, cols = Math.ceil(bays / 2), bw = 52, bh = 52, g = 7, x0 = 58, tb = +m[2], tl = +m[3];
+    out.push(`<text x="2" y="44" class="zl">${m[1]}</text><text x="2" y="70" class="zs">aisle</text>`);
+    for (let b = 1; b <= bays; b++) {
+      const on = b === tb, c = (b - 1) % cols, r = Math.floor((b - 1) / cols), x = x0 + c * (bw + g), y = r * (bh + g);
+      out.push(`<rect x="${x}" y="${y}" width="${bw}" height="${bh}" rx="9" fill="${on ? Y : EMPTY}" ${on ? `stroke="${INK}" stroke-width="3.5"` : ''}/><text x="${x + bw / 2}" y="${y + bh / 2 + 9}" text-anchor="middle" class="${on ? 'zn on' : 'zn'}">${b}</text>`);
+    }
+    const lx = x0 + cols * (bw + g) + 18, gh = 2 * bh + g, lh = (gh - (levels - 1) * 5) / levels;
+    for (let l = levels; l >= 1; l--) { const y = (levels - l) * (lh + 5), on = l === tl;
+      out.push(`<rect x="${lx}" y="${y}" width="92" height="${lh}" rx="7" fill="${on ? Y : EMPTY}" ${on ? `stroke="${INK}" stroke-width="3.5"` : ''}/><text x="${lx + 46}" y="${y + lh / 2 + 6}" text-anchor="middle" class="${on ? 'zm on' : 'zm'}">Level ${l}</text>`); }
+    const W = lx + 92, H = gh;
+    svg.setAttribute('viewBox', `-2 -4 ${W + 6} ${H + 8}`);
+  } else {
+    const f = /^([A-Z]{2})-(\d\d)$/.exec(code || ''); const zone = f && { FL: 'floor', DG: 'dg', DC: 'cage', HD: 'hold' }[f[1]];
+    const n = zone ? layout[zone].spots : 0, cols = Math.min(n, 8), w = 60, h = 48, g = 8, t = f ? +f[2] : 0;
+    for (let i = 1; i <= n; i++) { const c = (i - 1) % cols, r = Math.floor((i - 1) / cols), on = i === t, x = c * (w + g), y = r * (h + g);
+      out.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="${on ? Y : EMPTY}" ${on ? `stroke="${INK}" stroke-width="3"` : ''}/><text x="${x + w / 2}" y="${y + h / 2 + 9}" text-anchor="middle" class="${on ? 'zn on' : 'zn'}">${i}</text>`); }
+    svg.setAttribute('viewBox', `-4 -4 ${cols * (w + g) + 4} ${Math.ceil(n / cols) * (h + g) + 4}`);
+  }
+  svg.innerHTML = out.join('');
+}
+
 function drawMap(svg, targetCode, { onCell, targets } = {}) {
   const L = layout, occ = occupancy(), cw = 24, ch = 16, g = 3;
   const keyOf = c => c && /^[A-Z]-\d\d-\d$/.test(c) ? c.split('-').slice(0, 2).join('-') : c;
@@ -353,20 +389,20 @@ function drawMap(svg, targetCode, { onCell, targets } = {}) {
   if (onCell) svg.querySelectorAll('rect').forEach(r => r.onclick = () => onCell(r.dataset.key));
 }
 
+let zoneOn = 'shelf';
 function renderWarehouse() {
   const byZone = Object.fromEntries(Object.keys(ZONES).map(z => [z, inStock.filter(r => r.location?.zone === z)]));
   $('mapBanner').hidden = !mapFocus; if (mapFocus) $('mapBanner').textContent = mapFocus.label;
-  $('legend').innerHTML = Object.entries(ZONES).map(([z, v]) => `<span><i style="background:${v.color}"></i>${v.name} · ${byZone[z].length}</span>`).join('');
-  drawMap($('bigMap'), null, { targets: mapFocus?.codes, onCell: key => {
-    const here = inStock.filter(r => r.location?.code === key || r.location?.code?.startsWith(key + '-'));
-    if (here.length === 1) return openDetail(here[0].rid);
-    $('cellInfo').hidden = false;
-    $('cellInfo').innerHTML = `<header><h2>${esc(key)}</h2><span class="muted small">${here.length} parcel${here.length === 1 ? '' : 's'}</span></header>` + (here.length ? `<ul class="list">${here.map(row).join('')}</ul>` : '<p class="muted">Empty</p>');
-  } });
-  $('zoneLists').innerHTML = Object.entries(byZone).filter(([, l]) => l.length).map(([z, l]) => `<h3 class="section">${ZONES[z].name} <span>${l.length}</span></h3><ul class="list">${l.map(row).join('')}</ul>`).join('');
+  $('zoneTiles').innerHTML = Object.entries(ZONES).map(([z, v]) => `<button class="ztile ${z === zoneOn && !mapFocus ? 'on' : ''}" data-z="${z}" style="--zc:${v.color}"><b>${byZone[z].length}</b><span>${v.name}</span></button>`).join('');
+  $('zoneTiles').querySelectorAll('button').forEach(b => b.onclick = () => { zoneOn = b.dataset.z; mapFocus = null; $('zoneList').dataset.page = 0; renderWarehouse(); });
+  const list = (mapFocus ? inStock.filter(r => mapFocus.codes.some(c => r.location?.code === c || r.location?.code?.startsWith(c + '-'))) : byZone[zoneOn])
+    .slice().sort((a, b) => String(a.location?.code).localeCompare(String(b.location?.code)));
+  $('zoneList').innerHTML = list.length ? list.map(r => `<li data-rid="${esc(r.rid)}"><span class="bigloc" style="--zc:${ZONES[r.location?.zone]?.color || '#999'}">${esc(r.location?.code || '')}</span><div><div class="l1">${esc(r.customs_description || r.contents || 'contents not checked yet')}</div><div class="l2">${esc(r.suite || '—')} · ${esc(r.rid)} · ${esc(whereText(r.location?.code))}</div></div></li>`).join('')
+    : `<li class="emptyrow">Nothing in ${esc(ZONES[zoneOn].name.toLowerCase())}.</li>`;
+  $('zoneList').querySelectorAll('li[data-rid]').forEach(li => li.onclick = () => openDetail(li.dataset.rid));
   $('stockCount').textContent = inStock.length || '';
   renderShip();
-  if (S.step === 'putaway' && S.loc) drawMap($('miniMap'), S.loc.code);
+  if (S.step === 'putaway' && S.loc) zoomMap($('miniMap'), S.loc.code);
 }
 const row = r => `<li data-rid="${esc(r.rid)}"><div class="l1"><code>${esc(r.suite || '—')}</code>${esc(r.customs_description || r.contents || '')}</div>
   <span class="loccode" style="background:${ZONES[r.location?.zone]?.color || '#888'}">${esc(r.location?.code || '')}</span>
@@ -445,7 +481,7 @@ async function handleUtterance(heard) {
     confirm: () => S.step === 'putaway' ? confirmPutaway() : announce(['nothing_to_put'], 'Nothing to put away yet.'),
     next: () => nextParcel(), repeat: () => repeat(), print: () => printReceiving(), print_contents: () => printContents(),
     damaged: () => markDamaged(), cancel: () => { $('voicePanel').hidden = true; }, sample: () => $('sample').click(),
-    next_shipment: () => { document.querySelector('.tabs button[data-tab="ship"]').click(); }, picked: () => markPicked(),
+    next_shipment: () => { document.querySelector('.tabs button[data-tab="ship"]').click(); }, picked: () => shipAction(),
     show_map: () => showOnMap(heard),
     pack: () => { if (!S.pack) return announce(['show_parcel'], 'Show me the parcel.'); $('answer').textContent = S.pack.summary; speak(S.pack.summary, { force: true }); },
   }[cmd];
@@ -490,15 +526,25 @@ function toast(t) { const el = $('toast'); el.textContent = t; el.hidden = false
 const SPEAKER = on => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z"/>${on ? '<path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>' : '<path d="M17 9l5 6M22 9l-5 6"/>'}</svg>`;
 function renderVoiceToggle() { $('voiceToggle').innerHTML = SPEAKER(voiceEnabled()); $('voiceToggle').setAttribute('aria-pressed', voiceEnabled()); }
 
-$('shutter').onclick = () => take(frameToB64());
+$('shutter').onclick = () => snapSample();
 $('file').onchange = async e => { const f = e.target.files[0]; if (f) take(await blobToB64(f)); e.target.value = ''; };
-const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg4', 'pkg1', 'pkg2'] };
+const SAMPLES = { scan: ['L03', 'L04', 'L05', 'L06', 'L07'], inspect: ['pkg4', 'B01', 'pkg1', 'pkg2', 'pkg3'] };
 const sampleI = { scan: 0, inspect: 0 };
-$('sample').onclick = async () => {
-  const list = SAMPLES[S.step]; if (!list) return;
-  take(await blobToB64(await (await fetch(`/data/${list[sampleI[S.step]++ % list.length]}.jpg`)).blob()));
-};
-$('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? markPicked() : S.review ? next() : ({ scan: () => take(frameToB64()), inspect: () => take(frameToB64()), putaway: confirmPutaway, done: nextParcel }[S.step])();
+function sampleName() { const list = SAMPLES[S.step]; return list ? list[sampleI[S.step] % list.length] : null; }
+function showPreview() {
+  const n = sampleName(); if (!n || S.review) return;
+  $('still').src = `/data/${n}.jpg`; $('still').hidden = false; $('video').hidden = true; $('viewer').classList.add('has-still');
+  const list = SAMPLES[S.step];
+  hint(`Sample ${S.step === 'scan' ? 'label' : 'parcel'} ${(sampleI[S.step] % list.length) + 1} of ${list.length} · tap Snap`);
+}
+async function snapSample() {
+  const n = sampleName(); if (!n || S.busy) return;
+  sampleI[S.step]++;
+  take(await blobToB64(await (await fetch(`/data/${n}.jpg`)).blob()));
+}
+$('sample').textContent = 'Other sample';
+$('sample').onclick = () => { if (S.busy) return; if (S.review) clearResult(); sampleI[S.step] = (sampleI[S.step] || 0) + 1; showPreview(); };
+$('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? shipAction() : S.review ? next() : ({ scan: () => snapSample(), inspect: () => snapSample(), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
   $('consent').hidden = true; setBusy(true, 'Re-reading label in the cloud…');
   const r = await rereadLabelInCloud(S.labelB64).catch(() => null); setBusy(false);
@@ -517,7 +563,7 @@ document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
   $('actionbar').hidden = !['receive', 'ship'].includes(b.dataset.tab); document.body.classList.toggle('nobar', $('actionbar').hidden);
-  if (b.dataset.tab === 'ship') { renderShip(); setShipPrimary(); speakShipment(); } else if (b.dataset.tab === 'receive') setStep(S.step);
+  if (b.dataset.tab === 'ship') { renderShip(); setShipPrimary(); } else if (b.dataset.tab === 'receive') setStep(S.step);
   if (b.dataset.tab === 'warehouse') renderWarehouse();
 });
 window.addEventListener('online', () => drainQueue());
@@ -543,7 +589,7 @@ function fitList(ul) {
   pager.children[2].onclick = e => { e.stopPropagation(); pg = Math.min(pages - 1, pg + 1); show(); };
   ul.appendChild(pager); show();
 }
-const FIT = ['doneList', 'todayList', 'pickList'];
+const FIT = ['doneList', 'todayList', 'zoneList'];
 let fitT; const fitAll = () => { clearTimeout(fitT); fitT = setTimeout(() => { FIT.forEach(id => fitList($(id))); document.querySelectorAll('#cellInfo .list').forEach(fitList); }, 30); };
 new MutationObserver(() => { if (!fitting) fitAll(); }).observe(document.querySelector('main'), { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] });
 window.addEventListener('resize', fitAll);
@@ -553,7 +599,6 @@ window.addEventListener('resize', fitAll);
   renderVoiceToggle(); renderMeters(); setStep('scan');
   // no voice bank: the app does not speak
   // Local-only demo photo (git-ignored, never uploaded): used first when present.
-  fetch('/data/pkg5.jpg', { method: 'HEAD' }).then(r => { if (r.ok && (r.headers.get('content-type') || '').startsWith('image')) SAMPLES.inspect.unshift('pkg5'); }).catch(() => {});
   await loadSettings(); buildModels(); loadHtsRag().catch(e => console.warn("hts rag pack", e));
   try { if (settings.warehouse_layout) layout = { ...DEFAULT_LAYOUT, ...JSON.parse(settings.warehouse_layout) }; } catch { /* keep defaults */ }
   if (cloudEnabled) {
@@ -570,7 +615,8 @@ window.addEventListener('resize', fitAll);
   if (deviceState === 'downloadable' || deviceState === 'downloading') pill.onclick = () => warmDevice(p => {
     pill.textContent = `Nano ${Math.round(p * 100)}%`; if (p >= 1) { deviceState = 'available'; pill.textContent = 'Nano ready'; pill.className = 'chip ok'; }
   });
-  startCamera();
+  // owner: camera off in the web app; Snap uses the sample shown in the viewer (Upload takes your own photo)
+  showPreview();
 })();
 
 // Dev-only test hook (stripped from production builds): lets the e2e test exercise Ask Dock without a microphone.
@@ -596,26 +642,55 @@ if (import.meta.env.DEV) window.dockTest.liveProbe = async model => {
 
 // ---------- ship: next shipment + pick path ----------
 let shipments = [], picked = new Set();
+// Ship: one stop at a time, the location as big as it can be; then the paperwork; then shipped.
+const ship = { suite: null, stop: 0, picked: new Set(), phase: 'pick', last: '' };
 function renderShip() {
   shipments = readyShipments(inStock, customers);
   $('shipBadge').textContent = shipments.length || '';
-  $('shipCount').textContent = shipments.length ? `${shipments.length} customer${shipments.length > 1 ? 's' : ''} ready` : '';
   const s = shipments[0];
-  $('shipEmpty').hidden = !!s; $('shipBody').hidden = !s;
-  if (S.step && document.querySelector('.tabs button.active')?.dataset.tab === 'ship') setShipPrimary();
-  if (!s) { $('shipQueue').innerHTML = ''; return; }
-  $('shipName').textContent = s.name || '—'; $('shipSuite').textContent = s.suite; $('shipDest').textContent = '→ ' + countryName(s.country || '?');
-  const days = Math.max(0, Math.round((Date.now() - new Date(s.oldest)) / 864e5));
-  $('shipMeta').textContent = `${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''} · ${Math.round(s.lb)} lb · oldest waiting ${days} day${days === 1 ? '' : 's'}`;
-  const stops = pickStops(s.parcels);
-  $('pickList').innerHTML = stops.map(st => `<li class="${st.parcels.every(p => picked.has(p.rid)) ? 'done' : ''}" data-code="${esc(st.code)}"><b style="background:${ZONES[st.zone].color}">${esc(st.code)}</b><span>${st.parcels.length} × <small>${st.parcels.map(p => esc(p.customs_description || p.contents || p.rid)).join('<br>')}</small></span><div class="thumbs">${st.parcels.map(p => `<img data-rid="${esc(p.rid)}" alt="Photo of ${esc(p.customs_description || p.contents || 'parcel')}" hidden>`).join('')}</div></li>`).join('');
-  loadThumbs($('pickList'));
-  $('pickList').querySelectorAll('li').forEach(li => li.onclick = () => { const st = stops.find(x => x.code === li.dataset.code); st.parcels.forEach(p => picked.has(p.rid) ? picked.delete(p.rid) : picked.add(p.rid)); renderShip(); });
-  drawMap($('shipMap'), null, { targets: stops.map(st => st.code) });
-  $('shipHeld').hidden = !s.held; $('shipHeld').textContent = s.held ? `${s.held} more parcel${s.held > 1 ? 's' : ''} for ${s.suite} wait in the cage or on hold: not in this shipment.` : '';
-  $('shipQueue').innerHTML = shipments.slice(1, 8).map(x => `<li><div class="l1"><code>${esc(x.suite)}</code>${esc(x.name)}</div><span class="loccode" style="background:#5aa9ff">${x.parcels.length}</span><div class="l2">→ ${esc(x.country)} · ${pickStops(x.parcels).map(st => st.code).join(' · ')}</div></li>`).join('');
+  $('shipEmpty').hidden = !!s || ship.phase === 'shipped'; $('shipBody').hidden = !s && ship.phase !== 'shipped';
+  if (ship.phase === 'shipped') { $('shipBody').innerHTML = `<div class="shipdone"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.5 3.5 7.5-8"/></svg><b>Shipped</b><span>${esc(ship.last)}</span><small>${shipments.length ? shipments.length + ' more shipment' + (shipments.length > 1 ? 's' : '') + ' ready' : 'Nothing else is ready to ship'}</small></div>`; setShipPrimary(); return; }
+  if (!s) { setShipPrimary(); return; }
+  if (ship.suite !== s.suite) Object.assign(ship, { suite: s.suite, stop: 0, picked: new Set(), phase: 'pick' });
+  const stops = pickStops(s.parcels); ship.stops = stops; ship.s = s;
+  const head = `<div class="shiphead"><div><b>${esc(s.name || s.suite)}</b><span>${esc(s.suite)} → ${esc(countryName(s.country || '?'))} · ${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''}</span></div><em>${shipments.length > 1 ? `1 of ${shipments.length}` : ''}</em></div>`;
+  const dots = `<div class="dots">${stops.map((st, i) => `<i class="${ship.picked.has(i) ? 'done' : i === ship.stop && ship.phase === 'pick' ? 'on' : ''}"></i>`).join('')}</div>`;
+  if (ship.phase === 'pick') {
+    const st = stops[ship.stop];
+    $('shipBody').innerHTML = head + `<div class="stopcard"><small>Stop ${ship.stop + 1} of ${stops.length} · go to</small>
+      <div class="bigcode">${esc(st.code)}</div><div class="where">${esc(whereText(st.code))}</div>
+      <div class="map-wrap"><svg class="map zoom" id="shipZoom"></svg></div>
+      <div class="take">${st.parcels.map(p => `<div><img data-rid="${esc(p.rid)}" alt="" hidden><span><b>${esc(p.customs_description || p.contents || 'parcel')}${(p.quantity || 1) > 1 ? ' × ' + p.quantity : ''}</b><small>${esc(p.rid)}${p.weight_lb ? ' · ' + Math.round(p.weight_lb) + ' lb' : ''}</small></span></div>`).join('')}</div>
+      <button class="btn ghost skip" id="notHere">Not here</button></div>` + dots;
+    zoomMap($('shipZoom'), st.code); loadThumbs($('shipBody'));
+    $('notHere').onclick = () => { toast(`${st.code} skipped: tell the office`); nextStop(); };
+  } else {
+    $('shipBody').innerHTML = head + `<div class="stopcard packcard"><small>All picked</small><div class="bigcode ok">${s.parcels.length} / ${s.parcels.length}</div>
+      <div class="where">Pack them for ${esc(countryName(s.country || '?'))}, then print the paperwork.</div>
+      <a class="btn" href="office.html">Open the paperwork  →</a>
+      <ul class="packlist">${s.parcels.map(p => `<li>${esc(p.pack_summary || 'Standard box')}<small>${esc(p.customs_description || p.rid)}</small></li>`).join('')}</ul></div>` + dots;
+  }
+  setShipPrimary();
 }
-
+function nextStop() { if (ship.stop < ship.stops.length - 1) ship.stop++; else ship.phase = 'packed'; renderShip(); }
+async function shipAction() {
+  if (ship.phase === 'shipped') { ship.phase = 'pick'; ship.suite = null; return renderShip(); }
+  const s = ship.s; if (!s) return;
+  if (ship.phase === 'pick') { ship.picked.add(ship.stop); navigator.vibrate?.(40); return nextStop(); }
+  // packed: mark shipped
+  if (cloudEnabled) {
+    const b = writeBatch(db);
+    for (const p of s.parcels) b.update(wdoc('receipts', p.rid), { status: 'shipped', shipped_at: new Date().toISOString(), shipment: `S-${s.suite}-${today}` });
+    try { await b.commit(); } catch (e) { return toast('Not saved: ' + (e.code || e.message)); }
+  } else {
+    const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
+    for (const r of all) if (s.parcels.some(p => p.rid === r.rid)) r.status = 'shipped';
+    localStorage.setItem('dock.receipts', JSON.stringify(all)); loadLocal();
+  }
+  navigator.vibrate?.(60);
+  ship.last = `${s.suite} → ${countryName(s.country || '?')} · ${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''}`; ship.phase = 'shipped'; ship.suite = null;
+  renderShip();
+}
 function speakShipment() {
   const s = shipments[0];
   if (!s) return announce(['no_shipments'], 'No shipments ready.');
@@ -624,23 +699,11 @@ function speakShipment() {
   announce(ids, `Next shipment. Suite ${s.suite}, ${s.parcels.length} parcels. Pick ${stops.map(st => st.code).join(', then ')}.`, { force: true });
 }
 
-async function markPicked() {
-  const s = shipments[0]; if (!s) return announce(['no_shipments'], 'No shipments ready.');
-  if (cloudEnabled) {
-    const b = writeBatch(db);
-    for (const p of s.parcels) b.update(wdoc('receipts', p.rid), { status: 'shipped', shipped_at: new Date().toISOString(), shipment: `S-${s.suite}-${today}` });
-    b.commit().catch(e => toast('Save failed: ' + e.code));
-  } else {
-    const all = JSON.parse(localStorage.getItem('dock.receipts') || '[]');
-    for (const r of all) if (s.parcels.some(p => p.rid === r.rid)) r.status = 'shipped';
-    localStorage.setItem('dock.receipts', JSON.stringify(all)); loadLocal();
-  }
-  picked.clear(); navigator.vibrate?.(60);
-  announce(['picked'], 'Picked. Ready to pack.', { force: true });
-  toast(`${s.suite}: ${s.parcels.length} parcels picked`);
+function setShipPrimary() {
+  if (document.querySelector('.tabs button.active')?.dataset.tab !== 'ship') return;
+  const t = ship.phase === 'shipped' ? (shipments.length ? 'Next shipment  →' : 'Done') : !shipments.length ? 'No shipment ready' : ship.phase === 'pick' ? (ship.stop < (ship.stops?.length || 1) - 1 ? 'Picked  ·  next stop  →' : 'Picked  ·  all done') : 'Mark shipped';
+  $('primary').textContent = t; $('primary').disabled = ship.phase !== 'shipped' && !shipments.length;
 }
-
-function setShipPrimary() { $('primary').textContent = shipments.length ? 'Picked · ready to pack' : 'No shipments ready'; $('primary').disabled = !shipments.length; }
 
 // ---------- show on map ----------
 let mapFocus = null;

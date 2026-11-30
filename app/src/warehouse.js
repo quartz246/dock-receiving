@@ -49,7 +49,9 @@ export function decideZone({ known, weightLb, pkg }, layout = DEFAULT_LAYOUT) {
   // An on-device-only inspection (cloud unavailable) never routes by its damage grade: hold until the cloud re-checks.
   if (pkg?.preliminary) return { zone: 'hold', why: ['preliminary on-device check; cloud re-check queued'] };
   if (pkg?.condition === 'major_damage') return { zone: 'cage', why: ['major damage: customer decides'] };
+  // same rule as the phone apps: any lithium battery (alone, packed with or inside equipment) is stored in dangerous goods
   if (pkg?.lithium === 'battery_only') why.push('lithium batteries shipped alone');
+  else if ((pkg?.lithium && pkg.lithium !== 'none') || h.includes('lithium_battery')) why.push('lithium battery: UN3481 / UN3091 marking');
   if (h.includes('aerosol')) why.push('aerosol');
   if (h.includes('perfume')) why.push('perfume (flammable)');
   if (why.length) return { zone: 'dg', why };

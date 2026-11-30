@@ -1,11 +1,12 @@
 // Outbound: which customer ships next, and the pick path to collect their parcels.
 // Ready = in the building on a customer shelf or the large box floor, not damaged, not prohibited at the destination.
-// Damage cage, dangerous goods and compliance hold never ship from here: they need a person's decision first.
+// Damage cage and compliance hold never ship from here: they need a person's decision first. Dangerous goods
+// (lithium batteries) ship like the phone apps: picked from the DG area, with the dangerous goods sheet.
 
-const READY_ZONES = new Set(['shelf', 'floor']);
+const READY_ZONES = new Set(['shelf', 'floor', 'dg']);
 
 export function isShippable(r) {
-  return r.status === 'stored' && READY_ZONES.has(r.location?.zone)
+  return (r.status === 'stored' || r.status === 'dg') && READY_ZONES.has(r.location?.zone)
     && r.condition !== 'major_damage' && r.condition !== 'no_parcel'
     && r.destination_verdict !== 'prohibited';
 }
@@ -16,8 +17,8 @@ export function pickOrder(a, b) {
     const c = r.location?.code || '';
     const m = c.match(/^([A-Z])-(\d+)-(\d+)$/);
     if (m) return [0, m[1].charCodeAt(0), +m[2], +m[3]];
-    const f = c.match(/^FL-(\d+)$/);
-    return [1, 0, f ? +f[1] : 999, 0];
+    const f = c.match(/^(FL|DG)-(\d+)$/);           // the floor, then the dangerous goods area last
+    return [f ? (f[1] === 'FL' ? 1 : 2) : 3, 0, f ? +f[2] : 999, 0];
   };
   const ka = key(a), kb = key(b);
   for (let i = 0; i < 4; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i];

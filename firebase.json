@@ -2,7 +2,7 @@
   "firestore": { "rules": "firestore.rules", "indexes": "firestore.indexes.json" },
   "hosting": {
     "public": "app/dist",
-    "ignore": ["firebase.json", "**/.*", "voice/**"],
+    "ignore": ["firebase.json", "**/.*", "voice/**", "data/pkg5.jpg"],
     "rewrites": [{ "source": "**", "destination": "/index.html" }],
     "headers": [
       { "source": "**/*.html", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] },
