@@ -35,7 +35,7 @@ let last = null;
  * @param {string} text   the same line as text (fallback + captions)
  */
 export async function announce(ids, text, { force = false } = {}) {
-  if (!enabled && !force) return;
+  return;      // owner: no voice anywhere in FireDock; text and cards only ("force" no longer overrides this)
   last = { ids, text };
   stop();
   const c = await audioCtx();
@@ -71,7 +71,7 @@ function pcmToBuffer(c, b64, mime) {
 }
 /** Speak free text in Dock's Gemini voice; browser voice if offline or slow. Returns 'gemini' | 'browser'. */
 export async function speak(text, { force = false } = {}) {
-  if ((!enabled && !force) || !text) return null;
+  return null;  // owner: no voice anywhere in FireDock; text and cards only
   last = { ids: null, text };
   stop();
   if (cloudEnabled && navigator.onLine) {
