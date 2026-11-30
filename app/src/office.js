@@ -2,7 +2,7 @@
 // No login: an anonymous Firebase user and the same warehouse code as the apps (none = the demo warehouse).
 // Receiving is not here on purpose: labels are read on the dock devices and never go to a cloud model.
 import { collection, doc, getDoc, getDocFromServer, onSnapshot, query, updateDoc, where, writeBatch } from 'firebase/firestore';
-import { app, ai, db, appCheck, cloudEnabled, signIn, loadSettings, settings } from './firebase.js';
+import { app, ai, db, appCheck, cloudEnabled, signIn, loadSettings, settings, warehouseLabel } from './firebase.js';
 import { firebaseCheck, checkHtml } from './fbcheck.js';
 import { buildModels, inspectInCloud } from './ai.js';
 import { readyShipments } from './shipping.js';
@@ -202,7 +202,7 @@ function renderQueue(list) {
 function listen() {
   stop.forEach(f => f()); stop = []; inStock = [];
   const where4 = code.length === 26 ? `warehouse ${code.slice(0, 4)}…` : 'demo warehouse';
-  $('where').textContent = where4; $('whereLong').textContent = where4;
+  $('where').textContent = code.length === 26 ? `Warehouse ${code.slice(0, 4)}…` : 'Sample warehouse'; $('whereLong').textContent = where4;
   stop.push(onSnapshot(query(col('receipts'), where('status', 'in', ['stored', 'dg', 'damage', 'hold'])), snap => {
     inStock = snap.docs.map(d => d.data());
     $('state').textContent = snap.metadata.fromCache ? 'offline · saved data' : 'live'; $('state').className = 'chip ' + (snap.metadata.fromCache ? 'warn' : 'ok'); render();

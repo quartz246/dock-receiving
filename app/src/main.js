@@ -548,6 +548,18 @@ async function snapSample() {
 }
 $('sample').textContent = 'Other sample';
 $('sample').onclick = () => { if (S.busy) return; if (S.review) clearResult(); sampleI[S.step] = (sampleI[S.step] || 0) + 1; showPreview(); };
+// logo menu: start over (this browser's progress only; the warehouse's stock is shared and stays)
+$('brand').onclick = e => { e.stopPropagation(); $('brandMenu').hidden = !$('brandMenu').hidden; };
+document.addEventListener('click', e => { if (!$('brandMenu').hidden && !$('brandMenu').contains(e.target)) $('brandMenu').hidden = true; });
+$('startOver').onclick = () => {
+  $('brandMenu').hidden = true;
+  document.querySelectorAll('.sheetmodal, .docmodal').forEach(m => m.remove());
+  for (const k in paperwork) delete paperwork[k];
+  Object.assign(ship, { suite: null, stop: 0, picked: new Set(), phase: 'pick', last: '' });
+  clearResult(); nextParcel();
+  document.querySelector('.tabs button[data-tab="receive"]').click();
+  toast('Started over · step 1');
+};
 $('goShip').onclick = () => document.querySelector('.tabs button[data-tab="ship"]').click();
 $('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? shipAction() : S.review ? next() : ({ scan: () => snapSample(), inspect: () => snapSample(), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
@@ -655,12 +667,14 @@ function renderShip() {
   $('shipBadge').textContent = shipments.length || '';
   const s = shipments[0];
   $('shipEmpty').hidden = !!s || ship.phase === 'shipped'; $('shipBody').hidden = !s && ship.phase !== 'shipped';
-  if (ship.phase === 'shipped') { $('shipBody').innerHTML = `<div class="shipdone"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.5 3.5 7.5-8"/></svg><b>Shipped</b><span>${esc(ship.last)}</span><small>${shipments.length ? shipments.length + ' more shipment' + (shipments.length > 1 ? 's' : '') + ' ready' : 'Nothing else is ready to ship'}</small></div>`; setShipPrimary(); return; }
+  if (ship.phase === 'shipped') { $('shipBody').innerHTML = `<ol class="stepper shipsteps"><li class="done">Pick</li><li class="done">Pack · paperwork</li><li class="active">Shipped</li></ol><div class="shipdone"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="12"/><path d="M6.5 12.5l3.5 3.5 7.5-8"/></svg><b>Shipped</b><span>${esc(ship.last)}</span><small>${shipments.length ? shipments.length + ' more shipment' + (shipments.length > 1 ? 's' : '') + ' ready' : 'Nothing else is ready to ship'}</small></div>`; setShipPrimary(); return; }
   if (!s) { setShipPrimary(); return; }
   if (ship.suite !== s.suite) Object.assign(ship, { suite: s.suite, stop: 0, picked: new Set(), phase: 'pick' });
   const stops = pickStops(s.parcels); ship.stops = stops; ship.s = s;
   preparePaperwork(s);
-  const head = `<div class="shiphead"><div><b>${esc(s.name || s.suite)}</b><span>${esc(s.suite)} → ${esc(countryName(s.country || '?'))} · ${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''}</span></div><em>${shipments.length > 1 ? `1 of ${shipments.length}` : ''}</em></div>`;
+  const sp = ship.phase === 'pick' ? 0 : 1;
+  const steps = `<ol class="stepper shipsteps">${['Pick', 'Pack · paperwork', 'Shipped'].map((t, i) => `<li class="${i === sp ? 'active' : i < sp ? 'done' : ''}">${t}</li>`).join('')}</ol>`;
+  const head = steps + `<div class="shiphead"><div><b>${esc(s.name || s.suite)}</b><span>${esc(s.suite)} → ${esc(countryName(s.country || '?'))} · ${s.parcels.length} parcel${s.parcels.length > 1 ? 's' : ''}</span></div><em>${shipments.length > 1 ? `1 of ${shipments.length}` : ''}</em></div>`;
   const dots = `<div class="dots">${stops.map((st, i) => `<i class="${ship.picked.has(i) ? 'done' : i === ship.stop && ship.phase === 'pick' ? 'on' : ''}"></i>`).join('')}</div>`;
   if (ship.phase === 'pick') {
     const st = stops[ship.stop];

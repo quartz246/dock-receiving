@@ -31,7 +31,7 @@ const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', 
 
 function listen() {
   stop.forEach(f => f()); stop = [];
-  $('where').textContent = code.length === 26 ? 'warehouse ' + code.slice(0, 4) + '…' : 'demo warehouse';
+  $('where').textContent = code.length === 26 ? 'Warehouse ' + code.slice(0, 4) + '…' : 'Sample warehouse';
   stop.push(onSnapshot(query(col(), where('print_status', '==', 'queued')), snap => {
     $('state').textContent = snap.metadata.fromCache ? 'offline · showing saved queue' : 'live'; $('state').className = 'chip ' + (snap.metadata.fromCache ? 'warn' : 'ok');
     const list = jobs(snap.docs.map(d => d.data()));
