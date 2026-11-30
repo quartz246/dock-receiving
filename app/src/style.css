@@ -124,6 +124,7 @@ main { max-width:760px; margin:0 auto; padding:12px 12px calc(var(--nav) + var(-
 .actionbar { position:fixed; left:0; right:0; bottom:calc(var(--nav) + env(safe-area-inset-bottom)); z-index:6; display:flex; gap:10px; align-items:center;
   padding:10px 12px; background:linear-gradient(transparent, var(--bg) 30%); max-width:760px; margin:0 auto; }
 .actionbar .btn.primary { flex:1; }
+.actionbar .goship { flex:0 0 38%; background:#111418; color:#FFC800; border-color:#111418; }
 .mic { width:56px; height:56px; border-radius:50%; border:1px solid var(--line); background:var(--panel2); display:grid; place-items:center; flex:none; touch-action:none; }
 .mic span { width:20px; height:20px; background:var(--ink);
   mask:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='8' y='2' width='8' height='13' rx='4' fill='white'/><path d='M5 11a7 7 0 0 0 14 0M12 18v4' stroke='white' stroke-width='2' fill='none' stroke-linecap='round'/></svg>") center/contain no-repeat; }

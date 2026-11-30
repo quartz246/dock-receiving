@@ -78,6 +78,7 @@ function setStep(step) {
   $('captureBar').hidden = !capture; $('viewer').hidden = !capture;
   $('viewer').classList.toggle('compact', step === 'inspect');
   $('primary').textContent = { scan: 'Snap label', inspect: 'Snap parcel', putaway: 'Confirm put away', done: 'Next parcel' }[step];
+  $('goShip').hidden = step !== 'done';
   if (capture) { hint(step === 'scan' ? 'Point at the shipping label' : 'Show the whole parcel, label side up'); showLive(); }
   updatePrimary();
 }
@@ -547,6 +548,7 @@ async function snapSample() {
 }
 $('sample').textContent = 'Other sample';
 $('sample').onclick = () => { if (S.busy) return; if (S.review) clearResult(); sampleI[S.step] = (sampleI[S.step] || 0) + 1; showPreview(); };
+$('goShip').onclick = () => document.querySelector('.tabs button[data-tab="ship"]').click();
 $('primary').onclick = () => document.querySelector('.tabs button.active')?.dataset.tab === 'ship' ? shipAction() : S.review ? next() : ({ scan: () => snapSample(), inspect: () => snapSample(), putaway: confirmPutaway, done: nextParcel }[S.step])();
 $('consentYes').onclick = async () => {
   $('consent').hidden = true; setBusy(true, 'Re-reading label in the cloud…');
@@ -566,6 +568,7 @@ document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
   $('actionbar').hidden = !['receive', 'ship'].includes(b.dataset.tab); document.body.classList.toggle('nobar', $('actionbar').hidden);
+  if (b.dataset.tab !== 'receive') $('goShip').hidden = true;
   if (b.dataset.tab === 'ship') { renderShip(); setShipPrimary(); } else if (b.dataset.tab === 'receive') setStep(S.step);
   if (b.dataset.tab === 'warehouse') renderWarehouse();
 });
@@ -764,7 +767,10 @@ function speakShipment() {
 function setShipPrimary() {
   if (document.querySelector('.tabs button.active')?.dataset.tab !== 'ship') return;
   const t = ship.phase === 'shipped' ? (shipments.length ? 'Next shipment  →' : 'Done') : !shipments.length ? 'No shipment ready' : ship.phase === 'pick' ? (ship.stop < (ship.stops?.length || 1) - 1 ? 'Picked  ·  next stop  →' : 'Picked  ·  all done') : 'Mark shipped';
-  $('primary').textContent = t; $('primary').disabled = ship.phase !== 'shipped' && !shipments.length;
+  const P = ship.s && paperwork[ship.s.suite], ck = P?.checklist || [], left = ck.filter(c => !c.done).length;
+  const gate = ship.phase === 'packed' && shipments.length && (!ck.length || left > 0);   // shipped only after every check is ticked
+  $('primary').textContent = gate ? (ck.length ? `Tick the checklist first · ${ck.length - left}/${ck.length}` : 'Waiting for the checklist…') : t;
+  $('primary').disabled = (ship.phase !== 'shipped' && !shipments.length) || gate;
 }
 
 // ---------- show on map ----------
